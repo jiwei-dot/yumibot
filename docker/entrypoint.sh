@@ -22,7 +22,7 @@ for ((i=0; i<100; i++)); do
 done
 xdpyinfo -display "$DISPLAY" >/dev/null
 dbus-run-session -- startxfce4 &
-x11vnc -display "$DISPLAY" -rfbauth "$passwd_file" -rfbport 5900 -localhost -forever -shared &
+x11vnc -display "$DISPLAY" -rfbauth "$passwd_file" -rfbport 5900 -forever -shared &
 RUNNER_TOKEN="$RUNNER_TOKEN" turn-runner &
 unset RUNNER_TOKEN
 
