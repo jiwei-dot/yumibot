@@ -1,0 +1,114 @@
+// Package contract defines the shared YumiBot wire types and component interfaces.
+// Implementations, validation and persistence belong to the owning components.
+package contract
+
+import "time"
+
+type EngineKind string
+
+const (
+	EngineClaude      EngineKind = "claude"
+	EngineCodex       EngineKind = "codex"
+	EngineGrok        EngineKind = "grok"
+	EngineGemini      EngineKind = "gemini"
+	EngineAntigravity EngineKind = "antigravity"
+)
+
+type AuthKind string
+
+const (
+	AuthOAuthSubscription AuthKind = "oauth_subscription"
+	AuthAPIKey            AuthKind = "api_key"
+)
+
+type UsageSource string
+
+const (
+	UsageProviderExact UsageSource = "provider_exact"
+	UsageEstimated     UsageSource = "estimated"
+)
+
+type ProductPolicy struct {
+	AllowModelSelection  bool `json:"allow_model_selection"`
+	ShowExecutionDetails bool `json:"show_execution_details"`
+	AllowMultiAgent      bool `json:"allow_multi_agent"`
+}
+
+// UserQuota expresses API spending limits in millionths of a US dollar.
+// A root turn's limits include all descendants.
+type UserQuota struct {
+	DailyAPIMicros    int64 `json:"daily_api_micros"`
+	RootTurnAPIMicros int64 `json:"root_turn_api_micros"`
+	RequestsPerMinute int   `json:"requests_per_minute"`
+}
+
+type TurnStatus string
+
+const (
+	TurnPending   TurnStatus = "pending"
+	TurnRunning   TurnStatus = "running"
+	TurnSucceeded TurnStatus = "succeeded"
+	TurnFailed    TurnStatus = "failed"
+	TurnCanceled  TurnStatus = "canceled"
+)
+
+// Turn is the control plane's authoritative task. A root has RootTurnID == ID.
+type Turn struct {
+	ID            string     `json:"id"`
+	UserID        string     `json:"user_id"`
+	SandboxID     string     `json:"sandbox_id"`
+	ThreadID      string     `json:"thread_id"`
+	ParentTurnID  string     `json:"parent_turn_id,omitempty"`
+	RootTurnID    string     `json:"root_turn_id"`
+	Engine        EngineKind `json:"engine"`
+	Model         string     `json:"model"`
+	RequestedMode string     `json:"requested_mode"`
+	Status        TurnStatus `json:"status"`
+}
+
+type TurnEventKind string
+
+const (
+	EventStatus   TurnEventKind = "status"
+	EventProgress TurnEventKind = "progress"
+	EventDetail   TurnEventKind = "detail"
+	EventAnswer   TurnEventKind = "answer"
+	EventFile     TurnEventKind = "file"
+	EventError    TurnEventKind = "error"
+)
+
+// TurnEvent is internal. Sequence orders replay within a turn.
+type TurnEvent struct {
+	TurnID           string         `json:"turn_id"`
+	Sequence         int64          `json:"sequence"`
+	Time             time.Time      `json:"time"`
+	Kind             TurnEventKind  `json:"kind"`
+	Status           TurnStatus     `json:"status,omitempty"`
+	Text             string         `json:"text,omitempty"`
+	ProviderThreadID string         `json:"provider_thread_id,omitempty"`
+	File             *AttachmentRef `json:"file,omitempty"`
+}
+
+// AttachmentRef is resolved by the control plane after checking ownership.
+type AttachmentRef struct {
+	ID            string `json:"attachment_id"`
+	UserID        string `json:"user_id"`
+	ThreadID      string `json:"thread_id"`
+	Name          string `json:"name"`
+	WorkspacePath string `json:"workspace_path"`
+	SizeBytes     int64  `json:"size_bytes"`
+}
+
+type SandboxState string
+
+const (
+	SandboxRunning SandboxState = "running"
+	SandboxPaused  SandboxState = "paused"
+	SandboxStopped SandboxState = "stopped"
+)
+
+type SandboxInfo struct {
+	ID     string       `json:"id"`
+	UserID string       `json:"user_id"`
+	State  SandboxState `json:"state"`
+}

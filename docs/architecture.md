@@ -1,6 +1,6 @@
 # YumiBot 目标架构与边界宪章（第一性原理重写版）
 
-> 状态：定稿设计文档（**第一性原理干净重建，不迁就、不复用 v2 旧实现**，仅保留 `skills/` 与公网 `Caddy + frps` 部署入口）
+> 状态：定稿设计文档（**第一性原理干净重建，不迁就、不复用 v2 旧实现**，仅保留公网 `Caddy + frps` 部署入口）
 > 配套文档：组件包结构、冻结接口契约、5 条真实业务流与并行开发清单见 [`docs/implementation-plan.md`](./implementation-plan.md)。
 
 ---
@@ -9,7 +9,7 @@
 
 **私人版 AI 云电脑工作台**：站长自持多套顶级模型订阅与 API 账号池，向身边非技术朋友提供开箱即用的专属云电脑（打开固定 HTTPS 网址即可做 PPT、改表格、剪视频、上网调研、写网页），同时保证**朋友与 Agent 绝对碰不到宿主机、WSL2 / Windows 盘，也永远拿不到任何真实凭证**。
 
-- **每人一台专属云电脑**：独立持久化 Docker 容器（XFCE + Chrome + `/workspace` + `/home/ubuntu` + 只读 `skills/`），两级休眠（`pause` 毫秒唤醒 / `stop` 释内存保整盘），支持 noVNC 实时观看与一键接管登录/验证码，用户间完全隔离。
+- **每人一台专属云电脑**：独立持久化 Docker 容器（XFCE + Chrome + `/workspace` + `/home/ubuntu` + 可配置技能挂载点），两级休眠（`pause` 毫秒唤醒 / `stop` 释内存保整盘），支持 noVNC 实时观看与一键接管登录/验证码，用户间完全隔离。
 - **默认 `Auto`（零技术心智负担）**：朋友只管提需求拿成品文件，不关心模型、账号、轮换、子 Agent 或命令细节。
 - **3 个管理员总开关（后端统一强过滤）**：
   - `allow_model_selection`：关闭时强制 `Auto`；开启时仅暴露管理员勾选允许的模型/档位。
@@ -37,7 +37,7 @@
 2. **三块正交职责，单向依赖，零交叉**
    - **`Control Plane`（控制面 `sandboxd`）**：只管人、会话/`Turn` 权威历史、策略投影、`delegate_task` 鉴权与云电脑生命周期。**绝不触碰真实模型凭证或 OAuth 刷新。**
    - **`Account Gateway`（账号池网关 `gatewayd`）**：唯一持证层，只管订阅 OAuth 池 / API Key 池、选号冷却、429 换号、单号串行续期、票据校验与防烧钱限额。**绝不耦合会话、桌面或 UI 逻辑。**
-   - **`User Sandbox`（云电脑容器）**：只管朋友的桌面、Chrome、只读 `skills/`、原生 Agent CLI 与一个极薄的受认证进程托管器（`turn-runner`）。**零真实凭证、无免密 `sudo`、无跨用户/宿主机访问。**
+   - **`User Sandbox`（云电脑容器）**：只管朋友的桌面、Chrome、可配置技能目录、原生 Agent CLI 与一个极薄的受认证进程托管器（`turn-runner`）。**零真实凭证、无免密 `sudo`、无跨用户/宿主机访问。**
 3. **单一事实源与单一出入口（禁止散落补丁）**
    - 真实凭证只存在于网关进程与网关私有库 `gateway.db`，控制面与容器均不可读。
    - 宿主机访问工作区文件（下载/上传/列目录/建目录）全部经过**唯一**的 `internal/fsroot`（基于 `os.OpenRoot`）。
@@ -60,7 +60,7 @@ flowchart LR
     U["朋友浏览器<br/>(HTTPS / WS / noVNC)"] --> EDGE["上海轻量云<br/>Caddy + frps"]
     EDGE -- "frpc 加密隧道" --> CP["1. Control Plane (sandboxd)<br/>认证 / 会话历史 / Policy 投影 / 容器生命周期<br/>独占 zeno.db，零真实凭证"]
 
-    CP -- "认证控制（启停/拉起进程组/流式事件/强杀/VNC）" --> SB["3. User Sandbox（朋友专属云电脑）<br/>XFCE + Chrome + skills + 原生 CLI + 极薄 turn-runner<br/>零真实凭证 / 无 sudo / 独立网络"]
+    CP -- "认证控制（启停/拉起进程组/流式事件/强杀/VNC）" --> SB["3. User Sandbox（朋友专属云电脑）<br/>XFCE + Chrome + 原生 CLI + 极薄 turn-runner<br/>零真实凭证 / 无 sudo / 独立网络"]
     CP -- "内网认证 RPC（签发/级联撤销票据、额度同步）" --> GW["2. Account Gateway (gatewayd)<br/>唯一持证层，独占 gateway.db<br/>订阅 OAuth 池优先 → 429 换号 → API 兜底"]
 
     SB -- "BASE_URL + 短期 Turn 票据" --> GW

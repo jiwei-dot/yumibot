@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | **1. `sandboxd`（控制面）** | 宿主机 Go 进程（独占 `zeno.db`） | 用户认证、会话/`Turn` 权威历史、`ProductPolicy` 统一投影、`delegate_task` 鉴权、容器生命周期、前端与 noVNC 代理 | 持有真实模型凭证、刷新 OAuth、在宿主机跑 Agent CLI |
 | **2. `gatewayd`（账号池网关）** | 宿主机独立 Go 进程（独占 `gateway.db` + 独立主密钥） | 唯一持证层：订阅 OAuth 池 & API Key 池、选号冷却、429 换号、API 兜底、单号串行 refresh、票据校验与防烧钱限额 | 关心会话/桌面/UI/容器生命周期 |
-| **3. `User Sandbox`（朋友云电脑）** | 每用户独立 Docker 容器（内含极薄 `turn-runner`） | XFCE 桌面、Chrome、只读 `skills/`、持久 `/workspace` 与 `/home/ubuntu`、原生运行 Agent CLI；极薄 `turn-runner`（~150 行）只做带认证的进程组启停与流式输出转发 | 存放任何真实凭证、`auth.json`、免密 `sudo`、实现臃肿的 CDP/X11 工具模拟层 |
+| **3. `User Sandbox`（朋友云电脑）** | 每用户独立 Docker 容器（内含极薄 `turn-runner`） | XFCE 桌面、Chrome、可配置技能目录、持久 `/workspace` 与 `/home/ubuntu`、原生运行 Agent CLI；极薄 `turn-runner`（~150 行）只做带认证的进程组启停与流式输出转发 | 存放任何真实凭证、`auth.json`、免密 `sudo`、把业务技能硬编码进镜像、实现臃肿的 CDP/X11 工具模拟层 |
 | **4. `ACP Worker`（可选插件池）** | 按 Google 账号隔离的独立容器池（Phase 2） | 专供闭源私有协议引擎（`Antigravity / agy` 订阅），按账号分目录隔离，经认证通道操作朋友云电脑 | 挂载宿主机目录/Windows 盘、暴露给朋友云电脑 |
 
 > **相比旧 v2 删掉的整块冗余**：
@@ -51,11 +51,10 @@ internal/
   archcheck/             # CI 静态架构门禁（arch_test.go：包依赖矩阵 + 单一入口 + 零 Hack 禁令）
 
 docker/
-  Dockerfile.sandbox     # 无 sudo、随机密码 x11vnc、XFCE + Chrome + 原生 CLI + turn-runner + 只读 skills/
+  Dockerfile.sandbox     # 纯净运行时：无 sudo、随机密码 x11vnc、XFCE + Chrome + 原生 CLI + turn-runner（不硬编码技能）
   entrypoint.sh          # 零 sudo 启动脚本
 
 web/                     # 极简前端（默认 Auto、3 开关视图、VNC、文件浏览器、附件 ID 上传）
-skills/                  # 保留并只读内置到云电脑容器的技能集
 ```
 
 **CI 单向依赖规则（`arch_test.go` 强制卡死）**：
@@ -97,7 +96,7 @@ sequenceDiagram
     CP->>SB: 3. 确保容器唤醒（unpause/start）
     CP->>GW: 4. C1 IssueLease(user, thread, turn, rootTurn, ttl)
     GW-->>CP: 返回短期 turn_lease（零真实凭证）
-    CP->>SB: 5. C2 POST /runs（在 /workspace 启动原生 CLI，加载 skills/）
+    CP->>SB: 5. C2 POST /runs（在 /workspace 启动原生 CLI，按配置加载技能/规则）
     loop 多轮推理与原生工具执行
         SB->>GW: 6. C3 持 turn_lease 发起模型请求
         GW->>GW: 7. 验票据 + 原子预留额度 + 选健康订阅号（需续期则单号互斥 refresh）
@@ -186,7 +185,7 @@ sequenceDiagram
 | 并行轨道 | 任务 ID | 开发内容 | 独占目录 / 文件 | 对应 CI 门禁 |
 | --- | --- | --- | --- | --- |
 | **轨道 A：容器与文件安全底座** | **`W1-A1`** 统一文件安全层 | 新建 `internal/fsroot/`（基于 `os.OpenRoot`）：安全下载/上传/列目录/建目录，拒软链接与非常规文件 | `internal/fsroot/` | `file-isolation` |
-| | **`W1-A2`** 干净容器镜像与 `turn-runner` | ① 全新编写 `docker/Dockerfile.sandbox` 与 `entrypoint.sh`（无 `sudo`、随机密码 `x11vnc`、只读 `skills/`、装好原生 CLI）；② 全新编写极薄 `cmd/turn-runner/`（~150 行，实现 C2 认证进程组启停/SSE 流/按 `root_turn_id` 强杀）；③ 重写 `internal/sandbox/`（每用户独立网络、资源/pids/日志上限、放行规则、活动计数防误休眠、C2 客户端） | `docker/`、`cmd/turn-runner/`、`internal/sandbox/` | `runtime-isolation`、`persistence-and-limits` |
+| | **`W1-A2`** 干净容器镜像与 `turn-runner` | ① 全新编写 `docker/Dockerfile.sandbox` 与 `entrypoint.sh`（纯净运行时：无 `sudo`、随机密码 `x11vnc`、装好原生 CLI，支持可选技能目录配置挂载而不写死进镜像）；② 全新编写极薄 `cmd/turn-runner/`（~150 行，实现 C2 认证进程组启停/SSE 流/按 `root_turn_id` 强杀）；③ 重写 `internal/sandbox/`（每用户独立网络、资源/pids/日志上限、放行规则、活动计数防误休眠、C2 客户端） | `docker/`、`cmd/turn-runner/`、`internal/sandbox/` | `runtime-isolation`、`persistence-and-limits` |
 | **轨道 B：独立账号池网关（全新）** | **`W1-B1`** 网关存储与 SSRF 防护 | 新建 `internal/gateway/store/`（`gateway.db` + 凭证加密）与 `internal/gateway/netguard/`（上游白名单、`DialContext` 解析后 IP 校验、`noRedirect`、请求体上限） | `internal/gateway/store/`、`internal/gateway/netguard/` | `proxy-policy`、`credential-hygiene` |
 | | **`W1-B2`** 账号池、串行 OAuth 与账本 | 新建 `internal/gateway/oauth/`（单号互斥 refresh + 原子落盘）、`internal/gateway/pool/`（订阅优先 → 429/窗口冷却换号 → API 兜底）、`internal/gateway/ledger/`（票据校验、树级联撤销、原子预留结算、异常高频熔断） | `internal/gateway/oauth/`、`internal/gateway/pool/`、`internal/gateway/ledger/` | `pool-and-quota`、`credential-hygiene` |
 | | **`W1-B3`** 多协议代理与 `cmd/gatewayd` | 新建 `internal/gateway/proxy/`（干净实现 C1 内部控制口与 C3 多协议转发：Anthropic / OpenAI Responses & Chat / xAI / Gemini）与 `cmd/gatewayd/` | `internal/gateway/proxy/`、`cmd/gatewayd/` | `proxy-policy`、`pool-and-quota` |
