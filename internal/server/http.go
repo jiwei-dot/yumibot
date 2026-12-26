@@ -1,235 +1,238 @@
+// Package server serves the public C5 application and a separate internal C4 handler.
 package server
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
 	"io/fs"
-	"log"
+	"net"
 	"net/http"
-	"net/url"
-	"os"
-	"path"
-	"strings"
-	"time"
+	"sync"
 
-	"github.com/gorilla/websocket"
 	"github.com/jiwei/agent-sandbox/internal/auth"
-	"github.com/jiwei/agent-sandbox/internal/config"
-	"github.com/jiwei/agent-sandbox/internal/engine"
-	"github.com/jiwei/agent-sandbox/internal/events"
-	"github.com/jiwei/agent-sandbox/internal/model"
-	"github.com/jiwei/agent-sandbox/internal/redact"
-	"github.com/jiwei/agent-sandbox/internal/sandbox"
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/control"
+	"github.com/jiwei/agent-sandbox/internal/policy"
 	"github.com/jiwei/agent-sandbox/internal/store"
 )
 
-const sessionCookieName = "zeno_session"
+// SandboxRuntime accepts authenticated user IDs. AcquireVNC returns the private
+// RFB stream and an activity release function, both owned by the caller.
+type SandboxRuntime interface {
+	Status(context.Context, string) (contract.SandboxInfo, error)
+	Wake(context.Context, string) (contract.SandboxInfo, error)
+	Reset(context.Context, string) (contract.SandboxInfo, error)
+	WorkspaceDir(string) (string, error)
+	AcquireVNC(context.Context, string) (net.Conn, func(), error)
+}
 
-// Server serves the Zeno v2 REST API, WebSocket streams, and embedded SPA frontend.
+type Config struct {
+	Store   *store.Store
+	Sandbox SandboxRuntime
+	// Supply Gateway, Acquire, Resolve, the supported model catalog (AllowedModels)
+	// and internal URLs. New wires storage, policy, history and live delivery.
+	Control                        control.Config
+	GatewayEndpoint, GatewaySecret string
+	SecureCookies                  bool
+	Static                         fs.FS
+}
+
 type Server struct {
-	cfg        config.Config
-	st         *store.Store
-	auth       *auth.Service
-	sb         *sandbox.Manager
-	coord      *engine.Coordinator
-	bus        *events.Bus
-	vncUpgrade websocket.Upgrader
-	wsUpgrade  websocket.Upgrader
-	loginRL    *rateLimiter
-	registerRL *rateLimiter
-	codeRL     *rateLimiter
+	db      *store.Store
+	auth    *auth.Service
+	sandbox SandboxRuntime
+	turns   *control.Orchestrator
+	gateway contract.GatewayControlClient
+	catalog []string
+	admin   *adminClient
+	quotaMu sync.Mutex
+	live    subscribers
+	static  fs.FS
 }
 
-func NewHTTPHandler(
-	cfg config.Config,
-	st *store.Store,
-	authSvc *auth.Service,
-	sbMgr *sandbox.Manager,
-	coord *engine.Coordinator,
-	bus *events.Bus,
-	webFS fs.FS,
-) http.Handler {
-	s := &Server{
-		cfg:   cfg,
-		st:    st,
-		auth:  authSvc,
-		sb:    sbMgr,
-		coord: coord,
-		bus:   bus,
-		vncUpgrade: websocket.Upgrader{
-			CheckOrigin:  checkSameOrigin,
-			Subprotocols: []string{"binary"},
-		},
-		wsUpgrade: websocket.Upgrader{
-			CheckOrigin: checkSameOrigin,
-		},
-		loginRL:    newRateLimiter(15, time.Minute),
-		registerRL: newRateLimiter(6, time.Minute),
-		codeRL:     newRateLimiter(5, time.Minute),
+func New(c Config) *Server {
+	cfg := c.Control
+	if cfg.Gateway == nil {
+		cfg.Gateway = control.NewGatewayClient(c.GatewayEndpoint, c.GatewaySecret)
 	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("GET /readyz", s.handleReadyz)
-	mux.HandleFunc("GET /api/public", s.handlePublic)
-
-	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
-	mux.HandleFunc("POST /api/auth/send-code", s.withRateLimit(s.codeRL, s.handleSendCode))
-	mux.HandleFunc("POST /api/auth/register", s.withRateLimit(s.registerRL, s.handleRegister))
-	mux.HandleFunc("POST /api/auth/login", s.withRateLimit(s.loginRL, s.handleLogin))
-	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
-
-	mux.HandleFunc("GET /api/profiles", s.requireAuth(s.handleListProfiles))
-	mux.HandleFunc("GET /api/admin/profiles", s.requireAdmin(s.handleAdminListProfiles))
-	mux.HandleFunc("PUT /api/admin/profiles/{id}", s.requireAdmin(s.handleAdminUpsertProfile))
-	mux.HandleFunc("DELETE /api/admin/profiles/{id}", s.requireAdmin(s.handleAdminDeleteProfile))
-
-	mux.HandleFunc("GET /api/sandbox", s.requireAuth(s.handleSandboxStatus))
-	mux.HandleFunc("POST /api/sandbox/wake", s.requireAuth(s.handleSandboxWake))
-	mux.HandleFunc("POST /api/sandbox/freeze", s.requireAuth(s.handleSandboxFreeze))
-	mux.HandleFunc("POST /api/sandbox/stop", s.requireAuth(s.handleSandboxStop))
-	mux.HandleFunc("POST /api/sandbox/reset", s.requireAuth(s.handleSandboxReset))
-	mux.HandleFunc("POST /api/sandbox/takeover", s.requireAuth(s.handleSandboxTakeover))
-	mux.HandleFunc("GET /api/sandbox/files", s.requireAuth(s.handleSandboxFiles))
-	mux.HandleFunc("GET /api/sandbox/file", s.requireAuth(s.handleSandboxReadFile))
-	mux.HandleFunc("GET /api/sandbox/download", s.requireAuth(s.handleSandboxDownload))
-	mux.HandleFunc("GET /api/sandbox/screenshot", s.requireAuth(s.handleSandboxScreenshot))
-
-	mux.HandleFunc("GET /api/threads", s.requireAuth(s.handleListThreads))
-	mux.HandleFunc("POST /api/threads", s.requireAuth(s.handleCreateThread))
-	mux.HandleFunc("GET /api/threads/{id}", s.requireAuth(s.handleGetThread))
-	mux.HandleFunc("PATCH /api/threads/{id}", s.requireAuth(s.handleUpdateThread))
-	mux.HandleFunc("DELETE /api/threads/{id}", s.requireAuth(s.handleDeleteThread))
-	mux.HandleFunc("POST /api/threads/{id}/attachments", s.requireAuth(s.handleUploadAttachment))
-	mux.HandleFunc("POST /api/threads/{id}/turns", s.requireAuth(s.handleStartTurn))
-	mux.HandleFunc("POST /api/threads/{id}/abort", s.requireAuth(s.handleAbortTurn))
-
-	mux.HandleFunc("GET /ws/events", s.requireAuth(s.handleEventsWS))
-	mux.HandleFunc("GET /ws/vnc", s.requireAuth(s.handleVNCWS))
-
-	if webFS != nil {
-		mux.Handle("/", spaHandler(webFS))
-	}
-	return withRecoveryAndHeaders(mux)
+	s := &Server{db: c.Store, auth: auth.New(c.Store, c.SecureCookies), sandbox: c.Sandbox, gateway: cfg.Gateway,
+		catalog: cfg.AllowedModels, admin: newAdminClient(c.GatewayEndpoint, c.GatewaySecret)}
+	cfg.Store, cfg.History, cfg.Policy, cfg.Emit = c.Store, c.Store.LoadHandoff, s.currentPolicy, s.Emit
+	s.turns = control.NewOrchestrator(cfg)
+	s.static = c.Static
+	return s
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
-	if _, err := os.Stat(s.cfg.DataDir); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "data directory unavailable")
-		return
-	}
-	if _, err := s.st.CountUsers(); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "database unavailable")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ready": true})
-}
-
-func (s *Server) handlePublic(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"public_url":         s.cfg.PublicURL,
-		"email_verification": s.auth.EmailVerificationRequired(),
-		"max_users":          s.cfg.MaxUsers,
-	})
-}
-
-func (s *Server) requireAuth(fn func(http.ResponseWriter, *http.Request, model.User)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		u, ok := s.auth.Authenticate(s.extractToken(r))
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "authentication required")
-			return
-		}
-		fn(w, r, u)
-	}
-}
-
-func (s *Server) requireAdmin(fn func(http.ResponseWriter, *http.Request, model.User)) http.HandlerFunc {
-	return s.requireAuth(func(w http.ResponseWriter, r *http.Request, u model.User) {
-		if !u.IsAdmin() {
-			writeError(w, http.StatusForbidden, "admin privileges required")
-			return
-		}
-		fn(w, r, u)
-	})
-}
-
-func (s *Server) extractToken(r *http.Request) string {
-	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		return c.Value
-	}
-	authz := strings.TrimSpace(r.Header.Get("Authorization"))
-	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
-		return strings.TrimSpace(authz[7:])
-	}
-	return ""
-}
-
-func spaHandler(root fs.FS) http.Handler {
-	fileSrv := http.FileServer(http.FS(root))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
-		if clean == "" {
-			clean = "index.html"
-		}
-		if f, err := root.Open(clean); err == nil {
-			_ = f.Close()
-			fileSrv.ServeHTTP(w, r)
-			return
-		}
-		// Serve index.html for client-side routes without redirecting.
-		raw, err := fs.ReadFile(root, "index.html")
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(raw)
-	})
-}
-
-func checkSameOrigin(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
-		return true
-	}
-	u, err := url.Parse(origin)
+func (s *Server) currentPolicy() contract.ProductPolicy {
+	settings, err := s.db.Settings(context.Background())
 	if err != nil {
-		return false
+		return contract.ProductPolicy{}
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	return settings.Policy
 }
 
-func withRecoveryAndHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("X-Frame-Options", "DENY")
-		h.Set("Referrer-Policy", "same-origin")
-		defer func() {
-			if rec := recover(); rec != nil {
-				log.Printf("panic recovered: %s", redact.Text(toString(rec)))
-				writeError(w, http.StatusInternalServerError, "internal server error")
-			}
-		}()
-		next.ServeHTTP(w, r)
+type endpoint func(http.ResponseWriter, *http.Request, store.User) error
+
+func (s *Server) protected(admin bool, fn endpoint) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u, err := s.auth.Authenticate(r)
+		if err == nil && admin && u.Role != "admin" {
+			err = control.ErrForbidden
+		}
+		if err == nil {
+			err = fn(w, r, u)
+		}
+		if err != nil {
+			s.failure(w, err)
+		}
+	}
+}
+
+// Handler is safe to expose publicly. DelegateHandler belongs on its own listener.
+func (s *Server) Handler() http.Handler {
+	m := http.NewServeMux()
+	m.HandleFunc("POST /api/auth/register", s.signIn)
+	m.HandleFunc("POST /api/auth/login", s.signIn)
+	m.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.auth.Logout(w, r); err != nil {
+			s.failure(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
+	api := func(pattern string, fn endpoint) { m.HandleFunc(pattern, s.protected(false, fn)) }
+	api("GET /api/auth/me", func(w http.ResponseWriter, r *http.Request, u store.User) error {
+		reply(w, 200, object{"user": u})
+		return nil
+	})
+	api("GET /api/bootstrap", s.bootstrap)
+	api("GET /api/threads", s.listThreads)
+	api("POST /api/threads", s.createThread)
+	api("GET /api/threads/{id}", s.thread)
+	api("DELETE /api/threads/{id}", s.deleteThread)
+	api("POST /api/threads/{id}/attachments", s.upload)
+	api("POST /api/threads/{id}/turns", s.start)
+	api("POST /api/turns/{id}/cancel", s.cancel)
+	api("GET /api/sandbox", s.sandboxAction)
+	api("POST /api/sandbox/wake", s.sandboxAction)
+	api("POST /api/sandbox/reset", s.sandboxAction)
+	api("GET /api/sandbox/files", s.files)
+	api("GET /api/sandbox/download", s.download)
+	api("GET /api/sandbox/vnc", s.vnc)
+	api("GET /api/events", s.events)
+	admin := func(pattern string, fn endpoint) { m.HandleFunc(pattern, s.protected(true, fn)) }
+	admin("GET /api/admin/policy", s.settings)
+	admin("PUT /api/admin/policy", s.settings)
+	admin("GET /api/admin/users", s.users)
+	admin("PUT /api/admin/quotas/{user_id}", s.setQuota)
+	admin("GET /api/admin/usage", s.usage)
+	for _, collection := range []string{"pools", "accounts"} {
+		for _, method := range []string{"GET", "POST", "PUT", "DELETE"} {
+			pattern := method + " /api/admin/" + collection
+			admin(pattern, s.collection(collection))
+			if method == "PUT" || method == "DELETE" {
+				admin(pattern+"/{id}", s.collection(collection))
+			}
+		}
+	}
+	if s.static != nil {
+		m.Handle("/api/", http.NotFoundHandler())
+		m.Handle("/internal/", http.NotFoundHandler())
+		m.Handle("/", http.FileServerFS(s.static))
+	}
+	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		m.ServeHTTP(w, r)
+	}))
 }
 
-func toString(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
+func (s *Server) DelegateHandler() http.Handler {
+	m := http.NewServeMux()
+	m.Handle("/internal/mcp", s.turns.MCPHandler())
+	return m
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+type object = map[string]any
+
+func reply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]any{"error": msg})
+var (
+	errLarge   = errors.New("request too large")
+	errGateway = errors.New("gateway request failed")
+)
+
+func (s *Server) failure(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, auth.ErrUnauthorized):
+		status = 401
+	case errors.Is(err, control.ErrForbidden):
+		status = 403
+	case errors.Is(err, sql.ErrNoRows):
+		status = 404
+	case errors.Is(err, store.ErrDuplicateUser):
+		status = 409
+	case errors.Is(err, auth.ErrInvalidRegistration), errors.Is(err, control.ErrInvalidRequest), errors.Is(err, policy.ErrModelNotAllowed):
+		status = 400
+	case errors.Is(err, errLarge):
+		status = 413
+	case errors.Is(err, errGateway):
+		status = 502
+	}
+	reply(w, status, policy.Project(s.currentPolicy(), contract.ProjectionInput{Err: err}))
+}
+
+func decode(w http.ResponseWriter, r *http.Request, out any) error {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	d.DisallowUnknownFields()
+	if d.Decode(out) != nil || d.Decode(new(any)) != io.EOF {
+		return control.ErrInvalidRequest
+	}
+	return nil
+}
+
+func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Email, Username, Password string }
+	if err := decode(w, r, &in); err != nil {
+		s.failure(w, err)
+		return
+	}
+	var u store.User
+	var err error
+	status := 200
+	if r.URL.Path == "/api/auth/register" {
+		status = 201
+		u, err = s.auth.Register(w, r, in.Email, in.Username, in.Password)
+	} else {
+		u, err = s.auth.Login(w, r, in.Email, in.Password)
+	}
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	reply(w, status, object{"user": u})
+}
+
+func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request, u store.User) error {
+	cfg, err := s.db.Settings(r.Context())
+	if err != nil {
+		return err
+	}
+	if !cfg.Policy.AllowModelSelection {
+		cfg.AllowedModels = []string{}
+	}
+	info, err := s.sandbox.Status(r.Context(), u.ID)
+	if err != nil {
+		return err
+	}
+	reply(w, 200, object{"user": u, "policy": cfg.Policy, "allowed_models": cfg.AllowedModels, "sandbox": info})
+	return nil
 }

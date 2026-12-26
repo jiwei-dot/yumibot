@@ -1,0 +1,551 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"iter"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/control"
+	"github.com/jiwei/agent-sandbox/internal/fsroot"
+	"github.com/jiwei/agent-sandbox/internal/policy"
+	"github.com/jiwei/agent-sandbox/internal/store"
+)
+
+type runtimeStub struct {
+	dir      string
+	vnc      net.Conn
+	released chan struct{}
+	runs     chan contract.RunSpec
+}
+
+func (rt *runtimeStub) Status(_ context.Context, id string) (contract.SandboxInfo, error) {
+	return contract.SandboxInfo{ID: "box-" + id, UserID: id, State: contract.SandboxRunning}, nil
+}
+func (rt *runtimeStub) Wake(ctx context.Context, id string) (contract.SandboxInfo, error) {
+	return rt.Status(ctx, id)
+}
+func (rt *runtimeStub) Reset(ctx context.Context, id string) (contract.SandboxInfo, error) {
+	info, err := rt.Status(ctx, id)
+	info.State = contract.SandboxStopped
+	return info, err
+}
+func (rt *runtimeStub) WorkspaceDir(id string) (string, error) { return rt.dir, nil }
+func (rt *runtimeStub) AcquireVNC(context.Context, string) (net.Conn, func(), error) {
+	return rt.vnc, func() { close(rt.released) }, nil
+}
+func (rt *runtimeStub) StartRun(_ context.Context, s contract.RunSpec) (contract.RunHandle, error) {
+	rt.runs <- s
+	return contract.RunHandle{TurnID: s.TurnID}, nil
+}
+func (rt *runtimeStub) StreamRun(ctx context.Context, _ string) iter.Seq2[contract.RunChunk, error] {
+	return func(yield func(contract.RunChunk, error) bool) {
+		if yield(contract.RunChunk{Data: []byte("live detail")}, nil) {
+			<-ctx.Done()
+		}
+	}
+}
+func (rt *runtimeStub) KillTree(context.Context, string) error { return nil }
+func (rt *runtimeStub) Health(context.Context) error           { return nil }
+
+type engine struct{}
+
+func (engine) Kind() contract.EngineKind { return contract.EngineCodex }
+func (engine) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
+	return contract.RunSpec{Stdin: in.Prompt}, nil
+}
+func (engine) ParseStream(_ string, stream iter.Seq2[contract.RunChunk, error]) iter.Seq2[contract.TurnEvent, error] {
+	return func(yield func(contract.TurnEvent, error) bool) {
+		for data, err := range stream {
+			if !yield(contract.TurnEvent{Kind: contract.EventDetail, Text: string(data.Data)}, err) {
+				return
+			}
+		}
+	}
+}
+
+type gateway struct {
+	leases  sync.Map
+	quota   contract.UserQuota
+	quotaID string
+	filter  contract.UsageFilter
+}
+
+func (g *gateway) IssueLease(_ context.Context, r contract.LeaseRequest) (contract.Lease, error) {
+	token := "ticket-" + r.TurnID
+	g.leases.Store(token, r)
+	return contract.Lease{Token: token}, nil
+}
+func (g *gateway) VerifyLease(_ context.Context, token string, _ contract.LeaseScope) (contract.LeaseClaims, error) {
+	v, ok := g.leases.Load(token)
+	if !ok {
+		return contract.LeaseClaims{}, errors.New("invalid lease")
+	}
+	r := v.(contract.LeaseRequest)
+	return contract.LeaseClaims{TurnID: r.TurnID, RootTurnID: r.RootTurnID, ParentTurnID: r.ParentTurnID, UserID: r.UserID, SandboxID: r.SandboxID, ThreadID: r.ThreadID, Scopes: r.Scopes}, nil
+}
+func (g *gateway) RevokeTree(context.Context, string) error { return nil }
+func (g *gateway) SyncUserQuota(_ context.Context, id string, q contract.UserQuota) error {
+	g.quotaID, g.quota = id, q
+	return nil
+}
+func (g *gateway) QueryUsage(_ context.Context, f contract.UsageFilter) (contract.UsageSummary, error) {
+	g.filter = f
+	return contract.UsageSummary{CostMicros: 42}, nil
+}
+
+type fixture struct {
+	*Server
+	rt       *runtimeStub
+	gw       *gateway
+	public   http.Handler
+	internal http.Handler
+	url      string
+}
+
+type browser struct {
+	store.User
+	cookie *http.Cookie
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	db, err := store.Open(":memory:")
+	check(t, err)
+	t.Cleanup(func() { db.Close() })
+	rt := &runtimeStub{dir: t.TempDir(), runs: make(chan contract.RunSpec, 10), released: make(chan struct{})}
+	gw := &gateway{}
+	srv := New(Config{Store: db, Sandbox: rt, Control: control.Config{Gateway: gw, AllowedModels: []string{"manual", "excluded"},
+		Acquire: func(ctx context.Context, user, box string) (contract.TurnRunnerClient, func(), error) {
+			if box != "box-"+user {
+				return nil, nil, errors.New("wrong sandbox")
+			}
+			return rt, func() {}, nil
+		},
+		Resolve: func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
+			return engine{}, mode, nil
+		},
+	}})
+	h := srv.Handler()
+	hs := httptest.NewServer(h)
+	t.Cleanup(hs.Close)
+	return &fixture{srv, rt, gw, h, srv.DelegateHandler(), "ws" + strings.TrimPrefix(hs.URL, "http")}
+}
+
+func request(t *testing.T, h http.Handler, b browser, method, path, body string, want int) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if b.cookie != nil {
+		r.AddCookie(b.cookie)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != want {
+		t.Fatalf("%s %s: got %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+	}
+	return w
+}
+func (f *fixture) call(t *testing.T, b browser, method, path, body string, status int) string {
+	t.Helper()
+	return request(t, f.public, b, method, path, body, status).Body.String()
+}
+func (f *fixture) register(t *testing.T, name string) browser {
+	t.Helper()
+	w := request(t, f.public, browser{}, "POST", "/api/auth/register", fmt.Sprintf(`{"email":"%s@example.org","username":"%s","password":"test-pass"}`, name, name), 201)
+	var response struct{ User store.User }
+	check(t, json.Unmarshal(w.Body.Bytes(), &response))
+	return browser{response.User, w.Result().Cookies()[0]}
+}
+func (f *fixture) create(t *testing.T, b browser) string {
+	t.Helper()
+	var v struct{ Thread store.Thread }
+	check(t, json.Unmarshal([]byte(f.call(t, b, "POST", "/api/threads", `{"title":"Example"}`, 201)), &v))
+	if v.Thread.ID == "" {
+		t.Fatal("missing thread id")
+	}
+	return v.Thread.ID
+}
+func (f *fixture) dial(t *testing.T, b browser, path string) *websocket.Conn {
+	t.Helper()
+	c, _, err := websocket.DefaultDialer.Dial(f.url+path, http.Header{"Cookie": {b.cookie.String()}})
+	check(t, err)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+func readEvent(t *testing.T, c *websocket.Conn) string {
+	t.Helper()
+	check(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
+	kind, data, err := c.ReadMessage()
+	check(t, err)
+	if kind != websocket.TextMessage {
+		t.Fatal(kind)
+	}
+	return string(data)
+}
+func contains(t *testing.T, text string, want bool, values ...string) {
+	t.Helper()
+	for _, value := range values {
+		if strings.Contains(text, value) != want {
+			t.Fatalf("contains %q = %v wanted in %s", value, want, text)
+		}
+	}
+}
+
+func TestAuthAndAdminAccess(t *testing.T) {
+	f := setup(t)
+	for _, p := range []string{"/api/auth/me", "/api/bootstrap", "/api/threads", "/api/events", "/api/sandbox/vnc", "/api/sandbox/download", "/api/admin/users"} {
+		f.call(t, browser{}, "GET", p, "", 401)
+	}
+	a, b := f.register(t, "admin"), f.register(t, "user")
+	if a.Role != "admin" || b.Role != "user" {
+		t.Fatal(a.Role, b.Role)
+	}
+	me := f.call(t, a, "GET", "/api/auth/me", "", 200)
+	contains(t, me, true, a.Email)
+	contains(t, me, false, "password", "hash", a.cookie.Value)
+	for _, s := range []string{"GET policy", "PUT policy", "GET users", "PUT quotas/" + b.ID, "GET usage", "GET pools", "POST accounts", "DELETE accounts/x", "PUT pools/x"} {
+		method, name, _ := strings.Cut(s, " ")
+		f.call(t, b, method, "/api/admin/"+name, "{}", 403)
+	}
+	f.call(t, b, "POST", "/api/auth/logout", "", 204)
+	f.call(t, b, "GET", "/api/auth/me", "", 401)
+	f.call(t, browser{}, "POST", "/api/auth/login", `{"email":"user@example.org","password":"wrong"}`, 401)
+	w := request(t, f.public, browser{}, "POST", "/api/auth/login", `{"email":"user@example.org","password":"test-pass"}`, 200)
+	if w.Result().Cookies()[0].Value == b.cookie.Value {
+		t.Fatal("cookie reused")
+	}
+	f.call(t, a, "PUT", "/api/admin/quotas/"+b.ID, `{"daily_api_micros":12,"requests_per_minute":9}`, 200)
+	if f.gw.quotaID != b.ID || f.gw.quota.DailyAPIMicros != 12 {
+		t.Fatal("quota not synced")
+	}
+	contains(t, f.call(t, a, "GET", "/api/admin/users", "", 200), true, `"daily_api_micros":12`, b.Email)
+	contains(t, f.call(t, a, "GET", "/api/admin/usage?user_id="+b.ID+"&turn_id=t", "", 200), true, `"cost_micros":42`)
+	if f.gw.filter.UserID != b.ID || f.gw.filter.TurnID != "t" {
+		t.Fatal(f.gw.filter)
+	}
+	f.call(t, a, "GET", "/api/admin/usage?from=bad", "", 400)
+	f.call(t, a, "GET", "/api/sandbox", "", 200)
+	f.call(t, a, "POST", "/api/sandbox/wake", "", 200)
+	contains(t, f.call(t, a, "POST", "/api/sandbox/reset", "", 200), true, "stopped")
+}
+
+func (f *fixture) uploadFile(t *testing.T, b browser, id, name string, data io.Reader, want int) string {
+	t.Helper()
+	var buf bytes.Buffer
+	form := multipart.NewWriter(&buf)
+	part, err := form.CreateFormFile("file", name)
+	check(t, err)
+	_, err = io.Copy(part, data)
+	check(t, err)
+	check(t, form.Close())
+	r := httptest.NewRequest("POST", "/api/threads/"+id+"/attachments", &buf)
+	r.AddCookie(b.cookie)
+	r.Header.Set("Content-Type", form.FormDataContentType())
+	w := httptest.NewRecorder()
+	f.public.ServeHTTP(w, r)
+	if w.Code != want {
+		t.Fatalf("%d: %s", w.Code, w.Body.String())
+	}
+	if want != 201 {
+		return ""
+	}
+	contains(t, w.Body.String(), false, "workspace", "user_id", "thread_id")
+	var v struct{ Attachment contract.ProjectedFile }
+	check(t, json.Unmarshal(w.Body.Bytes(), &v))
+	return v.Attachment.ID
+}
+
+func TestThreadOwnershipAndFiles(t *testing.T) {
+	f := setup(t)
+	a, b := f.register(t, "alice"), f.register(t, "bob")
+	th, other, foreign := f.create(t, a), f.create(t, a), f.create(t, b)
+	contains(t, f.call(t, a, "GET", "/api/threads", "", 200), false, foreign)
+	f.call(t, b, "GET", "/api/threads/"+th, "", 404)
+	f.call(t, b, "DELETE", "/api/threads/"+th, "", 404)
+	f.uploadFile(t, b, th, "x", strings.NewReader("wrong"), 404)
+	id := f.uploadFile(t, a, th, `..\report 1.csv`, strings.NewReader("test"), 201)
+	ref, err := f.db.Attachment(t.Context(), a.ID, th, id)
+	check(t, err)
+	rel := ".uploads/" + id + "-report_1.csv"
+	if ref.WorkspacePath != "/workspace/"+rel || ref.SizeBytes != 4 {
+		t.Fatal(ref)
+	}
+	w := request(t, f.public, a, "GET", "/api/sandbox/download?path="+rel, "", 200)
+	if w.Body.String() != "test" || w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Fatal(w.Header(), w.Body)
+	}
+	check(t, os.Symlink(rel, filepath.Join(f.rt.dir, "link")))
+	check(t, os.Symlink(t.TempDir(), filepath.Join(f.rt.dir, "escape")))
+	for _, bad := range []string{"link", "escape/foo", "../bad", "/etc/passwd", ".uploads"} {
+		f.call(t, a, "GET", "/api/sandbox/download?path="+bad, "", 404)
+	}
+	f.call(t, a, "GET", "/api/sandbox/files?path=escape", "", 400)
+	listing := f.call(t, a, "GET", "/api/sandbox/files", "", 200)
+	contains(t, listing, false, "link", "escape")
+	contains(t, listing, true, ".uploads", `"is_dir":true`)
+	contains(t, f.call(t, a, "GET", "/api/sandbox/files?path=.uploads", "", 200), true, id, `"size_bytes":4`)
+	for _, tc := range []struct {
+		b      browser
+		th, id string
+	}{{a, other, id}, {b, foreign, id}, {a, th, "missing"}, {b, th, id}} {
+		f.call(t, tc.b, "POST", "/api/threads/"+tc.th+"/turns", fmt.Sprintf(`{"prompt":"read","attachment_ids":["%s"]}`, tc.id), 404)
+	}
+	if len(f.rt.runs) != 0 {
+		t.Fatal("foreign attachment launched")
+	}
+	body := f.call(t, a, "POST", "/api/threads/"+th+"/turns", fmt.Sprintf(`{"prompt":"read","attachment_ids":["%s"]}`, id), 202)
+	run := <-f.rt.runs
+	contains(t, body, true, run.TurnID)
+	contains(t, body, false, "engine", "model", "workspace")
+	contains(t, run.Stdin, true, "read", ref.WorkspacePath)
+	f.call(t, b, "POST", "/api/turns/"+run.TurnID+"/cancel", "", 403)
+	f.call(t, a, "POST", "/api/turns/"+run.TurnID+"/cancel", "", 200)
+	contains(t, f.call(t, a, "GET", "/api/threads/"+th, "", 200), true, "canceled")
+	f.call(t, a, "DELETE", "/api/threads/"+th, "", 204)
+	f.call(t, a, "GET", "/api/threads/"+th, "", 404)
+}
+
+func TestUploadLimitsAndSymlink(t *testing.T) {
+	f := setup(t)
+	b := f.register(t, "b")
+	id := f.create(t, b)
+	f.uploadFile(t, b, id, "big", bytes.NewReader(make([]byte, maxUpload+1)), 413)
+	root, err := fsroot.Open(f.rt.dir)
+	check(t, err)
+	defer root.Close()
+	files, err := root.ListDir(".")
+	check(t, err)
+	if len(files) != 0 {
+		t.Fatal("oversized upload left files")
+	}
+	check(t, os.Symlink(t.TempDir(), filepath.Join(f.rt.dir, ".uploads")))
+	f.uploadFile(t, b, id, "doc", strings.NewReader("small"), 400)
+}
+
+func TestPolicyMatrixRESTAndWS(t *testing.T) {
+	f := setup(t)
+	a, b := f.register(t, "admin"), f.register(t, "friend")
+	th := f.create(t, b)
+	root := contract.Turn{ID: "main", RootTurnID: "main", UserID: b.ID, ThreadID: th, SandboxID: "box", Engine: contract.EngineCodex, Model: "private-model", Status: contract.TurnRunning}
+	child := root
+	child.ID, child.ParentTurnID = "child", "main"
+	check(t, f.db.CreateTurn(t.Context(), root, "root prompt"))
+	check(t, f.db.CreateTurn(t.Context(), child, "private child prompt"))
+	events := []contract.TurnEvent{
+		{TurnID: "main", Sequence: 1, Kind: contract.EventDetail, Text: "detail-log"},
+		{TurnID: "child", Sequence: 1, Kind: contract.EventAnswer, Text: "child-output"},
+		{TurnID: "main", Sequence: 2, Kind: contract.EventProgress, Text: "shell-progress"},
+		{TurnID: "main", Sequence: 3, Kind: contract.EventError, Text: "secret-error"},
+		{TurnID: "main", Sequence: 4, Kind: contract.EventAnswer, Text: "finished\nAuthorization: Bearer secret-key"},
+	}
+	for _, e := range events {
+		check(t, f.db.AppendEvent(t.Context(), e))
+	}
+	for i := range 8 {
+		t.Run(fmt.Sprintf("%03b", i), func(t *testing.T) {
+			p := contract.ProductPolicy{AllowModelSelection: i&1 != 0, ShowExecutionDetails: i&2 != 0, AllowMultiAgent: i&4 != 0}
+			settings := store.Settings{Policy: p, AllowedModels: []string{"manual"}}
+			data, err := json.Marshal(settings)
+			check(t, err)
+			f.call(t, a, "PUT", "/api/admin/policy", string(data), 200)
+			contains(t, f.call(t, a, "GET", "/api/admin/policy", "", 200), true, `"allowed_models":["manual"]`)
+			bootstrap := f.call(t, b, "GET", "/api/bootstrap", "", 200)
+			contains(t, bootstrap, p.AllowModelSelection, `"allowed_models":["manual"]`)
+			contains(t, bootstrap, !p.AllowModelSelection, `"allowed_models":[]`)
+			endpoint := "/api/threads/" + th
+			history := f.call(t, b, "GET", endpoint, "", 200)
+			contains(t, history, true, "root prompt", "created_at")
+			if strings.Count(history, "created_at") != 1 {
+				t.Fatal(history)
+			}
+			conn := f.dial(t, b, "/api/events")
+			defer conn.Close()
+			// Simulate enqueued updates from before a policy change, and an
+			// unrelated user's update. Neither can bypass the live projection.
+			full := contract.ProductPolicy{ShowExecutionDetails: true}
+			f.Emit(a.ID, th, policy.ProjectEvent(full, root, events[4]))
+			for _, e := range events {
+				turn := root
+				if e.TurnID == child.ID {
+					turn = child
+				}
+				f.Emit(b.ID, th, policy.ProjectEvent(full, turn, e))
+			}
+			var live string
+			for range len(events) {
+				msg := readEvent(t, conn)
+				live += msg
+				if strings.Contains(msg, "finished") {
+					break
+				}
+			}
+			for _, out := range []string{history, live} {
+				contains(t, out, true, "finished", "[redacted]", "request_failed")
+				contains(t, out, false, "private child prompt", "secret-key", "secret-error", "sandbox_id", "user_id")
+				contains(t, out, p.ShowExecutionDetails, "codex", "private-model", "detail-log", "child-output", "shell-progress")
+				contains(t, out, !p.ShowExecutionDetails, "Working…")
+			}
+			f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"excluded"}`, 400)
+			if !p.AllowModelSelection {
+				f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"manual"}`, 400)
+			}
+			status := 403
+			if p.AllowMultiAgent {
+				status = 401
+			}
+			request(t, f.internal, browser{}, "POST", "/internal/mcp", "{}", status)
+			f.call(t, a, "POST", "/internal/mcp", "{}", 404)
+		})
+	}
+}
+
+func TestOrchestratorEmitAndDelegation(t *testing.T) {
+	f := setup(t)
+	a := f.register(t, "a")
+	th := f.create(t, a)
+	p := `{"policy":{"show_execution_details":true,"allow_model_selection":true,"allow_multi_agent":true},"allowed_models":["manual"]}`
+	f.call(t, a, "PUT", "/api/admin/policy", p, 200)
+	c := f.dial(t, a, "/api/events")
+	response := f.call(t, a, "POST", "/api/threads/"+th+"/turns", `{"prompt":"run","model":"manual"}`, 202)
+	root := <-f.rt.runs
+	t.Cleanup(func() { _ = f.turns.CancelTurn(a.ID, root.TurnID) })
+	contains(t, response, true, root.TurnID, "manual")
+	contains(t, readEvent(t, c), true, root.TurnID, "running")
+	contains(t, readEvent(t, c), true, "live detail")
+	delegate := func(want int) {
+		r := httptest.NewRequest("POST", "/internal/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"prompt":"review","mode":"async","user_id":"forged"}}}`))
+		r.Header.Set("Authorization", "Bearer ticket-"+root.TurnID)
+		w := httptest.NewRecorder()
+		f.internal.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("delegate %d: %s", w.Code, w.Body.String())
+		}
+		if want == 200 {
+			contains(t, w.Body.String(), true, "task_id")
+		}
+	}
+	delegate(200)
+	child := <-f.rt.runs
+	if child.ParentTurnID != root.TurnID || child.RootTurnID != root.TurnID {
+		t.Fatal(child)
+	}
+	contains(t, readEvent(t, c), true, child.TurnID, "running")
+	f.call(t, a, "PUT", "/api/admin/policy", `{"policy":{},"allowed_models":[]}`, 200)
+	delegate(403)
+	f.call(t, a, "POST", "/api/turns/"+root.TurnID+"/cancel", "", 200)
+	history := f.call(t, a, "GET", "/api/threads/"+th, "", 200)
+	contains(t, history, true, "canceled")
+	contains(t, history, false, "live detail", "manual", child.TurnID)
+}
+
+func TestVNCBinaryAndRelease(t *testing.T) {
+	f := setup(t)
+	b := f.register(t, "a")
+	client, peer := net.Pipe()
+	defer peer.Close()
+	f.rt.vnc = client
+	c := f.dial(t, b, "/api/sandbox/vnc")
+	check(t, peer.SetDeadline(time.Now().Add(3*time.Second)))
+	check(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
+	greeting := []byte("RFB 003.008\n")
+	_, err := peer.Write(greeting)
+	check(t, err)
+	kind, got, err := c.ReadMessage()
+	check(t, err)
+	if kind != websocket.BinaryMessage || !bytes.Equal(got, greeting) {
+		t.Fatal(kind, got)
+	}
+	data := []byte{0, 1, 255, 0}
+	check(t, c.WriteMessage(websocket.BinaryMessage, data))
+	buf := make([]byte, len(data))
+	_, err = io.ReadFull(peer, buf)
+	check(t, err)
+	if !bytes.Equal(buf, data) {
+		t.Fatal(buf)
+	}
+	select {
+	case <-f.rt.released:
+		t.Fatal("released while active")
+	default:
+	}
+	check(t, c.Close())
+	select {
+	case <-f.rt.released:
+	case <-time.After(3 * time.Second):
+		t.Fatal("activity leaked")
+	}
+}
+
+func TestGatewayProvisioning(t *testing.T) {
+	f := setup(t)
+	b := f.register(t, "admin")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer control-key" || r.Header.Get("Cookie") != "" {
+			t.Error("wrong gateway headers")
+		}
+		w.Header().Set("Set-Cookie", "token=secret")
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET /control/pools":
+			io.WriteString(w, `[{"id":"p","name":"pool","secret":"bad-secret"}]`)
+		case "GET /control/accounts?engine_family=codex":
+			io.WriteString(w, `[{"id":"a","credential":{"api_key":"bad-secret"},"access_token":"bad-secret","metadata":{"refresh_token":"bad-secret","reserve_micros":3}}]`)
+		case "POST /control/accounts", "PUT /control/accounts/a":
+			data, _ := io.ReadAll(r.Body)
+			if !bytes.Contains(data, []byte("write-only")) {
+				t.Error("missing write body")
+			}
+			io.WriteString(w, "bad-secret")
+		case "DELETE /control/pools/p", "DELETE /control/accounts/a", "PUT /control/pools/p", "POST /control/pools":
+			w.WriteHeader(204)
+		case "GET /control/accounts":
+			http.Error(w, "bad-secret", 500)
+		default:
+			t.Errorf("unexpected route %s %s", r.Method, r.URL)
+			w.WriteHeader(400)
+		}
+	}))
+	defer upstream.Close()
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"GET", "pools", "", 200}, {"GET", "accounts?engine_family=codex", "", 200}, {"GET", "accounts", "", 502},
+		{"PUT", "accounts/a", `{"credential":{"api_key":"write-only"}}`, 204},
+		{"POST", "accounts", `{"id":"a","credential":{"api_key":"write-only"}}`, 204},
+		{"PUT", "pools", `{"id":"p"}`, 204}, {"POST", "pools", `{"id":"p"}`, 204},
+		{"DELETE", "pools?id=p", "", 204}, {"DELETE", "accounts/a", "", 204},
+		{"DELETE", "accounts?id=..%2Fleases", "", 400},
+	} {
+		w := request(t, f.public, b, tc.method, "/api/admin/"+tc.path, tc.body, tc.status)
+		contains(t, w.Body.String(), false, "bad-secret", "credential", "access_token", "refresh_token", "control-key", "write-only")
+		if w.Header().Get("Set-Cookie") != "" {
+			t.Fatal("gateway headers exposed")
+		}
+		if tc.status == 200 && strings.Contains(tc.path, "accounts") {
+			contains(t, w.Body.String(), true, "reserve_micros")
+		}
+	}
+}

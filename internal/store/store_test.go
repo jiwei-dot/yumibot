@@ -1,230 +1,291 @@
 package store
 
 import (
+	"context"
+	"crypto/sha256"
 	"database/sql"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/model"
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/control"
 )
 
-func TestStoreProfilesSecretsAndThreads(t *testing.T) {
-	dir := t.TempDir()
-	st, err := Open(filepath.Join(dir, "zeno.db"), filepath.Join(dir, "keys", "master.key"))
+func must(t *testing.T, err error) {
+	t.Helper()
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatal(err)
 	}
-	defer st.Close()
-
-	// Sealed API key roundtrip and listing never exposes secret.
-	err = st.UpsertProfile(ProfileInput{
-		ID:        "p1",
-		Name:      "DeepSeek",
-		Engine:    model.EngineClaude,
-		AuthMode:  model.AuthModeAPIKey,
-		APIFormat: model.APIFormatAnthropic,
-		BaseURL:   "https://api.deepseek.com/anthropic/",
-		APIKey:    "sk-secret-123456",
-		ModelID:   "deepseek-chat",
-		Enabled:   true,
-		IsDefault: true,
-	})
-	if err != nil {
-		t.Fatalf("UpsertProfile: %v", err)
+}
+func database(t *testing.T) *Store {
+	t.Helper()
+	db, err := Open(filepath.Join(t.TempDir(), "zeno.db"))
+	must(t, err)
+	t.Cleanup(func() { must(t, db.Close()) })
+	return db
+}
+func user(t *testing.T, s *Store, name string) User {
+	t.Helper()
+	u, err := s.CreateUser(t.Context(), name+"@example.org", name, []byte("hash"))
+	must(t, err)
+	return u
+}
+func TestRegistrationAndSessions(t *testing.T) {
+	s := database(t)
+	ctx := t.Context()
+	var journal string
+	must(t, s.db.QueryRow("PRAGMA journal_mode").Scan(&journal))
+	if journal != "wal" {
+		t.Fatal(journal)
 	}
-
-	list, err := st.ListProfiles(false)
-	if err != nil || len(list) != 1 {
-		t.Fatalf("ListProfiles: len=%d err=%v", len(list), err)
+	var admins atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Go(func() {
+			name := fmt.Sprintf("user%d", i)
+			u, err := s.CreateUser(ctx, name+"@example.org", name, []byte("hash"))
+			if err != nil {
+				t.Error(err)
+			}
+			if u.Role == "admin" {
+				admins.Add(1)
+			}
+		})
 	}
-	if !list[0].APIKeySet || list[0].BaseURL != "https://api.deepseek.com/anthropic" {
-		t.Fatalf("unexpected profile metadata: %+v", list[0])
+	wg.Wait()
+	if admins.Load() != 1 {
+		t.Fatal(admins.Load())
 	}
-
-	_, plain, err := st.ResolveProfileSecret("p1")
-	if err != nil || plain != "sk-secret-123456" {
-		t.Fatalf("ResolveProfileSecret: plain=%q err=%v", plain, err)
-	}
-
-	// KeepExistingKey preserves sealed secret when edited without entering a new key.
-	err = st.UpsertProfile(ProfileInput{
-		ID:              "p1",
-		Name:            "DeepSeek Updated",
-		Engine:          model.EngineClaude,
-		AuthMode:        model.AuthModeAPIKey,
-		APIFormat:       model.APIFormatAnthropic,
-		BaseURL:         "https://api.deepseek.com/anthropic",
-		KeepExistingKey: true,
-		ModelID:         "deepseek-reasoner",
-		Enabled:         true,
-		IsDefault:       true,
-	})
-	if err != nil {
-		t.Fatalf("UpsertProfile KeepExistingKey: %v", err)
-	}
-	_, plain2, err := st.ResolveProfileSecret("p1")
-	if err != nil || plain2 != "sk-secret-123456" {
-		t.Fatalf("expected preserved key, got %q err=%v", plain2, err)
-	}
-
-	// User + Thread + Items + Provider session + delta lookup.
-	now := time.Now()
-	if err := st.CreateUser(model.User{
-		ID:        "u1",
-		Email:     "alice@example.com",
-		Username:  "alice",
-		Role:      "admin",
-		CreatedAt: now,
-	}, "hash"); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-
-	th := model.Thread{
-		ID:        "th1",
-		UserID:    "u1",
-		Title:     "Test Thread",
-		ProfileID: "p1",
-		Engine:    model.EngineClaude,
-		ModelID:   "deepseek-chat",
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	if err := st.CreateThread(th); err != nil {
-		t.Fatalf("CreateThread: %v", err)
-	}
-
-	it1 := model.ThreadItem{ID: "i1", ThreadID: "th1", TurnID: "t1", Role: "user", Text: "hi", Status: "completed", CreatedAt: now, UpdatedAt: now}
-	it2 := model.ThreadItem{ID: "i2", ThreadID: "th1", TurnID: "t1", Role: "assistant", Engine: model.EngineClaude, Text: "hello", Status: "completed", CreatedAt: now, UpdatedAt: now}
-	it3 := model.ThreadItem{ID: "i3", ThreadID: "th1", TurnID: "t2", Role: "user", Text: "switch", Status: "completed", CreatedAt: now, UpdatedAt: now}
-	for _, it := range []model.ThreadItem{it1, it2, it3} {
-		if err := st.UpsertThreadItem(it); err != nil {
-			t.Fatalf("UpsertThreadItem: %v", err)
+	for _, v := range [][2]string{{"USER0@example.org", "x"}, {"x@example.org", "USER0"}} {
+		if _, err := s.CreateUser(ctx, v[0], v[1], []byte("hash")); !errors.Is(err, ErrDuplicateUser) {
+			t.Fatal(err)
 		}
 	}
-
-	if err := st.SetProviderSession("th1", model.EngineClaude, "claude-sess-1", "i2"); err != nil {
-		t.Fatalf("SetProviderSession: %v", err)
+	u, _, err := s.Credentials(ctx, "user0@example.org")
+	must(t, err)
+	must(t, s.CreateSession(ctx, u.ID, "expired", time.Now().Add(-time.Minute)))
+	if _, err = s.SessionUser(ctx, "expired"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
 	}
-	pid, lastID, err := st.GetProviderSession("th1", model.EngineClaude)
-	if err != nil || pid != "claude-sess-1" || lastID != "i2" {
-		t.Fatalf("GetProviderSession: pid=%q last=%q err=%v", pid, lastID, err)
+	must(t, s.CreateSession(ctx, u.ID, "opaque", time.Now().Add(time.Hour)))
+	hash := sha256.Sum256([]byte("opaque"))
+	var saved []byte
+	must(t, s.db.QueryRow("SELECT token_hash FROM sessions").Scan(&saved))
+	if string(hash[:]) != string(saved) {
+		t.Fatal("raw or incorrect token")
 	}
-	delta, err := st.ListItemsSince("th1", "i2")
-	if err != nil || len(delta) != 1 || delta[0].ID != "i3" {
-		t.Fatalf("ListItemsSince: got %+v err=%v", delta, err)
+	got, err := s.SessionUser(ctx, "opaque")
+	must(t, err)
+	if got != u {
+		t.Fatalf("got %v want %v", got, u)
+	}
+	if err = s.RenewSession(ctx, "foreign", "opaque", time.Now().Add(time.Hour)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	must(t, s.RenewSession(ctx, u.ID, "opaque", time.Now().Add(time.Hour)))
+	must(t, s.ChangePassword(ctx, u.ID, []byte("new hash")))
+	if _, err = s.SessionUser(ctx, "opaque"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
 	}
 }
 
-func TestTimelineJSONMigrationAndRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "legacy.db")
-	raw, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
+func TestSettingsAndQuotas(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "zeno.db")
+	s, err := Open(path)
+	must(t, err)
+	ctx := t.Context()
+	got, err := s.Settings(ctx)
+	must(t, err)
+	if got.Policy != (contract.ProductPolicy{}) || got.AllowedModels == nil {
+		t.Fatalf("%+v", got)
 	}
-	legacy := `
-CREATE TABLE users (
-	id TEXT PRIMARY KEY,
-	email TEXT NOT NULL UNIQUE,
-	username TEXT NOT NULL UNIQUE,
-	password_hash TEXT NOT NULL,
-	role TEXT NOT NULL,
-	created_at INTEGER NOT NULL
-);
-CREATE TABLE threads (
-	id TEXT PRIMARY KEY,
-	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-	title TEXT NOT NULL,
-	profile_id TEXT NOT NULL DEFAULT '',
-	engine TEXT NOT NULL,
-	model_id TEXT NOT NULL,
-	created_at INTEGER NOT NULL,
-	updated_at INTEGER NOT NULL
-);
-CREATE TABLE thread_items (
-	id TEXT PRIMARY KEY,
-	thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-	seq INTEGER NOT NULL,
-	turn_id TEXT NOT NULL,
-	role TEXT NOT NULL,
-	engine TEXT NOT NULL DEFAULT '',
-	model_id TEXT NOT NULL DEFAULT '',
-	text TEXT NOT NULL DEFAULT '',
-	thinking TEXT NOT NULL DEFAULT '',
-	steps_json TEXT NOT NULL DEFAULT '[]',
-	attachments_json TEXT NOT NULL DEFAULT '[]',
-	status TEXT NOT NULL,
-	error_msg TEXT NOT NULL DEFAULT '',
-	created_at INTEGER NOT NULL,
-	updated_at INTEGER NOT NULL
-);
-INSERT INTO users (id, email, username, password_hash, role, created_at) VALUES ('u1', 'a@example.com', 'alice', 'hash', 'user', 1);
-INSERT INTO threads (id, user_id, title, profile_id, engine, model_id, created_at, updated_at) VALUES ('th1', 'u1', 'Legacy', '', 'claude', 'm', 1, 1);
-INSERT INTO thread_items (id, thread_id, seq, turn_id, role, engine, model_id, text, thinking, steps_json, attachments_json, status, error_msg, created_at, updated_at)
-VALUES ('i1', 'th1', 1, 't1', 'assistant', 'claude', 'm', 'old answer', 'old thought', '[{"id":"s1","name":"file_read","done":true}]', '[]', 'completed', '', 1, 1);
-`
-	if _, err := raw.Exec(legacy); err != nil {
-		t.Fatalf("legacy schema: %v", err)
+	a, b := user(t, s, "a"), user(t, s, "b")
+	want := Settings{contract.ProductPolicy{AllowMultiAgent: true}, []string{"a", "b"}}
+	must(t, s.SaveSettings(ctx, want))
+	q := contract.UserQuota{RequestsPerMinute: 50}
+	must(t, s.SaveQuota(ctx, a.ID, q))
+	if err = s.SaveQuota(ctx, "absent", q); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
 	}
-	if err := raw.Close(); err != nil {
-		t.Fatalf("close legacy: %v", err)
+	if err = s.SaveQuota(ctx, b.ID, contract.UserQuota{DailyAPIMicros: -1}); err == nil {
+		t.Fatal("negative quota")
 	}
+	must(t, s.Close())
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	got, err = s.Settings(ctx)
+	must(t, err)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v", got)
+	}
+	quota, err := s.Quota(ctx, a.ID)
+	must(t, err)
+	if quota != q {
+		t.Fatal(quota)
+	}
+	users, err := s.Users(ctx)
+	must(t, err)
+	if !reflect.DeepEqual(users, []UserQuota{{a, q}, {b, contract.UserQuota{}}}) {
+		t.Fatalf("%+v", users)
+	}
+	must(t, s.DeleteUser(ctx, a.ID))
+	if _, err = s.User(ctx, a.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+}
 
-	st, err := Open(dbPath, filepath.Join(dir, "master.key"))
-	if err != nil {
-		t.Fatalf("Open migrated: %v", err)
+func TestThreadAndAttachmentIsolation(t *testing.T) {
+	s := database(t)
+	ctx := t.Context()
+	a, b := user(t, s, "alice"), user(t, s, "bob")
+	th, err := s.CreateThread(ctx, a.ID, "first")
+	must(t, err)
+	th2, err := s.CreateThread(ctx, a.ID, "second")
+	must(t, err)
+	must(t, s.RenameThread(ctx, a.ID, th.ID, "edited"))
+	list, err := s.Threads(ctx, a.ID)
+	must(t, err)
+	if len(list) != 2 || list[0].Title != "edited" {
+		t.Fatal(list)
 	}
-	items, err := st.ListThreadItems("th1")
-	if err != nil {
-		t.Fatalf("ListThreadItems: %v", err)
+	att := contract.AttachmentRef{ID: "f", UserID: b.ID, ThreadID: th.ID, Name: "report", WorkspacePath: "/workspace/report", SizeBytes: 3}
+	if s.CreateAttachment(ctx, att) == nil {
+		t.Fatal("foreign owner")
 	}
-	if len(items) != 1 || items[0].Text != "old answer" || items[0].Thinking != "old thought" || len(items[0].Timeline) != 0 {
-		t.Fatalf("legacy row not preserved: %+v", items)
+	att.UserID = a.ID
+	must(t, s.CreateAttachment(ctx, att))
+	if _, err = s.Thread(ctx, b.ID, th.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
 	}
-	if len(items[0].Steps) != 1 || items[0].Steps[0].Name != "file_read" {
-		t.Fatalf("legacy steps: %+v", items[0].Steps)
+	if err = s.DeleteThread(ctx, b.ID, th.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
 	}
+	for _, pair := range [][2]string{{b.ID, th.ID}, {a.ID, th2.ID}} {
+		if _, err = s.Attachment(ctx, pair[0], pair[1], "f"); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+		if err = s.DeleteAttachment(ctx, pair[0], pair[1], "f"); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+	}
+	att.Name = "updated"
+	must(t, s.RenameAttachment(ctx, a.ID, th.ID, "f", att.Name))
+	got, err := s.Attachment(ctx, a.ID, th.ID, "f")
+	must(t, err)
+	if got != att {
+		t.Fatal(got)
+	}
+	must(t, s.DeleteThread(ctx, a.ID, th.ID))
+	if _, err = s.Attachment(ctx, a.ID, th.ID, "f"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+}
 
-	now := time.UnixMilli(50)
-	updated := items[0]
-	updated.Timeline = []model.TimelineBlock{
-		{Kind: "thinking", Text: "plan"},
-		{Kind: "tool", StepID: "s1"},
-		{Kind: "text", Text: "ok"},
+func TestTurnTreeAndHandoff(t *testing.T) {
+	s := database(t)
+	ctx := t.Context()
+	a, b := user(t, s, "alice"), user(t, s, "bob")
+	th, err := s.CreateThread(ctx, a.ID, "hi")
+	must(t, err)
+	root := contract.Turn{ID: "r", RootTurnID: "r", UserID: a.ID, ThreadID: th.ID, SandboxID: "box", Engine: contract.EngineCodex, Status: contract.TurnRunning}
+	must(t, s.CreateTurn(ctx, root, "hello"))
+	child := root
+	child.ID, child.ParentTurnID = "c", "r"
+	for _, field := range []string{"RootTurnID", "UserID", "SandboxID", "ThreadID", "ParentTurnID"} {
+		bad := child
+		reflect.ValueOf(&bad).Elem().FieldByName(field).SetString("wrong")
+		if s.CreateTurn(ctx, bad, "bad") == nil {
+			t.Fatal(field)
+		}
 	}
-	updated.Steps = []model.ToolStep{{ID: "s1", Name: "bash_exec", StartedAt: 10, DurationMs: 27, Done: true}}
-	updated.Text = "ok"
-	updated.Phase = "tool"
-	updated.UpdatedAt = now
-	if err := st.UpsertThreadItem(updated); err != nil {
-		t.Fatalf("UpsertThreadItem: %v", err)
+	must(t, s.CreateTurn(ctx, child, "private"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning, ProviderThreadID: "session"}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "c", Sequence: 1, Kind: contract.EventAnswer, Text: "private", ProviderThreadID: "other"}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 2, Kind: contract.EventAnswer, Text: "world"}))
+	f := &contract.AttachmentRef{ID: "f", UserID: a.ID, ThreadID: th.ID, Name: "file"}
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 3, Kind: contract.EventFile, File: f}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 4, Kind: contract.EventStatus, Status: contract.TurnSucceeded}))
+	if s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 4, Kind: contract.EventStatus, Status: contract.TurnFailed, ProviderThreadID: "bad"}) == nil {
+		t.Fatal("duplicate sequence")
 	}
-	since, err := st.ListItemsSince("th1", "")
-	if err != nil || len(since) != 1 {
-		t.Fatalf("ListItemsSince: %+v err=%v", since, err)
+	record, err := s.Turn(ctx, a.ID, th.ID, "r")
+	must(t, err)
+	if record.Status != contract.TurnSucceeded || len(record.Events) != 4 || *record.Events[2].File != *f || record.Events[0].Time.IsZero() {
+		t.Fatal(record)
 	}
-	got := since[0]
-	if len(got.Timeline) != 3 || got.Timeline[0].Text != "plan" || got.Timeline[1].StepID != "s1" || got.Timeline[2].Kind != "text" {
-		t.Fatalf("timeline roundtrip: %+v", got.Timeline)
+	input, err := s.Event(ctx, a.ID, th.ID, "r", 3)
+	must(t, err)
+	if input.Turn.Status != contract.TurnRunning || *input.Events[0].File != *f {
+		t.Fatal(input)
 	}
-	if len(got.Steps) != 1 || got.Steps[0].StartedAt != 10 || got.Steps[0].DurationMs != 27 {
-		t.Fatalf("step timing roundtrip: %+v", got.Steps)
+	if _, err = s.Event(ctx, b.ID, th.ID, "r", 1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
 	}
-	if got.Phase != "tool" {
-		t.Fatalf("phase roundtrip: %q", got.Phase)
+	next := root
+	next.ID, next.RootTurnID = "next", "next"
+	h, err := s.LoadHandoff(ctx, next)
+	must(t, err)
+	if h.SessionID != "session" || h.LastSyncedID == 0 || len(h.Messages) != 0 {
+		t.Fatalf("%+v", h)
 	}
-	if err := st.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	next.Engine = contract.EngineClaude
+	h, err = s.LoadHandoff(ctx, next)
+	must(t, err)
+	session, prompt := control.BuildHandoff(h, "next")
+	if session != "" || len(h.Messages) != 2 || !strings.Contains(prompt, "hello") || !strings.Contains(prompt, "world") || strings.Contains(prompt, "private") {
+		t.Fatal(prompt)
 	}
+	must(t, s.CreateTurn(ctx, next, "second"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "next", Sequence: 1, Kind: contract.EventAnswer, Text: "ok"}))
+	next.Engine, next.ID = contract.EngineCodex, "third"
+	h, err = s.LoadHandoff(ctx, next)
+	must(t, err)
+	if len(h.Messages) != 2 || h.Messages[0].Text != "second" || h.Messages[1].Text != "ok" {
+		t.Fatal(h)
+	}
+	must(t, s.InvalidateSession(ctx, a.ID, th.ID, next.Engine, "new"))
+	h, err = s.LoadHandoff(ctx, next)
+	must(t, err)
+	if len(h.Messages) != 4 || h.SessionID != "" {
+		t.Fatal(h)
+	}
+	next.UserID = b.ID
+	if _, err = s.LoadHandoff(ctx, next); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	must(t, s.DeleteTurn(ctx, a.ID, th.ID, "r"))
+	turns, err := s.Turns(ctx, a.ID, th.ID)
+	must(t, err)
+	if len(turns) != 1 || turns[0].ID != "next" {
+		t.Fatal(turns)
+	}
+	must(t, s.DeleteThread(ctx, a.ID, th.ID))
+}
 
-	reopened, err := Open(dbPath, filepath.Join(dir, "master.key"))
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
+func TestEventRollback(t *testing.T) {
+	s := database(t)
+	ctx := context.Background()
+	a := user(t, s, "a")
+	th, err := s.CreateThread(ctx, a.ID, "t")
+	must(t, err)
+	root := contract.Turn{ID: "r", RootTurnID: "r", UserID: a.ID, ThreadID: th.ID, Status: contract.TurnRunning}
+	must(t, s.CreateTurn(ctx, root, "hello"))
+	_, err = s.db.Exec("CREATE TRIGGER fail BEFORE INSERT ON thread_engine_sessions BEGIN SELECT RAISE(ABORT,'checkpoint failed'); END")
+	must(t, err)
+	if s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnSucceeded, ProviderThreadID: "x"}) == nil {
+		t.Fatal("missing failure")
 	}
-	defer reopened.Close()
-	again, err := reopened.ListThreadItems("th1")
-	if err != nil || len(again) != 1 || len(again[0].Timeline) != 3 || again[0].Timeline[1].StepID != "s1" || again[0].Phase != "tool" {
-		t.Fatalf("timeline after idempotent migration: %+v err=%v", again, err)
+	got, err := s.Turn(ctx, a.ID, th.ID, "r")
+	must(t, err)
+	if got.Status != contract.TurnRunning || len(got.Events) != 0 {
+		t.Fatal(got)
 	}
 }

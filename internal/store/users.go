@@ -1,0 +1,192 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jiwei/agent-sandbox/internal/contract"
+)
+
+type User struct {
+	ID        string    `json:"id"`
+	Email     string    `json:"email"`
+	Username  string    `json:"username"`
+	Role      string    `json:"role"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+var ErrDuplicateUser = errors.New("email or username already registered")
+
+// Registration determines the role in the same write that claims the identity.
+func (s *Store) CreateUser(ctx context.Context, email, username string, passwordHash []byte) (User, error) {
+	u := User{ID: uuid.NewString(), Email: email, Username: username, CreatedAt: time.Now().UTC()}
+	err := s.db.QueryRowContext(ctx, `INSERT INTO users(id,email,username,password_hash,role,created_at)
+ VALUES(?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM users) THEN 'user' ELSE 'admin' END,?)
+ ON CONFLICT DO NOTHING RETURNING role`, u.ID, email, username, passwordHash, u.CreatedAt).Scan(&u.Role)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrDuplicateUser
+	}
+	return u, err
+}
+
+func (s *Store) User(ctx context.Context, id string) (User, error) {
+	var u User
+	err := s.db.QueryRowContext(ctx, "SELECT id,email,username,role,created_at FROM users WHERE id=?", id).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt)
+	return u, err
+}
+
+func (s *Store) Credentials(ctx context.Context, email string) (User, []byte, error) {
+	var u User
+	var hash []byte
+	err := s.db.QueryRowContext(ctx, "SELECT id,email,username,role,created_at,password_hash FROM users WHERE email=?", email).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &hash)
+	return u, hash, err
+}
+
+func (s *Store) ChangePassword(ctx context.Context, userID string, hash []byte) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := changed(tx.ExecContext(ctx, "UPDATE users SET password_hash=? WHERE id=?", hash, userID)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id=?", userID)
+		return err
+	})
+}
+
+func (s *Store) DeleteUser(ctx context.Context, id string) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := changed(tx.ExecContext(ctx, "DELETE FROM users WHERE id=?", id)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key=?", quotaKey(id))
+		return err
+	})
+}
+
+func (s *Store) CreateSession(ctx context.Context, userID, token string, expires time.Time) error {
+	if token == "" {
+		return errors.New("empty session token")
+	}
+	hash := sha256.Sum256([]byte(token))
+	now := time.Now().UTC()
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at<=?", now); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)`, hash[:], userID, expires.UTC(), now)
+		return err
+	})
+}
+
+func (s *Store) SessionUser(ctx context.Context, token string) (User, error) {
+	hash := sha256.Sum256([]byte(token))
+	var u User
+	err := s.db.QueryRowContext(ctx, `SELECT u.id,u.email,u.username,u.role,u.created_at FROM sessions s JOIN users u ON s.user_id=u.id
+ WHERE s.token_hash=? AND s.expires_at>?`, hash[:], time.Now().UTC()).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt)
+	return u, err
+}
+
+func (s *Store) DeleteSession(ctx context.Context, token string) error {
+	hash := sha256.Sum256([]byte(token))
+	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions WHERE token_hash=?", hash[:])
+	return err
+}
+
+type Settings struct {
+	Policy        contract.ProductPolicy `json:"policy"`
+	AllowedModels []string               `json:"allowed_models"`
+}
+
+func (s *Store) Settings(ctx context.Context) (Settings, error) {
+	var p, m string
+	var out Settings
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT value_json FROM settings WHERE key='policy'),'{}'),
+ COALESCE((SELECT value_json FROM settings WHERE key='allowed_models'),'[]')`).Scan(&p, &m)
+	if err == nil {
+		err = json.Unmarshal([]byte(p), &out.Policy)
+	}
+	if err == nil {
+		err = json.Unmarshal([]byte(m), &out.AllowedModels)
+	}
+	return out, err
+}
+
+func (s *Store) SaveSettings(ctx context.Context, in Settings) error {
+	if in.AllowedModels == nil {
+		in.AllowedModels = []string{}
+	}
+	p, err := json.Marshal(in.Policy)
+	if err != nil {
+		return err
+	}
+	m, err := json.Marshal(in.AllowedModels)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO settings(key,value_json) VALUES('policy',?),('allowed_models',?)
+ ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, string(p), string(m))
+	return err
+}
+
+func quotaKey(id string) string { return "quota/" + id }
+
+func (s *Store) SaveQuota(ctx context.Context, id string, q contract.UserQuota) error {
+	if q.DailyAPIMicros < 0 || q.RootTurnAPIMicros < 0 || q.RequestsPerMinute < 0 {
+		return errors.New("negative quota")
+	}
+	b, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
+	return changed(s.db.ExecContext(ctx, `INSERT INTO settings(key,value_json) SELECT ?,? FROM users WHERE id=?
+ ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, quotaKey(id), string(b), id))
+}
+
+type UserQuota struct {
+	User
+	Quota contract.UserQuota `json:"quota"`
+}
+
+func (s *Store) Users(ctx context.Context) ([]UserQuota, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT u.id,u.email,u.username,u.role,u.created_at,COALESCE(s.value_json,'{}')
+ FROM users u LEFT JOIN settings s ON s.key=?||u.id ORDER BY u.rowid`, quotaKey(""))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []UserQuota{}
+	for rows.Next() {
+		var u UserQuota
+		var quota string
+		if err = rows.Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &quota); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(quota), &u.Quota); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// RenewSession extends only a still-valid session belonging to this user.
+func (s *Store) RenewSession(ctx context.Context, userID, token string, expires time.Time) error {
+	hash := sha256.Sum256([]byte(token))
+	return changed(s.db.ExecContext(ctx, `UPDATE sessions SET expires_at=? WHERE user_id=? AND token_hash=? AND expires_at>?`,
+		expires.UTC(), userID, hash[:], time.Now().UTC()))
+}
+
+func (s *Store) Quota(ctx context.Context, userID string) (contract.UserQuota, error) {
+	var q contract.UserQuota
+	var data string
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(s.value_json,'{}') FROM users u
+ LEFT JOIN settings s ON s.key=? WHERE u.id=?`, quotaKey(userID), userID).Scan(&data)
+	if err == nil {
+		err = json.Unmarshal([]byte(data), &q)
+	}
+	return q, err
+}
