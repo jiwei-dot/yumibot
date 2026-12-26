@@ -1,0 +1,131 @@
+package policy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/jiwei/agent-sandbox/internal/contract"
+)
+
+func TestPolicyEnforcement(t *testing.T) {
+	turn := contract.Turn{ID: "main", RootTurnID: "main", ThreadID: "thread", UserID: "owner", Engine: contract.EngineCodex, Model: "chosen", Status: contract.TurnRunning}
+	secret := "account-45 upstream /srv/private stack trace Bearer TOPSECRET"
+	events := []contract.TurnEvent{
+		{Kind: contract.EventStatus, Status: turn.Status, Text: secret},
+		{Kind: contract.EventProgress, Text: "bash /workspace/raw"},
+		{Kind: contract.EventDetail, Text: "tool started\nAPI_KEY=TOPSECRET"},
+		{Kind: contract.EventAnswer, Text: "Done"},
+		{Kind: contract.EventFile, Text: secret, File: &contract.AttachmentRef{UserID: "owner", ThreadID: "thread", ID: "file", Name: "/workspace/private/report.csv", WorkspacePath: "/workspace/private/report.csv", SizeBytes: 42}},
+		{Kind: contract.EventError, Text: secret},
+		{Kind: "future", Text: secret},
+	}
+	for i := range events {
+		events[i].TurnID = turn.ID
+		events[i].ProviderThreadID = "provider-id"
+		events[i].Sequence = int64(i + 1)
+	}
+	for mask := range 8 {
+		p := contract.ProductPolicy{AllowModelSelection: mask&1 != 0, ShowExecutionDetails: mask&2 != 0, AllowMultiAgent: mask&4 != 0}
+		t.Run(fmt.Sprintf("model=%t/details=%t/multi=%t", p.AllowModelSelection, p.ShowExecutionDetails, p.AllowMultiAgent), func(t *testing.T) {
+			for _, requested := range []string{"", "auto", "chosen", "forbidden"} {
+				mode, err := ValidateModelSelection(p, []string{"chosen"}, requested)
+				allowed := requested == "" || requested == "auto" || (requested == "chosen" && p.AllowModelSelection)
+				want := "auto"
+				if allowed && requested == "chosen" {
+					want = requested
+				}
+				if (err == nil) != allowed || mode != want {
+					t.Fatalf("selection %q: %q %v", requested, mode, err)
+				}
+			}
+			check := func(label string, out contract.ProjectedResponse) {
+				t.Helper()
+				b, err := json.Marshal(out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				forbidden := []string{"account-45", "upstream", "/srv", "stack trace", "TOPSECRET", "provider-id", "/workspace/private", "owner", "thread"}
+				if !p.ShowExecutionDetails {
+					forbidden = append(forbidden, "codex", "chosen", "tool started", "bash", "detail", "engine", "model")
+				}
+				for _, s := range forbidden {
+					if strings.Contains(string(b), s) {
+						t.Fatalf("%s leaked %q in %s", label, s, b)
+					}
+				}
+			}
+			rest := Projector{}.Project(p, contract.ProjectionInput{Turn: &turn})
+			check("REST", rest)
+			if rest.TurnID != turn.ID || rest.Status != turn.Status || p.ShowExecutionDetails && (rest.Engine != turn.Engine || rest.Model != turn.Model) {
+				t.Fatal(rest)
+			}
+			history := Project(p, contract.ProjectionInput{Turn: &turn, Events: events})
+			check("history", history)
+			var live []contract.ProjectedEvent
+			for _, ev := range events {
+				out := ProjectEvent(p, turn, ev)
+				check("WS", out)
+				live = append(live, out.Events...)
+			}
+			if !reflect.DeepEqual(live, history.Events) {
+				t.Fatal("live/replay mismatch")
+			}
+			if p.ShowExecutionDetails {
+				if len(live) != 6 || live[2].Kind != contract.EventDetail || live[2].Text != "tool started\n[redacted]" {
+					t.Fatal(live)
+				}
+				live = append(live[:2:2], live[3:]...)
+			}
+			if len(live) != 5 || live[0].Status != turn.Status || live[1].Text == "" || live[2].Text != "Done" || live[3].File == nil || *live[3].File != (contract.ProjectedFile{ID: "file", Name: "report.csv", SizeBytes: 42}) || live[4].Text != history.Error.Message {
+				t.Fatal(live)
+			}
+			reconnect := Project(p, contract.ProjectionInput{Turn: &turn, Events: events[3:]})
+			check("reconnect", reconnect)
+			if !reflect.DeepEqual(reconnect.Events, live[2:]) {
+				t.Fatal(reconnect)
+			}
+			errOut := Project(p, contract.ProjectionInput{Err: fmt.Errorf("%s: %w", secret, context.DeadlineExceeded)})
+			check("error", errOut)
+			if errOut.Error == nil || (errOut.Error.Code == "timeout") != p.ShowExecutionDetails {
+				t.Fatal(errOut)
+			}
+			child := turn
+			child.ID = "sub"
+			child.ParentTurnID = turn.ID
+			out := Project(p, contract.ProjectionInput{Turn: &child, Events: []contract.TurnEvent{{TurnID: "sub", Kind: contract.EventAnswer, Text: "child answer"}}, Err: fmt.Errorf("%s", secret)})
+			check("child", out)
+			if p.ShowExecutionDetails && len(out.Events) != 1 || !p.ShowExecutionDetails && !reflect.DeepEqual(out, contract.ProjectedResponse{}) {
+				t.Fatal(out)
+			}
+		})
+	}
+}
+
+func TestUnattributedEventsAndForeignFiles(t *testing.T) {
+	turn := contract.Turn{ID: "t", UserID: "owner"}
+	events := []contract.TurnEvent{{TurnID: "other", Kind: contract.EventAnswer, Text: "hidden"}, {TurnID: "t", Kind: contract.EventFile, File: &contract.AttachmentRef{ID: "file", UserID: "other"}}}
+	for _, tr := range []*contract.Turn{nil, &turn} {
+		if out := Project(contract.ProductPolicy{}, contract.ProjectionInput{Turn: tr, Events: events}); len(out.Events) > 0 {
+			t.Fatal(out)
+		}
+	}
+}
+
+func TestDetailedDiagnostics(t *testing.T) {
+	p := contract.ProductPolicy{ShowExecutionDetails: true}
+	turn := contract.Turn{ID: "main"}
+	for _, line := range []string{"Authorization: Bearer opaque", `{"access_token":"opaque"}`, "sk-opaque", "--api-key opaque", "RUNNER_TOKEN=opaque", "turn_lease: opaque"} {
+		out := ProjectEvent(p, turn, contract.TurnEvent{TurnID: "main", Kind: contract.EventDetail, Text: line})
+		if out.Events[0].Text != "[redacted]" {
+			t.Error(out)
+		}
+	}
+	out := ProjectEvent(p, turn, contract.TurnEvent{TurnID: "main", Kind: contract.EventError, Text: context.DeadlineExceeded.Error()})
+	if out.Error == nil || out.Error.Code != "timeout" || out.Events[0].Text != out.Error.Message {
+		t.Fatal(out)
+	}
+}
