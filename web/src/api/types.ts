@@ -1,144 +1,104 @@
 export interface User {
-  id: string;
-  email: string;
-  username: string;
-  role: "admin" | "user";
-  created_at: string;
+  id: string
+  email: string
+  username: string
+  role: string
+  quota?: Quota
 }
 
-export type EngineKind = "claude" | "codex" | "antigravity" | "grok";
-
-export interface EngineProfile {
-  id: string;
-  name: string;
-  engine: EngineKind;
-  auth_mode: "api_key" | "host_login";
-  api_format?: "anthropic" | "openai";
-  base_url?: string;
-  api_key_set: boolean;
-  model_id: string;
-  enabled: boolean;
-  is_default: boolean;
-  sort_order: number;
-  updated_at: string;
+export interface Policy {
+  allow_model_selection: boolean
+  show_execution_details: boolean
+  allow_multi_agent: boolean
 }
 
-export interface ProfileWrite {
-  name: string;
-  engine: EngineKind;
-  auth_mode: "api_key" | "host_login";
-  api_format?: "anthropic" | "openai";
-  base_url?: string;
-  api_key?: string;
-  keep_existing_key: boolean;
-  model_id: string;
-  enabled: boolean;
-  is_default: boolean;
-  sort_order: number;
-}
-
-export interface HostStatus {
-  codex_available: boolean;
-  antigravity_available: boolean;
-  claude_image_available: boolean;
-  grok_available: boolean;
+export interface Bootstrap {
+  user: User
+  policy: Policy
+  allowed_models: string[]
+  sandbox: Sandbox
 }
 
 export interface Sandbox {
-  user_id: string;
-  container_name: string;
-  workspace_dir: string;
-  state: "stopped" | "running" | "paused";
-  last_resume_tier?: "hot" | "memory" | "disk" | "cold";
-  last_resume_ms?: number;
-  last_active_at: string;
-  takeover_active: boolean;
-  last_error?: string;
+  id: string
+  state: "running" | "paused" | "stopped"
+}
+
+export interface Directory {
+  path: string
+  entries: { name: string; is_dir: boolean; size_bytes: number }[]
 }
 
 export interface Thread {
-  id: string;
-  user_id: string;
-  title: string;
-  profile_id: string;
-  engine: EngineKind;
-  model_id: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface ToolStep {
-  id: string;
-  name: string;
-  args?: unknown;
-  output?: string;
-  is_error?: boolean;
-  done: boolean;
-  started_at?: number;
-  duration_ms?: number;
-}
-
-export interface TimelineBlock {
-  kind: "thinking" | "tool" | "text";
-  text?: string;
-  step_id?: string;
+  id: string
+  title: string
 }
 
 export interface Attachment {
-  id: string;
-  name: string;
-  content_type: string;
-  size: number;
-  workspace_path: string;
+  attachment_id: string
+  name: string
+  size_bytes: number
 }
 
-export interface ThreadItem {
-  id: string;
-  thread_id: string;
-  turn_id: string;
-  role: "user" | "assistant";
-  engine?: EngineKind;
-  model_id?: string;
-  text: string;
-  thinking?: string;
-  steps?: ToolStep[];
-  timeline?: TimelineBlock[];
-  phase?: string;
-  attachments?: Attachment[];
-  status: "running" | "completed" | "stopped" | "failed";
-  error?: string;
-  created_at: string;
-  updated_at: string;
+export type Status = "pending" | "running" | "succeeded" | "failed" | "canceled"
+
+export interface ProjectedEvent {
+  turn_id: string
+  sequence: number
+  kind: "progress" | "detail" | "status" | "answer" | "file" | "error"
+  status?: Status
+  text?: string
+  file?: Attachment
 }
 
-export interface WsEvent {
-  type: string;
-  user_id: string;
-  thread_id?: string;
-  turn_id?: string;
-  timestamp: string;
-  payload?: any;
+export interface ProjectedResponse {
+  turn_id: string
+  status: Status
+  model?: string
+  engine?: string
+  events?: ProjectedEvent[]
+  error?: { code: string; message: string }
 }
 
-export interface PublicConfig {
-  public_url: string;
-  email_verification: boolean;
-  max_users: number;
+export interface Turn extends ProjectedResponse {
+  prompt?: string
 }
 
-export interface FileEntry {
-  name: string;
-  path: string;
-  is_dir: boolean;
-  size: number;
+export interface TurnInput {
+  prompt: string
+  model?: string
+  attachment_ids?: string[]
 }
 
-export interface FileContent {
-  path: string;
-  content: string;
-  lines: number;
+export interface Quota {
+  daily_api_micros: number
+  root_turn_api_micros: number
+  requests_per_minute: number
 }
 
-export function isEngine(value: string | undefined): value is EngineKind {
-  return value === "claude" || value === "codex" || value === "antigravity" || value === "grok";
+export interface Pool {
+  id: string
+  name: string
+}
+
+export interface Account {
+  id: string
+  pool_id: string
+  engine_family: string
+  auth_kind: "oauth_subscription" | "api_key"
+  priority: number
+  base_url: string
+  status: string
+  metadata: {
+    reserve_micros?: number
+    input_micros_per_million?: number
+    output_micros_per_million?: number
+  }
+}
+
+export interface Usage {
+  cost_micros: number
+  input_tokens: number
+  output_tokens: number
+  attempts: (Omit<Usage, "attempts"> & { id: string; engine: string; status: string })[]
 }
