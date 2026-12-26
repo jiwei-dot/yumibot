@@ -22,16 +22,22 @@ import (
 
 const MaxBodyBytes = 16 << 20
 
+// UpstreamPolicy couples account URL validation with the transport enforcing it.
+type UpstreamPolicy interface {
+	Validate(string) error
+	Client() *http.Client
+}
+
 type Server struct {
 	db     *store.Store
 	ledger *ledger.Ledger
 	pool   *pool.Scheduler
 	oauth  *oauth.Manager
-	guard  *netguard.Guard
+	guard  UpstreamPolicy
 	client *http.Client
 }
 
-func New(db *store.Store, l *ledger.Ledger, p *pool.Scheduler, o *oauth.Manager, g *netguard.Guard) *Server {
+func New(db *store.Store, l *ledger.Ledger, p *pool.Scheduler, o *oauth.Manager, g UpstreamPolicy) *Server {
 	return &Server{db: db, ledger: l, pool: p, oauth: o, guard: g, client: g.Client()}
 }
 

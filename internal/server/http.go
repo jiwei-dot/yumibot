@@ -236,3 +236,8 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request, u store.User)
 	reply(w, 200, object{"user": u, "policy": cfg.Policy, "allowed_models": cfg.AllowedModels, "sandbox": info})
 	return nil
 }
+
+// Shutdown stops background turns after both HTTP listeners have drained.
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.turns.Shutdown(ctx)
+}

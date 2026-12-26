@@ -1,8 +1,9 @@
+// Command sandboxd serves the browser API and a separate sandbox-only MCP endpoint.
 package main
 
 import (
 	"context"
-	"flag"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -15,188 +16,130 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/auth"
-	"github.com/jiwei/agent-sandbox/internal/config"
+	"github.com/jiwei/agent-sandbox/internal/control"
 	"github.com/jiwei/agent-sandbox/internal/engine"
-	"github.com/jiwei/agent-sandbox/internal/events"
-	"github.com/jiwei/agent-sandbox/internal/lease"
-	"github.com/jiwei/agent-sandbox/internal/mcp"
-	"github.com/jiwei/agent-sandbox/internal/proxy"
 	"github.com/jiwei/agent-sandbox/internal/sandbox"
 	"github.com/jiwei/agent-sandbox/internal/server"
 	"github.com/jiwei/agent-sandbox/internal/store"
 )
 
 func main() {
-	ensureLoopbackNoProxy()
-	cfg := config.Default()
-
-	flag.StringVar(&cfg.ListenAddr, "addr", cfg.ListenAddr, "HTTP listen address (put behind Caddy/Nginx for public HTTPS)")
-	flag.StringVar(&cfg.DataDir, "data", cfg.DataDir, "data directory for SQLite DB and user persistent volumes")
-	flag.StringVar(&cfg.DesktopImage, "desktop-image", cfg.DesktopImage, "Docker image for user cloud computers")
-	flag.StringVar(&cfg.WorkDir, "work-dir", "", "project root directory (auto-detected if empty)")
-	flag.IntVar(&cfg.MaxWarmSandboxes, "max-warm", cfg.MaxWarmSandboxes, "max sandboxes kept in RAM (running + paused) before LRU stop")
-	idleFreezeSec := int(cfg.IdleFreeze.Seconds())
-	idleStopSec := int(cfg.IdleStop.Seconds())
-	flag.IntVar(&idleFreezeSec, "idle-freeze", idleFreezeSec, "idle seconds before pausing a running desktop (0 disables)")
-	flag.IntVar(&idleStopSec, "idle-stop", idleStopSec, "idle seconds before stopping a paused desktop to free RAM (0 disables)")
-	flag.Parse()
-
-	cfg.IdleFreeze = time.Duration(idleFreezeSec) * time.Second
-	cfg.IdleStop = time.Duration(idleStopSec) * time.Second
-	if cfg.WorkDir == "" {
-		cfg.WorkDir = resolveWorkDir()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
 	}
+}
 
-	st, err := store.Open(filepath.Join(cfg.DataDir, "zeno.db"), cfg.MasterKeyFile)
+func env(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func run(ctx context.Context) error {
+	secret := os.Getenv("GATEWAY_CONTROL_SECRET")
+	if len(secret) < 32 {
+		return errors.New("GATEWAY_CONTROL_SECRET must contain at least 32 bytes")
+	}
+	controlAddr := env("GATEWAY_CONTROL_ADDR", "127.0.0.1:9091")
+	if host, _, err := net.SplitHostPort(controlAddr); err != nil || host != "127.0.0.1" {
+		return errors.New("GATEWAY_CONTROL_ADDR must use 127.0.0.1")
+	}
+	endpoint := "http://" + controlAddr
+	delegateAddr := env("DELEGATE_ADDR", "127.0.0.1:8091")
+	_, delegatePort, err := net.SplitHostPort(delegateAddr)
 	if err != nil {
-		log.Fatalf("open store: %v", err)
+		return err
 	}
-	defer st.Close()
-
-	if recovered, err := st.RecoverInterruptedTurns(); err != nil {
-		log.Printf("recover interrupted turns: %v", err)
-	} else if recovered > 0 {
-		log.Printf("recovered %d interrupted turn(s) from previous shutdown", recovered)
+	_, proxyPort, err := net.SplitHostPort(env("GATEWAY_PROXY_ADDR", "127.0.0.1:9090"))
+	if err != nil {
+		return err
 	}
-
-	if err := st.SeedDefaultProfiles(); err != nil {
-		log.Fatalf("seed engine profiles: %v", err)
+	// For Docker, bind C3 and C4 on a private interface reachable from the
+	// sandbox networks. Never advertise the loopback-only C1 endpoint to CLIs.
+	const host = "host.docker.internal"
+	gatewayURL := env("GATEWAY_PROXY_URL", "http://"+host+":"+proxyPort)
+	delegateURL := env("DELEGATE_URL", "http://"+host+":"+delegatePort+"/internal/mcp")
+	dir := env("DATA_DIR", "data")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
+	db, err := store.Open(filepath.Join(dir, "zeno.db"))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	manager := sandbox.NewManager(sandbox.Config{
+		DataDir: dir, SkillsDir: os.Getenv("SKILLS_DIR"), Image: os.Getenv("SANDBOX_IMAGE"), GatewayHost: host,
+	})
+	registry := engine.NewRegistry()
+	var catalog []string
+	for mode := range strings.SplitSeq(env("ALLOWED_MODELS", "claude,codex,grok,gemini"), ",") {
+		mode = strings.TrimSpace(mode)
+		if _, _, err := registry.Resolve("", mode); mode == "" || err != nil {
+			return fmt.Errorf("invalid ALLOWED_MODELS entry %q", mode)
+		}
+		catalog = append(catalog, mode)
+	}
+	var static fs.FS
+	dist := env("STATIC_DIR", "web/dist")
+	if info, err := os.Stat(dist); err == nil && info.IsDir() {
+		static = os.DirFS(dist)
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	srv := server.New(server.Config{
+		Store: db, Sandbox: sandbox.Runtime{Manager: manager}, Static: static,
+		SecureCookies:   os.Getenv("SECURE_COOKIES") == "true",
+		GatewayEndpoint: endpoint, GatewaySecret: secret,
+		Control: control.Config{
+			Gateway: control.NewGatewayClient(endpoint, secret), Acquire: manager.Acquire,
+			Resolve: registry.Resolve, AllowedModels: catalog, GatewayURL: gatewayURL, DelegateURL: delegateURL,
+		},
+	})
+	return serve(ctx, manager, srv, env("SANDBOXD_ADDR", "127.0.0.1:8090"), delegateAddr)
+}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+func serve(ctx context.Context, manager *sandbox.Manager, srv *server.Server, publicAddr, delegateAddr string) error {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	bus := events.NewBus()
-	leases := lease.NewStore()
-	authSvc := auth.NewService(st, auth.NewMailerFromEnv(), cfg.AdminEmails, cfg.MaxUsers)
-	sbMgr := sandbox.NewManager(cfg, st, sandbox.NewDockerRuntime(cfg), bus)
-	sbMgr.StartReaper(ctx)
-
-	mcpSrv := mcp.NewServer(st, leases, sbMgr, bus)
-	proxySrv := proxy.NewProxy(leases, st)
-
-	proxyAddr := fmt.Sprintf("127.0.0.1:%d", cfg.ProxyPort)
-	mcpAddr := fmt.Sprintf("127.0.0.1:%d", cfg.MCPPort)
-	proxyURL := "http://" + proxyAddr
-	mcpURL := "http://" + mcpAddr + "/mcp"
-
-	internalServers := []*http.Server{
-		startInternalHTTP(proxyAddr, proxySrv),
-		startInternalHTTP(mcpAddr, mcpSrv),
+	servers := []*http.Server{
+		{Addr: publicAddr, Handler: srv.Handler()},
+		{Addr: delegateAddr, Handler: srv.DelegateHandler()},
+	}
+	failed := make(chan error, len(servers))
+	for _, s := range servers {
+		s.ReadHeaderTimeout = 5 * time.Second
+		s.IdleTimeout = time.Minute
+		s.BaseContext = func(net.Listener) context.Context { return ctx }
+		go func() { failed <- s.ListenAndServe() }()
 	}
 
-	coord := engine.NewCoordinator(
-		cfg, st, leases, bus,
-		proxyURL, mcpURL,
-		engine.NewCodexAdapter(cfg),
-		engine.NewAntigravityAdapter(cfg),
-		engine.NewClaudeAdapter(cfg),
-		engine.NewGrokAdapter(cfg),
-	)
-
-	webFS := resolveWebFS(cfg.WorkDir)
-	handler := server.NewHTTPHandler(cfg, st, authSvc, sbMgr, coord, bus, webFS)
-
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
-
-	shutdownDone := make(chan struct{})
-	go func() {
-		defer close(shutdownDone)
-		<-ctx.Done()
-		log.Printf("Zeno v2 shutting down gracefully...")
-
-		shutCtx, c1 := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = httpSrv.Shutdown(shutCtx)
-		for _, srv := range internalServers {
-			if srv != nil {
-				_ = srv.Shutdown(shutCtx)
-			}
-		}
-		c1()
-
-		coord.Shutdown()
-
-		freezeCtx, c2 := context.WithTimeout(context.Background(), 20*time.Second)
-		sbMgr.Shutdown(freezeCtx)
-		c2()
-	}()
-
-	log.Printf("Zeno v2 listening on %s (data=%s, desktop=%s, max_warm=%d, codex=%v, antigravity=%v, claude=%v, grok=%v)",
-		cfg.ListenAddr, cfg.DataDir, cfg.DesktopImage, cfg.MaxWarmSandboxes,
-		coord.AdapterAvailable("codex"), coord.AdapterAvailable("antigravity"), coord.AdapterAvailable("claude"), coord.AdapterAvailable("grok"),
-	)
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("http serve: %v", err)
-	}
-	<-shutdownDone
-	log.Printf("Zeno v2 stopped cleanly.")
-}
-
-func startInternalHTTP(addr string, h http.Handler) *http.Server {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		log.Printf("internal listen %s failed: %v", addr, err)
-		return nil
-	}
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Printf("internal serve %s: %v", addr, err)
-		}
-	}()
-	return srv
-}
-
-func resolveWebFS(workDir string) fs.FS {
-	if embedded := server.EmbeddedDist(); embedded != nil {
-		return embedded
-	}
-	diskDist := filepath.Join(workDir, "internal", "server", "dist")
-	if st, err := os.Stat(filepath.Join(diskDist, "index.html")); err == nil && !st.IsDir() {
-		return os.DirFS(diskDist)
-	}
-	return nil
-}
-
-func resolveWorkDir() string {
-	if cwd, err := os.Getwd(); err == nil {
-		if _, err := os.Stat(filepath.Join(cwd, "go.mod")); err == nil {
-			return cwd
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		for _, candidate := range []string{dir, filepath.Dir(dir)} {
-			if _, err := os.Stat(filepath.Join(candidate, "go.mod")); err == nil {
-				return candidate
+	var err error
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			break loop
+		case err = <-failed:
+			break loop
+		case <-ticker.C:
+			if e := manager.Reap(ctx); e != nil && ctx.Err() == nil {
+				log.Printf("reap sandboxes: %v", e)
 			}
 		}
 	}
-	cwd, _ := os.Getwd()
-	return cwd
-}
-
-func ensureLoopbackNoProxy() {
-	const required = "127.0.0.1,localhost,::1"
-	for _, key := range []string{"NO_PROXY", "no_proxy"} {
-		cur := strings.TrimSpace(os.Getenv(key))
-		if cur == "" {
-			_ = os.Setenv(key, required)
-			continue
-		}
-		if !strings.Contains(","+cur+",", ",127.0.0.1,") {
-			_ = os.Setenv(key, required+","+cur)
+	cancel() // Also interrupt upgraded WebSocket connections and pending launches.
+	shutdown, stop := context.WithTimeout(context.Background(), 30*time.Second)
+	defer stop()
+	for _, s := range servers {
+		if e := s.Shutdown(shutdown); e != nil {
+			err = errors.Join(err, e, s.Close())
 		}
 	}
+	return errors.Join(err, srv.Shutdown(shutdown))
 }

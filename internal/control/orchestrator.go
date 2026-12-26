@@ -344,3 +344,29 @@ func (o *Orchestrator) forget(t *task) {
 	o.tasks.Delete(t.turn.ID)
 	t.children.Range(func(_, v any) bool { o.forget(v.(*task)); return true })
 }
+
+// Shutdown cancels active trees in parallel after admission has stopped. Wait
+// for terminal events and lease revocation before the caller closes the store.
+func (o *Orchestrator) Shutdown(ctx context.Context) error {
+	var roots []*task
+	o.tasks.Range(func(_, v any) bool {
+		if t := v.(*task); t.parent == nil {
+			roots = append(roots, t)
+		}
+		return true
+	})
+	results := make(chan error, len(roots))
+	for _, root := range roots {
+		go func() { results <- o.cancel(root) }()
+	}
+	var err error
+	for range roots {
+		select {
+		case e := <-results:
+			err = errors.Join(err, e)
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	return err
+}

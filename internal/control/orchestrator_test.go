@@ -642,3 +642,28 @@ func TestCancelChildSubtree(t *testing.T) {
 	root.output <- "done"
 	receive(t, f.released)
 }
+
+func TestShutdownDrainsAllTrees(t *testing.T) {
+	f := setup(true)
+	first, second := f.root(t), f.root(t)
+	child := f.child(t, first)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := f.o.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []*run{first, second} {
+		receive(t, f.released)
+		if _, ok := f.g.revoked.Load(root.spec.TurnID); !ok {
+			t.Fatal("lease tree was not revoked")
+		}
+		if _, ok := f.r.killed.Load(root.spec.TurnID); !ok {
+			t.Fatal("runner process tree was not killed")
+		}
+	}
+	for _, run := range []*run{first, second, child} {
+		if f.s.turns[run.spec.TurnID].Status != contract.TurnCanceled {
+			t.Fatal("shutdown returned before terminal status was persisted")
+		}
+	}
+}

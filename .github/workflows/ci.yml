@@ -54,4 +54,5 @@ jobs:
       - name: Go build
         run: |
           go build -o /tmp/sandboxd ./cmd/sandboxd
-          go build -o /tmp/guest-agent ./cmd/guest-agent
+          go build -o /tmp/gatewayd ./cmd/gatewayd
+          go build -o /tmp/turn-runner ./cmd/turn-runner

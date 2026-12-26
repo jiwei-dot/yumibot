@@ -3,9 +3,7 @@ package archcheck
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -84,20 +82,6 @@ func TestPackageDependencyMatrix(t *testing.T) {
 	}
 }
 
-// TODO(W2-1): remove once legacy v2 files are deleted
-// Pin content as well as paths so even in-place rewrites get checked.
-var legacyV2Allowlist = map[string]string{
-	"docker/Dockerfile.sandbox":           "3d061d07d03ee23c7ae6235118a3debf786fa19d09b7126759d00ca7a00b7219",
-	"docker/entrypoint.sh":                "eac661500a57fe6a7cee5ff173570e7636fe7949bd42cf500de17b4b4159f7ba",
-	"internal/engine/claude.go":           "fb645857442b1a3b8af2a35a4f17d831202d22ec7bf9727f931d2052cbccfd62",
-	"internal/engine/codex.go":            "982ef7dfca14c0eb1c553ea1c36a2bb19c152c15b654a78049699280360dcea7",
-	"internal/engine/grok.go":             "444e113925e215db6d10124b5f2bfb9aebb0427b5f26b20af18d80fa769bbc67",
-	"internal/model/types.go":             "4e9129a554c56d806208a30dfe286fedc9b9b2c4588bb0b74e429332839948e3",
-	"internal/sandbox/docker.go":          "232e191388967f9ce2b6ba21e54c5417eb32e0122e13c632106939f30413e934",
-	"internal/server/sandbox_handlers.go": "be12ce6566c6455aed0a76325e8d9ac17226199c148588a51e96117221331116",
-	"internal/server/thread_handlers.go":  "a5ff033a3085f092a340e40e8989f84009c1d6013f902b57288b459513429a5b",
-}
-
 func scanSources(t *testing.T, dir string, check func(string, []byte)) {
 	t.Helper()
 	err := fs.WalkDir(os.DirFS(root), dir, func(path string, entry fs.DirEntry, err error) error {
@@ -106,22 +90,19 @@ func scanSources(t *testing.T, dir string, check func(string, []byte)) {
 		}
 		if entry.IsDir() {
 			switch path {
-			case ".git", "data", "web/node_modules", "web/dist", "internal/server/dist", "internal/archcheck":
+			case ".git", "data", "web/node_modules", "web/dist":
 				return fs.SkipDir
 			}
 			return nil
 		}
 		if !entry.Type().IsRegular() || !(strings.HasSuffix(path, ".go") ||
 			strings.HasPrefix(entry.Name(), "Dockerfile") ||
-			(strings.HasPrefix(path, "docker/") && strings.HasSuffix(path, ".sh"))) {
+			strings.HasSuffix(path, ".sh")) {
 			return nil
 		}
 		src, err := os.ReadFile(filepath.Join(root, path))
 		if err != nil {
 			return err
-		}
-		if hash, ok := legacyV2Allowlist[path]; ok && fmt.Sprintf("%x", sha256.Sum256(src)) == hash {
-			return nil
 		}
 		check(path, src)
 		return nil
@@ -247,7 +228,7 @@ func credentialPath(expr ast.Expr, pattern *regexp.Regexp) bool {
 }
 
 func TestZeroHackBan(t *testing.T) {
-	banned := regexp.MustCompile(`--disallowed-tools|NOPASSWD\s*:\s*ALL|\bx11vnc\b[^\n]*-nopw\b|\b0[oO]?_?7_?7_?7\b|host_login`)
+	banned := regexp.MustCompile(`--disallowed[-]tools|NOPASSWD\s*:\s*ALL|\bx11vnc\b[^\n]*-nopw\b|\b0[oO]?_?7_?7_?7\b|host[_]login`)
 	credentialDir := regexp.MustCompile(`\.(codex|claude|grok)\b`)
 	scanSources(t, ".", func(path string, src []byte) {
 		// Shell and Docker commands may span several physical lines.

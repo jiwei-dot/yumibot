@@ -215,27 +215,36 @@ func (m *Manager) port(ctx context.Context, name, port string) (string, error) {
 
 // Only the two leaf directories are guest-writable. Their parents are
 // host-controlled. Reject substituted links before handing paths to Docker.
-func (m *Manager) mounts(user string) ([]string, error) {
+func (m *Manager) prepareDirs(user string) error {
 	root := m.cfg.DataDir
-	if contains("/mnt/c", root) || strings.Contains(root, ":") {
-		return nil, errors.New("unsafe sandbox data path")
+	if m.WorkspaceDir(user) == "" || contains("/mnt/c", root) || strings.Contains(root, ":") {
+		return errors.New("unsafe sandbox data path")
 	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
-		return nil, err
+		return err
 	}
 	if err := checkDir(root); err != nil {
-		return nil, err
+		return err
 	}
 	base := filepath.Join(root, "users", user)
 	for _, dir := range []string{filepath.Join(root, "users"), base, filepath.Join(base, "workspace"), filepath.Join(base, "home")} {
 		if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
-			return nil, err
+			return err
 		}
 		info, err := os.Lstat(dir)
 		if err != nil || !info.IsDir() {
-			return nil, errors.New("invalid sandbox directory")
+			return errors.New("invalid sandbox directory")
 		}
 	}
+	return nil
+}
+
+func (m *Manager) mounts(user string) ([]string, error) {
+	if err := m.prepareDirs(user); err != nil {
+		return nil, err
+	}
+	root := m.cfg.DataDir
+	base := filepath.Join(root, "users", user)
 	mounts := []string{"-v", m.WorkspaceDir(user) + ":/workspace", "-v", filepath.Join(base, "home") + ":/home/ubuntu"}
 	if skills := m.cfg.SkillsDir; skills != "" {
 		skills, err := filepath.Abs(skills)
