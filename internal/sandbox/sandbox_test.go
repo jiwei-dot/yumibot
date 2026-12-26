@@ -1,0 +1,438 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/control"
+)
+
+type fakeDocker struct {
+	mu               sync.Mutex
+	calls            [][]string
+	states, networks map[string]string
+	addr, vnc, fail  string
+}
+
+func values(args []string, flag string) []string {
+	var out []string
+	for i, arg := range args {
+		if arg == flag && i+1 < len(args) {
+			out = append(out, args[i+1])
+		}
+	}
+	return out
+}
+
+func secrets(args []string) (token, password string) {
+	for _, kv := range values(args, "--env") {
+		k, v, _ := strings.Cut(kv, "=")
+		switch k {
+		case "RUNNER_TOKEN":
+			token = v
+		case "VNC_PASSWORD":
+			password = v
+		}
+	}
+	return
+}
+
+func (f *fakeDocker) commands(prefix ...string) [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var calls [][]string
+	for _, args := range f.calls {
+		if len(args) >= len(prefix) && slices.Equal(args[:len(prefix)], prefix) {
+			calls = append(calls, args)
+		}
+	}
+	return calls
+}
+
+func (f *fakeDocker) Run(ctx context.Context, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, slices.Clone(args))
+	if args[0] == f.fail {
+		return nil, errors.New("sensitive Docker failure")
+	}
+	last := args[len(args)-1]
+	switch args[0] {
+	case "ps":
+		name := strings.TrimSuffix(strings.TrimPrefix(values(args, "--filter")[0], "name=^/"), "$")
+		name = strings.ReplaceAll(name, `\.`, ".")
+		if state, ok := f.states[name]; ok {
+			return []byte(strings.TrimPrefix(name, "yumibot-") + " " + state + "\n"), nil
+		}
+	case "network":
+		switch args[1] {
+		case "inspect":
+			if f.networks[last] == "" {
+				return nil, errors.New("network missing")
+			}
+			return []byte(f.networks[last]), nil
+		case "create":
+			f.networks[last] = "bridge false"
+		}
+	case "run":
+		name := values(args, "--name")[0]
+		if f.states[name] != "" {
+			return nil, errors.New("duplicate container")
+		}
+		f.states[name] = "running"
+	case "port":
+		if last == "8080/tcp" {
+			return []byte(f.addr + "\n"), nil
+		}
+		if last == "5900/tcp" {
+			return []byte(f.vnc + "\n"), nil
+		}
+		return nil, errors.New("unknown port")
+	case "pause":
+		f.states[last] = "paused"
+	case "unpause":
+		f.states[last] = "running"
+	case "stop":
+		f.states[last] = "exited"
+	case "rm":
+		delete(f.states, last)
+	default:
+		return nil, fmt.Errorf("unexpected command %s", args[0])
+	}
+	return nil, ctx.Err()
+}
+
+func setup(t *testing.T, cfg Config) (*Manager, *fakeDocker) {
+	t.Helper()
+	f := &fakeDocker{states: map[string]string{}, networks: map[string]string{}, vnc: "127.0.0.1:43199"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			t.Errorf("unexpected URL %s", r.URL.Path)
+		}
+		for _, args := range f.commands("run") {
+			token, _ := secrets(args)
+			if token != "" && r.Header.Get("Authorization") == "Bearer "+token {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		t.Error("missing runner bearer")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+	f.addr = srv.Listener.Addr().String()
+	cfg.DockerBin = f
+	if cfg.DataDir == "" {
+		cfg.DataDir = t.TempDir()
+	}
+	return NewManager(cfg), f
+}
+
+func TestRuntimeIsolation(t *testing.T) {
+	for _, skills := range []string{"", t.TempDir()} {
+		t.Run(fmt.Sprintf("skills=%t", skills != ""), func(t *testing.T) {
+			m, f := setup(t, Config{SkillsDir: skills, MemoryMB: 1536, CPUs: 1.25, GatewayHost: "gateway.local", DelegateHost: "delegate.local"})
+			var _ control.Config = control.Config{Acquire: m.Acquire}
+			ctx := t.Context()
+			client, done, err := m.Acquire(ctx, "u1", "box")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer done()
+			if err := client.Health(ctx); err != nil {
+				t.Fatal(err)
+			}
+			addr, pw, closeVNC, err := m.AcquireVNC(ctx, "u1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeVNC()
+			if addr != f.vnc || pw == "" {
+				t.Fatal("bad VNC endpoint")
+			}
+			net := f.commands("network", "create")
+			if len(net) != 1 || !slices.Equal(net[0], []string{"network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.enable_icc=false", "yumibot-net-u1"}) {
+				t.Fatal(net)
+			}
+			runs := f.commands("run")
+			if len(runs) != 1 {
+				t.Fatal("expected one container")
+			}
+			token, password := secrets(runs[0])
+			if len(token) < 32 || len(password) < 8 || token == password || password != pw {
+				t.Fatal("missing or reused sandbox secret")
+			}
+			base := filepath.Join(m.cfg.DataDir, "users", "u1")
+			want := []string{"run", "-d", "--name", "yumibot-u1", "--label", "yumibot.user=u1", "--network", "yumibot-net-u1",
+				"--user", "ubuntu", "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL",
+				"--pids-limit", "256", "--memory", "1536m", "--cpus", "1.25", "--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
+				"-p", "127.0.0.1:0:8080", "-p", "127.0.0.1:0:5900", "--env", "RUNNER_TOKEN=" + token, "--env", "VNC_PASSWORD=" + password,
+				"--add-host", "gateway.local:host-gateway", "--add-host", "delegate.local:host-gateway",
+				"-v", base + "/workspace:/workspace", "-v", base + "/home:/home/ubuntu"}
+			if skills != "" {
+				want = append(want, "-v", skills+":/opt/yumibot/skills:ro")
+			}
+			want = append(want, "yumibot-sandbox:latest")
+			if !slices.Equal(runs[0], want) {
+				t.Fatal("docker run differs from isolated configuration")
+			}
+			for _, mount := range values(runs[0], "-v") {
+				if strings.Contains(mount, "docker.sock") || strings.Contains(mount, "/mnt/c") || strings.HasPrefix(mount, os.Getenv("HOME")+":") || strings.HasPrefix(mount, m.cfg.DataDir+":") {
+					t.Fatal(mount)
+				}
+			}
+			if _, err := m.Wake(ctx, "u2"); err != nil {
+				t.Fatal(err)
+			}
+			second := f.commands("run")[1]
+			token2, password2 := secrets(second)
+			if token == token2 || password == password2 || values(second, "--network")[0] != "yumibot-net-u2" {
+				t.Fatal("users share credentials or network")
+			}
+		})
+	}
+}
+
+func TestRejectUnsafeMountsAndNetwork(t *testing.T) {
+	ctx := t.Context()
+	data := t.TempDir()
+	for _, skills := range []string{data, "/", os.Getenv("HOME"), "/var/run/docker.sock", "/mnt/c", filepath.Join(data, "users", "u", "workspace")} {
+		m, f := setup(t, Config{DataDir: data, SkillsDir: skills})
+		if _, err := m.Wake(ctx, "u"); err == nil || len(f.commands("run")) != 0 {
+			t.Fatalf("unsafe mount %q", skills)
+		}
+	}
+	m, f := setup(t, Config{})
+	for _, id := range []string{"", ".", "..", "../other", "u/../../outside", "u:/tmp", "bad\nuser"} {
+		if _, err := m.Wake(ctx, id); err == nil || m.WorkspaceDir(id) != "" {
+			t.Fatalf("unsafe id %q", id)
+		}
+	}
+	if len(f.commands()) != 0 {
+		t.Fatal("reached Docker")
+	}
+	f.networks["yumibot-net-u"] = "bridge true"
+	if _, err := m.Wake(ctx, "u"); err == nil || len(f.commands("run")) != 0 {
+		t.Fatal("unsafe network reused")
+	}
+}
+
+func state(t *testing.T, m *Manager, user string, want contract.SandboxState) {
+	t.Helper()
+	info, err := m.Status(t.Context(), user)
+	if err != nil || info.UserID != user || info.ID != "yumibot-"+user || info.State != want {
+		t.Fatalf("wanted %s, got %+v, %v", want, info, err)
+	}
+}
+
+func TestPersistenceAndLimits(t *testing.T) {
+	ctx := t.Context()
+	m, f := setup(t, Config{PidsLimit: 192, LogMaxSize: "2m", LogMaxFile: "5", IdlePauseAfter: time.Minute, IdleStopAfter: 3 * time.Minute})
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	step := func(elapsed time.Duration, want contract.SandboxState) {
+		t.Helper()
+		now = now.Add(elapsed)
+		if err := m.Reap(ctx); err != nil {
+			t.Fatal(err)
+		}
+		state(t, m, "alice", want)
+	}
+	state(t, m, "alice", contract.SandboxStopped)
+	_, release, err := m.Acquire(ctx, "alice", "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := f.commands("run")[0]
+	if !slices.Equal(values(run, "--pids-limit"), []string{"192"}) || !slices.Equal(values(run, "--log-opt"), []string{"max-size=2m", "max-file=5"}) {
+		t.Fatal("custom limits ignored")
+	}
+	files := []string{filepath.Join(m.WorkspaceDir("alice"), "report"), filepath.Join(m.cfg.DataDir, "users", "alice", "home", "settings")}
+	for _, path := range files {
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step(time.Hour, contract.SandboxRunning)
+	_, _, disconnect, err := m.AcquireVNC(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	release()
+	step(time.Hour, contract.SandboxRunning)
+	if _, err := m.Reset(ctx, "alice"); err == nil {
+		t.Fatal("reset interrupted VNC")
+	}
+	if len(f.commands("pause"))+len(f.commands("stop")) != 0 {
+		t.Fatal("reaped active session")
+	}
+	disconnect()
+	disconnect()
+	step(time.Minute-time.Second, contract.SandboxRunning)
+	step(time.Second, contract.SandboxPaused)
+	_, release, err = m.Acquire(ctx, "alice", "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "alice", contract.SandboxRunning)
+	if len(f.commands("unpause")) != 1 || len(f.commands("run")) != 1 {
+		t.Fatal("warm wake recreated desktop")
+	}
+	release()
+	step(time.Minute, contract.SandboxPaused)
+	step(2*time.Minute, contract.SandboxStopped)
+	if len(f.commands("stop")) != 1 {
+		t.Fatal("did not stop idle desktop")
+	}
+	_, _, disconnect, err = m.AcquireVNC(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "alice", contract.SandboxRunning)
+	disconnect()
+	if _, err := m.Reset(ctx, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "alice", contract.SandboxRunning)
+	runs := f.commands("run")
+	if len(runs) != 3 {
+		t.Fatal(len(runs))
+	}
+	seen := map[string]bool{}
+	for _, args := range runs {
+		token, pw := secrets(args)
+		if seen[token] || seen[pw] || !slices.Equal(values(args, "-v"), values(run, "-v")) {
+			t.Fatal("lost mounts or reused secrets")
+		}
+		seen[token], seen[pw] = true, true
+	}
+	for _, path := range files {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+			t.Fatal(path, err)
+		}
+	}
+}
+
+func TestWarmLimitLRU(t *testing.T) {
+	m, _ := setup(t, Config{IdlePauseAfter: time.Minute, IdleStopAfter: time.Hour, MaxWarm: 1})
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	for _, user := range []string{"one", "two", "one"} {
+		if _, err := m.Wake(t.Context(), user); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+	}
+	if err := m.Reap(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "one", contract.SandboxPaused)
+	state(t, m, "two", contract.SandboxStopped)
+}
+
+func TestConcurrentAcquires(t *testing.T) {
+	m, f := setup(t, Config{IdlePauseAfter: time.Nanosecond, IdleStopAfter: 2 * time.Nanosecond})
+	ctx := t.Context()
+	_, hold, err := m.Acquire(ctx, "user", "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			var release func()
+			var err error
+			if i%2 == 0 {
+				_, release, err = m.Acquire(ctx, "user", "box")
+			} else {
+				_, _, release, err = m.AcquireVNC(ctx, "user")
+			}
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if err := m.Reap(ctx); err != nil {
+				t.Error(err)
+			}
+			release()
+			release()
+		})
+	}
+	wg.Wait()
+	if len(f.commands("run")) != 1 || len(f.commands("pause")) != 0 {
+		t.Fatal("unexpected transition")
+	}
+	hold()
+	if err := m.Reap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "user", contract.SandboxStopped)
+}
+
+func TestDockerFailureRecovery(t *testing.T) {
+	m, f := setup(t, Config{IdlePauseAfter: time.Minute})
+	ctx := t.Context()
+	f.fail = "run"
+	if _, err := m.Wake(ctx, "bob"); err == nil || strings.Contains(err.Error(), "sensitive") {
+		t.Fatal(err)
+	}
+	f.fail = ""
+	good := f.vnc
+	f.vnc = "0.0.0.0:5900"
+	if _, _, _, err := m.AcquireVNC(ctx, "bob"); err == nil {
+		t.Fatal("non-loopback port accepted")
+	}
+	state(t, m, "bob", contract.SandboxStopped)
+	if len(f.commands("rm", "-f", "yumibot-bob")) != 1 {
+		t.Fatal("unusable container left running")
+	}
+	f.vnc = good
+	if _, err := m.Wake(ctx, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	f.fail = "pause"
+	m.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	if err := m.Reap(ctx); err == nil {
+		t.Fatal("pause failure lost")
+	}
+	state(t, m, "bob", contract.SandboxRunning)
+	f.fail = ""
+	if err := m.Reap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "bob", contract.SandboxPaused)
+	// A new manager cannot reuse an unknown runner token.
+	restarted := NewManager(m.cfg)
+	if _, err := restarted.Wake(ctx, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	state(t, restarted, "bob", contract.SandboxRunning)
+}
+
+func TestReadinessCancellation(t *testing.T) {
+	m, f := setup(t, Config{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cancel()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	f.addr = srv.Listener.Addr().String()
+	if _, _, err := m.Acquire(ctx, "waiting", "box"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled startup, got %v", err)
+	}
+	state(t, m, "waiting", contract.SandboxStopped)
+}
