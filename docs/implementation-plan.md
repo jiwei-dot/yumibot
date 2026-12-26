@@ -54,7 +54,13 @@ docker/
   Dockerfile.sandbox     # 纯净运行时：无 sudo、随机密码 x11vnc、XFCE + Chrome + 原生 CLI + turn-runner（不硬编码技能）
   entrypoint.sh          # 零 sudo 启动脚本
 
-web/                     # 极简前端（默认 Auto、3 开关视图、VNC、文件浏览器、附件 ID 上传）
+web/                     # 全新极简前端：shadcn/ui (Tailwind v4 + React 19) + Trace (AI Elements 范式) + Streamdown
+  src/styles/globals.css # ~60 行：Tailwind v4 @import + @theme OKLCH 令牌（彻底删除 1058 行旧 styles.css）
+  src/components/ui/     # 纯净 shadcn/ui 原语（button/dialog/collapsible/switch/tabs/resizable/trace/sonner）
+  src/components/chat/   # 对话区（ChatThread / AgentTrace / MarkdownAnswer / FileCards / Composer）
+  src/components/sandbox/# 云电脑区（CloudPanel / VncCanvas / FileExplorer）
+  src/components/admin/  # 管理员控制台（PolicySwitches / AccountPools / UsageOverview）
+  src/api/               # 极薄强类型客户端（对齐 C5 ProjectedResponse 与 attachment_id）
 ```
 
 **CI 单向依赖规则（`arch_test.go` 强制卡死）**：
@@ -194,7 +200,7 @@ sequenceDiagram
 | **轨道 D：引擎流解析与核心编排** | **`W1-D1`** 极薄容器内引擎适配 | 全新编写 `internal/engine/`：只做两件事——为 `claude` / `codex` / `grok` / Gemini API 构造容器内启动参数（`GATEWAY_URL + turn_lease`），以及把 C2 字节流解析成标准 `TurnEvent`（零宿主 `exec`、零黑名单、零凭证逻辑） | `internal/engine/` | `arch-boundaries`、`runtime-isolation` |
 | | **`W1-D2`** 编排核心与 `delegate_task` | 新建 `internal/control/`：`Turn` 状态机、C1 票据申请/级联撤销、C4 `delegate_task` 鉴权与归属强继承、跨引擎/换号 `<context_handoff>` | `internal/control/` | `delegation-attribution` |
 | **轨道 E：控制面入口与极简前端** | **`W1-E1`** HTTP / WS / VNC 路由与装配 | 重写 `internal/server/` 与 `cmd/sandboxd/`：下载/上传全走 `fsroot`（带 `nosniff`、传 `attachment_id`）；REST/WS/历史全走 `policy.Project`；挂载 C4 `delegate_task` 端点；注入随机密码 noVNC 代理 | `internal/server/`、`cmd/sandboxd/` | `file-isolation`、`policy-enforcement` |
-| | **`W1-E2`** 极简前端工作台 | 改造 `web/`：默认 `Auto` 体验、适配 3 个管理员总开关与账号池/限额管理页、文件上传改走 `attachment_id` | `web/` | `policy-enforcement` |
+| | **`W1-E2`** 全新极简前端工作台 | 按 `shadcn/ui`（Tailwind v4 + React 19）+ `Trace` 过程轨迹 + `Streamdown` 流式 Markdown 重写 `web/`：彻底删除 1058 行旧 `styles.css` 与手搓 `RichText.tsx`；组件按 `ui/`、`chat/`、`sandbox/`、`admin/` 拆小文件（单业务组件克制清晰）；默认 `Auto` 极简态、按 `show_execution_details` 自动切换极简进度/可折叠 `Trace` 详情、附件仅传 `attachment_id` | `web/` | `policy-enforcement`、`web-build` |
 
 ---
 
