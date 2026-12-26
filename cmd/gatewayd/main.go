@@ -1,0 +1,99 @@
+// Command gatewayd runs the private account gateway. Set GATEWAY_MASTER_KEY
+// (base64, 32 decoded bytes) and GATEWAY_CONTROL_SECRET (at least 32 bytes).
+// GATEWAY_PROXY_ADDR may be a sandbox-facing interface. C1 is loopback only.
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/ledger"
+	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
+	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
+	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
+	"github.com/jiwei/agent-sandbox/internal/gateway/proxy"
+	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func env(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func run(ctx context.Context) error {
+	raw := os.Getenv("GATEWAY_MASTER_KEY")
+	key, err := base64.StdEncoding.DecodeString(raw)
+	secret := os.Getenv("GATEWAY_CONTROL_SECRET")
+	if err != nil || len(key) != 32 || len(secret) < 32 || secret == raw || secret == string(key) {
+		return errors.New("configure independent gateway master key and control secret")
+	}
+	control := env("GATEWAY_CONTROL_ADDR", "127.0.0.1:9091")
+	if host, _, err := net.SplitHostPort(control); err != nil || host != "127.0.0.1" {
+		return errors.New("control must bind to 127.0.0.1")
+	}
+	hosts := env("GATEWAY_UPSTREAM_HOSTS", "api.anthropic.com,api.openai.com,api.x.ai,generativelanguage.googleapis.com,chatgpt.com")
+	guard := netguard.New(strings.Split(hosts, ",")...)
+	providers := map[contract.EngineKind]oauth.Refresher{}
+	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok} {
+		prefix := "GATEWAY_" + strings.ToUpper(string(kind)) + "_"
+		if endpoint := os.Getenv(prefix + "TOKEN_URL"); endpoint != "" {
+			client := os.Getenv(prefix + "CLIENT_ID")
+			if guard.Validate(endpoint) != nil || client == "" {
+				return errors.New("invalid gateway OAuth configuration")
+			}
+			providers[kind] = oauth.TokenEndpoint{Guard: guard, Endpoint: endpoint, ClientID: client}
+		}
+	}
+	db, err := store.Open(env("GATEWAY_DB", "gateway.db"), key)
+	if err != nil {
+		return errors.New("cannot open private gateway database")
+	}
+	defer db.Close()
+	gateway := proxy.New(db, ledger.New(db), pool.New(db), oauth.New(db, providers), guard)
+	servers := []*http.Server{
+		{Addr: control, Handler: gateway.Control(secret), WriteTimeout: 30 * time.Second},
+		{Addr: env("GATEWAY_PROXY_ADDR", "127.0.0.1:9090"), Handler: gateway},
+	}
+	done := make(chan error, len(servers))
+	for _, server := range servers {
+		server.ReadHeaderTimeout = 5 * time.Second
+		server.ReadTimeout = 30 * time.Second
+		server.IdleTimeout = time.Minute
+		server.MaxHeaderBytes = 64 << 10
+		go func() { done <- server.ListenAndServe() }()
+	}
+	select {
+	case <-ctx.Done():
+	case <-done:
+		err = errors.New("gateway listener failed")
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, server := range servers {
+		if e := server.Shutdown(shutdown); e != nil {
+			server.Close()
+			err = errors.New("gateway shutdown timed out")
+		}
+	}
+	return err
+}

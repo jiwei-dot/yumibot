@@ -1,0 +1,275 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/ledger"
+	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
+	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
+	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
+	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+)
+
+const MaxBodyBytes = 16 << 20
+
+type Server struct {
+	db     *store.Store
+	ledger *ledger.Ledger
+	pool   *pool.Scheduler
+	oauth  *oauth.Manager
+	guard  *netguard.Guard
+	client *http.Client
+}
+
+func New(db *store.Store, l *ledger.Ledger, p *pool.Scheduler, o *oauth.Manager, g *netguard.Guard) *Server {
+	return &Server{db: db, ledger: l, pool: p, oauth: o, guard: g, client: g.Client()}
+}
+
+// A sandbox has inference authority only. In particular it must not gain
+// access to account management, files, conversations or arbitrary URL paths.
+var geminiPath = regexp.MustCompile(`^/v1(beta)?/models/[A-Za-z0-9._-]+:(streamGenerateContent|generateContent|countTokens)$`)
+
+func route(path string) (contract.EngineKind, string) {
+	prefix, suffix, ok := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	if !ok {
+		return "", ""
+	}
+	suffix = "/" + suffix
+	switch prefix {
+	case "anthropic":
+		if suffix == "/v1/messages" || suffix == "/v1/messages/count_tokens" {
+			return contract.EngineClaude, suffix
+		}
+	case "openai", "xai":
+		if suffix == "/v1/responses" || suffix == "/v1/chat/completions" || suffix == "/v1/responses/compact" {
+			if prefix == "xai" {
+				return contract.EngineGrok, suffix
+			}
+			return contract.EngineCodex, suffix
+		}
+	case "gemini":
+		if geminiPath.MatchString(suffix) {
+			return contract.EngineGemini, suffix
+		}
+	}
+	return "", ""
+}
+
+func leaseToken(r *http.Request) string {
+	if len(r.Header.Values("Authorization")) > 0 {
+		return bearer(r)
+	}
+	if v := r.Header.Get("X-Api-Key"); v != "" {
+		return v
+	}
+	return r.Header.Get("X-Goog-Api-Key")
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	token := leaseToken(r)
+	ctx, cancel, c, err := s.ledger.Authorize(r.Context(), token)
+	if err != nil {
+		http.Error(w, "invalid lease", 401)
+		return
+	}
+	defer cancel()
+	engine, path := route(r.URL.Path)
+	if engine == "" || r.Method != http.MethodPost {
+		http.Error(w, "unsupported endpoint", 404)
+		return
+	}
+	if r.Header.Get("Content-Encoding") != "" {
+		http.Error(w, "unsupported encoding", 415)
+		return
+	}
+	body, err := netguard.ReadBody(r, MaxBodyBytes)
+	if err != nil {
+		http.Error(w, "invalid or oversized request", 413)
+		return
+	}
+	req := store.Request{Claims: c, ID: uuid.NewString()}
+	req.IdempotencyKey = req.ID
+	if key := r.Header.Get("Idempotency-Key"); key != "" {
+		digest := sha256.Sum256([]byte(key))
+		req.IdempotencyKey = hex.EncodeToString(digest[:])
+	}
+	call := inference{r: r.WithContext(ctx), request: req, path: path, body: body, token: token}
+	tried := map[string]bool{}
+	for ctx.Err() == nil {
+		a, err := s.pool.Next(engine, tried)
+		if err != nil {
+			http.Error(w, "upstream unavailable", 503)
+			return
+		}
+		tried[a.ID] = true
+		if s.try(w, call, a) {
+			return
+		}
+	}
+	http.Error(w, "lease ended", 401)
+}
+
+type inference struct {
+	r       *http.Request
+	request store.Request
+	path    string
+	body    []byte
+	token   string
+}
+
+// try returns true once a response is committed or retry is unsafe. Only
+// explicit provider rejections are replayable, never ambiguous network errors.
+func (s *Server) try(w http.ResponseWriter, call inference, a store.Account) bool {
+	rejected := ""
+	for {
+		hold, err := s.ledger.Reserve(call.request, a)
+		if err != nil {
+			switch {
+			case errors.Is(err, store.ErrRate), errors.Is(err, store.ErrQuota):
+				http.Error(w, "quota exceeded", 429)
+			case errors.Is(err, store.ErrDuplicate):
+				http.Error(w, "duplicate request", 409)
+			default:
+				http.Error(w, "ledger unavailable", 503)
+			}
+			return true
+		}
+		result := store.Result{Status: "failed"}
+		failure, retryAfter, used, committed := s.forward(w, call, a, rejected, &result)
+		if err = s.ledger.Settle(hold.ID, result); err != nil {
+			s.ledger.RevokeTree(call.request.Claims.RootTurnID)
+			if errors.Is(err, store.ErrOverrun) {
+				s.db.MarkUnhealthy(a.ID)
+			}
+			if !committed {
+				http.Error(w, "ledger unavailable", 503)
+			}
+			return true
+		}
+		if committed {
+			return true
+		}
+		if call.r.Context().Err() != nil {
+			http.Error(w, "lease ended", 401)
+			return true
+		}
+		if failure == pool.Unauthorized && a.Auth == contract.AuthOAuthSubscription && rejected == "" && used != "" {
+			rejected = used
+			continue
+		}
+		if failure == pool.Other && result.Status != "refresh_failed" {
+			http.Error(w, "upstream request failed", 502)
+			return true
+		}
+		if err = s.pool.Fail(a, failure, retryAfter); err != nil {
+			http.Error(w, "upstream unavailable", 503)
+			return true
+		}
+		return false
+	}
+}
+
+func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account, rejected string, result *store.Result) (pool.Failure, string, string, bool) {
+	ctx := call.r.Context()
+	cred, err := s.oauth.Credential(ctx, a, rejected)
+	if err != nil {
+		if errors.Is(err, oauth.ErrRefresh) {
+			result.Status = "refresh_failed"
+			if rejected != "" {
+				return pool.Unauthorized, "", "", false
+			}
+		}
+		return pool.Other, "", "", false
+	}
+	if _, err = s.ledger.VerifyLease(call.token, contract.ScopeGatewayProxy); err != nil {
+		result.Status = "canceled"
+		return pool.Other, "", "", false
+	}
+	req, err := upstream(ctx, call, a, cred)
+	if err != nil {
+		return pool.Other, "", "", false
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			result.Status = "canceled"
+		}
+		return pool.Other, "", "", false
+	}
+	defer resp.Body.Close()
+	scrub := newScrubber(a.ID, cred.APIKey, cred.AccessToken, cred.RefreshToken, call.token)
+	for _, name := range []string{"X-Request-Id", "Request-Id"} {
+		if v := resp.Header.Get(name); v != "" && len(v) <= 256 {
+			result.ProviderRequestID = string(scrub.filter([]byte(v), true))
+			break
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		reason := pool.Classify(resp.StatusCode, b)
+		result.Status = string(reason)
+		if reason == pool.Other {
+			status := resp.StatusCode
+			if status < 400 || status > 599 {
+				status = 502
+			}
+			http.Error(w, "upstream request rejected", status)
+			return reason, "", "", true
+		}
+		return reason, resp.Header.Get("Retry-After"), cred.AccessToken, false
+	}
+	stream(w, resp, a, scrub, result)
+	return "", "", "", true
+}
+
+func upstream(ctx context.Context, call inference, a store.Account, c store.Credential) (*http.Request, error) {
+	base := strings.TrimRight(a.BaseURL, "/")
+	path := call.path
+	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(call.body))
+	if err != nil {
+		return nil, err
+	}
+	// Rebuild headers from scratch. Never relay sandbox auth, cookies,
+	// forwarding metadata, alternate upstream hosts or user query credentials.
+	req.Header.Set("Content-Type", "application/json")
+	if call.r.Header.Get("Accept") == "text/event-stream" {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	if a.Engine == contract.EngineClaude {
+		for _, h := range []string{"Anthropic-Version", "Anthropic-Beta"} {
+			if v := call.r.Header.Get(h); v != "" {
+				req.Header.Set(h, v)
+			}
+		}
+		if call.r.URL.Query().Get("beta") == "true" {
+			req.URL.RawQuery = "beta=true"
+		}
+	}
+	if a.Engine == contract.EngineGemini && call.r.URL.Query().Get("alt") == "sse" {
+		req.URL.RawQuery = "alt=sse"
+	}
+	switch {
+	case a.Auth == contract.AuthOAuthSubscription:
+		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
+	case a.Engine == contract.EngineClaude:
+		req.Header.Set("X-Api-Key", c.APIKey)
+	case a.Engine == contract.EngineGemini:
+		req.Header.Set("X-Goog-Api-Key", c.APIKey)
+	default:
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	return req, nil
+}

@@ -1,0 +1,372 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/ledger"
+	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
+	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
+	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
+	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+)
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func response(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func testServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	l := ledger.New(db)
+	s := New(db, l, pool.New(db), oauth.New(db, nil), netguard.New("up.example"))
+	if err = db.PutPool(store.Pool{ID: "p", Name: "default"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.SyncUserQuota("u", contract.UserQuota{DailyAPIMicros: 10000, RootTurnAPIMicros: 10000, RequestsPerMinute: 500}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := l.IssueLease(contract.LeaseRequest{UserID: "u", SandboxID: "sandbox", ThreadID: "thread", TurnID: "root", RootTurnID: "root", Scopes: []contract.LeaseScope{contract.ScopeGatewayProxy}, TTLSeconds: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, v.Token
+}
+
+func add(t *testing.T, s *Server, id string, kind contract.EngineKind, auth contract.AuthKind, priority int) {
+	t.Helper()
+	a := store.Account{ID: id, PoolID: "p", Engine: kind, Auth: auth, Priority: priority, BaseURL: "https://up.example", Metadata: store.Metadata{ReserveMicros: 100, InputMicrosPerMillion: 1000000, OutputMicrosPerMillion: 2000000}}
+	c := store.Credential{APIKey: "key-" + id}
+	if auth == contract.AuthOAuthSubscription {
+		c = store.Credential{AccessToken: "access-" + id, RefreshToken: "refresh-" + id}
+	}
+	if err := s.db.PutAccount(a, &c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func send(h http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestControlAndCredentialHygiene(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+	s, token := testServer(t)
+	control := s.Control("control-secret")
+	admin := func(method, path, body string) string {
+		t.Helper()
+		w := send(control, method, "/control/"+path, "control-secret", body)
+		if w.Code/100 != 2 {
+			t.Fatalf("%s %d %s", path, w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "sensitive-value") {
+			t.Fatal("provider secret in C1 response")
+		}
+		return w.Body.String()
+	}
+	if send(control, "GET", "/control/accounts", token, "").Code != 401 {
+		t.Fatal("C1 accepted lease")
+	}
+	if send(s, "POST", "/openai/v1/responses", "control-secret", "").Code != 401 {
+		t.Fatal("C3 accepted C1 secret")
+	}
+	if send(s, "GET", "/control/accounts", token, "").Code != 404 {
+		t.Fatal("C1 exposed on C3")
+	}
+	admin("PUT", "pools/private", `{"name":"Codex"}`)
+	admin("PUT", "accounts/internal-id", `{"engine_family":"codex","pool_id":"private","auth_kind":"api_key","credential":{"api_key":"sensitive-value"},"base_url":"https://up.example","metadata":{"reserve_micros":20}}`)
+	admin("GET", "pools", "")
+	if !strings.Contains(admin("GET", "accounts", ""), "internal-id") {
+		t.Fatal("missing account")
+	}
+	if send(control, "PUT", "/control/accounts/internal-id", "control-secret", `{"base_url":"https://forbidden.example","credential":{"api_key":"sensitive-value"}}`).Code != 400 {
+		t.Fatal("accepted untrusted host")
+	}
+	admin("PUT", "quotas/u", `{"daily_api_micros":100,"root_turn_api_micros":100,"requests_per_minute":5}`)
+	var v contract.Lease
+	if err := json.Unmarshal([]byte(admin("POST", "leases", `{"user_id":"u","sandbox_id":"sandbox","turn_id":"second","root_turn_id":"second","thread_id":"thread","scopes":["gateway_proxy"],"ttl_seconds":60}`)), &v); err != nil {
+		t.Fatal(err)
+	}
+	admin("POST", "leases/verify", fmt.Sprintf(`{"token":%q,"required_scope":"gateway_proxy"}`, v.Token))
+	for _, status := range []int{200, 400, 0} {
+		s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get("Authorization") != "Bearer sensitive-value" {
+				t.Error("wrong key")
+			}
+			if status == 0 {
+				return nil, errors.New("sensitive-value internal-id")
+			}
+			res := response(status, `{"data":"sensitive-value internal-id"}`)
+			res.Header.Set("Set-Cookie", "sensitive-value")
+			res.Header.Set("X-Request-Id", "sensitive-value")
+			return res, nil
+		})
+		w := send(s, "POST", "/openai/v1/responses", v.Token, "{}")
+		if status != 0 && w.Code != status {
+			t.Fatalf("unexpected status %d", w.Code)
+		}
+		if status == 0 && w.Code != 502 {
+			t.Fatal("transport error ignored")
+		}
+		wire := fmt.Sprint(w.Header(), w.Body.String(), logs.String())
+		if strings.Contains(wire, "sensitive-value") || strings.Contains(wire, "internal-id") {
+			t.Fatal("provider secret or account ID leaked")
+		}
+	}
+	admin("POST", "usage/query", "{}")
+	admin("POST", "leases/revoke-tree", `{"turn_id":"second"}`)
+	if send(s, "POST", "/openai/v1/responses", v.Token, "{}").Code != 401 {
+		t.Fatal("revoked lease")
+	}
+	admin("DELETE", "accounts/internal-id", "")
+	admin("DELETE", "pools/private", "")
+}
+
+func TestFailoverAndIdempotency(t *testing.T) {
+	s, token := testServer(t)
+	add(t, s, "private-one", contract.EngineCodex, contract.AuthOAuthSubscription, 2)
+	add(t, s, "private-two", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+	add(t, s, "private-api", contract.EngineCodex, contract.AuthAPIKey, 100)
+	calls := 0
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		b, _ := io.ReadAll(r.Body)
+		if string(b) != "input" || r.URL.String() != "https://up.example/v1/responses" || strings.Contains(fmt.Sprint(r.Header), token) || r.Header.Get("Cookie") != "" {
+			t.Error("unsanitized or changed request")
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer access-private-one":
+			res := response(429, "private-one")
+			res.Header.Set("Retry-After", "360")
+			return res, nil
+		case "Bearer access-private-two":
+			return response(429, `{"error":{"code":"insufficient_quota"}}`), nil
+		case "Bearer key-private-api":
+			res := response(200, "data: {\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":5}}}\n\ndata: [DONE]\n\n")
+			res.Header.Set("Content-Type", "text/event-stream")
+			res.Header.Set("X-Request-Id", "req_123")
+			return res, nil
+		default:
+			t.Fatal("wrong provider key")
+			return nil, nil
+		}
+	})
+	sendOne := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/openai/v1/responses?key="+token, strings.NewReader("input"))
+		r.Header.Set("X-Api-Key", token)
+		r.Header.Set("Cookie", "sandbox")
+		r.Header.Set("Idempotency-Key", "same")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	w := sendOne()
+	if calls != 3 || w.Code != 200 || !w.Flushed || !strings.Contains(w.Body.String(), "[DONE]") || strings.Contains(w.Body.String(), "private-") {
+		t.Fatal(calls, w.Code, w.Body.String())
+	}
+	if sendOne().Code != 409 || calls != 3 {
+		t.Fatal("duplicate replayed")
+	}
+	u, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
+	if err != nil || len(u.Attempts) != 3 || u.CostMicros != 12 || u.InputTokens != 2 || u.OutputTokens != 5 {
+		t.Fatal(u, err)
+	}
+	for i, a := range u.Attempts {
+		if a.Status != []string{"rate_limited", "window_exhausted", "succeeded"}[i] || a.RequestID != u.Attempts[0].RequestID {
+			t.Fatal(a)
+		}
+	}
+	if u.Attempts[2].UsageSource != contract.UsageProviderExact || u.Attempts[2].ProviderRequestID != "req_123" {
+		t.Fatal(u)
+	}
+}
+
+type rotate struct{ calls atomic.Int32 }
+
+func (f *rotate) Refresh(context.Context, string) (store.Credential, error) {
+	f.calls.Add(1)
+	return store.Credential{AccessToken: "renewed", RefreshToken: "rotated"}, nil
+}
+
+func TestUnauthorizedRefreshOnce(t *testing.T) {
+	for _, success := range []bool{false, true} {
+		s, token := testServer(t)
+		add(t, s, "private-sub", contract.EngineClaude, contract.AuthOAuthSubscription, 1)
+		add(t, s, "private-api", contract.EngineClaude, contract.AuthAPIKey, 2)
+		f := new(rotate)
+		s.oauth = oauth.New(s.db, map[contract.EngineKind]oauth.Refresher{contract.EngineClaude: f})
+		calls := 0
+		s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 3 {
+				if success || r.Header.Get("X-Api-Key") != "key-private-api" {
+					t.Fatal("expected API fallback")
+				}
+				return response(200, "{}"), nil
+			}
+			if calls == 2 && r.Header.Get("Authorization") != "Bearer renewed" {
+				t.Fatal("missing refreshed token")
+			}
+			if calls == 2 && success {
+				return response(200, "{}"), nil
+			}
+			return response(401, "invalid"), nil
+		})
+		w := send(s, "POST", "/anthropic/v1/messages", token, "{}")
+		if w.Code != 200 || f.calls.Load() != 1 || (!success && calls != 3) || (success && calls != 2) {
+			t.Fatal(w.Code, calls, f.calls.Load())
+		}
+		usage, err := s.db.QueryUsage(contract.UsageFilter{})
+		if err != nil || len(usage.Attempts) != calls || usage.Attempts[1].UsageSource != contract.UsageEstimated {
+			t.Fatal(usage, err)
+		}
+	}
+}
+
+func TestLiveStreamRevocation(t *testing.T) {
+	s, token := testServer(t)
+	add(t, s, "private-api", contract.EngineGrok, contract.AuthAPIKey, 1)
+	stopped := make(chan struct{})
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		rd, wr := io.Pipe()
+		go func() {
+			defer close(stopped)
+			defer wr.Close()
+			io.WriteString(wr, "data: first\n\ndata: key-priv")
+			io.WriteString(wr, "ate-api\n\n")
+			<-r.Context().Done()
+			wr.CloseWithError(context.Canceled)
+		}()
+		return &http.Response{Body: rd, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}}, nil
+	})
+	live := httptest.NewServer(s)
+	defer live.Close()
+	defer s.ledger.RevokeTree("root")
+	r, _ := http.NewRequest("POST", live.URL+"/xai/v1/chat/completions", strings.NewReader("{}"))
+	r.Header.Set("Authorization", "Bearer "+token)
+	client := live.Client()
+	client.Timeout = 5 * time.Second
+	res, err := client.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	reader := bufio.NewReader(res.Body)
+	for _, want := range []string{"data: first\n", "\n", "data: [redacted]\n"} {
+		if line, err := reader.ReadString('\n'); err != nil || line != want {
+			t.Fatalf("stream: %q %v", line, err)
+		}
+	}
+	s.ledger.RevokeTree("root")
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("upstream still active")
+	}
+	io.ReadAll(reader)
+	usage, err := s.db.QueryUsage(contract.UsageFilter{})
+	if err != nil || len(usage.Attempts) != 1 || usage.Attempts[0].Status != "interrupted" || usage.CostMicros != 100 {
+		t.Fatal(usage, err)
+	}
+}
+
+func TestGeminiAndPolicy(t *testing.T) {
+	s, token := testServer(t)
+	add(t, s, "private-api", contract.EngineGemini, contract.AuthAPIKey, 1)
+	calls := 0
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.RawQuery != "alt=sse" || r.Header.Get("X-Goog-Api-Key") != "key-private-api" || r.Header.Get("Authorization") != "" {
+			t.Error("incorrect Gemini credentials")
+		}
+		return response(200, `{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3}}`), nil
+	})
+	path := "/gemini/v1beta/models/gemini-pro:generateContent?alt=sse&key=untrusted"
+	if send(s, "POST", path, token, "{}").Code != 200 {
+		t.Fatal("gemini failed")
+	}
+	if send(s, "POST", "/gemini/v1/admin", token, "{}").Code != 404 {
+		t.Fatal("unsupported path")
+	}
+	r := httptest.NewRequest("POST", path, nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.ContentLength = MaxBodyBytes + 1
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 413 || calls != 1 {
+		t.Fatal("oversized request forwarded")
+	}
+	u, err := s.db.QueryUsage(contract.UsageFilter{})
+	if err != nil || u.CostMicros != 10 {
+		t.Fatal(u, err)
+	}
+	s.db.Close()
+	if send(s, "POST", path, token, "{}").Code != 503 || calls != 1 {
+		t.Fatal("forwarded while store offline")
+	}
+}
+
+func TestParallelSubscriptionRequests(t *testing.T) {
+	s, token := testServer(t)
+	a := store.Account{ID: "private-sub", PoolID: "p", Engine: contract.EngineCodex, Auth: contract.AuthOAuthSubscription, BaseURL: "https://up.example"}
+	if err := s.db.PutAccount(a, &store.Credential{AccessToken: "expired", RefreshToken: "single-use", ExpiresAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	f := new(rotate)
+	s.oauth = oauth.New(s.db, map[contract.EngineKind]oauth.Refresher{a.Engine: f})
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Bearer renewed" {
+			t.Error("stale provider token")
+		}
+		return response(200, `{"usage":{"input_tokens":1,"output_tokens":2},"message":"renewed rotated private-sub"}`), nil
+	})
+	const parallel = 40
+	done := make(chan *httptest.ResponseRecorder, parallel)
+	for range parallel {
+		go func() { done <- send(s, "POST", "/openai/v1/chat/completions", token, "{}") }()
+	}
+	for range parallel {
+		w := <-done
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"message":"[redacted] [redacted] [redacted]"`) {
+			t.Error("credential hygiene failure", w.Code)
+		}
+	}
+	u, err := s.db.QueryUsage(contract.UsageFilter{})
+	if err != nil || len(u.Attempts) != parallel || u.CostMicros != 0 || u.InputTokens != parallel || u.OutputTokens != 2*parallel || f.calls.Load() != 1 {
+		t.Fatal("parallel refresh or accounting failure", err)
+	}
+	for _, attempt := range u.Attempts {
+		if attempt.UsageSource != contract.UsageEstimated {
+			t.Fatal("missing subscription bill marked exact")
+		}
+	}
+}
