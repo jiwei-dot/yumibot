@@ -1,0 +1,215 @@
+// Package fsroot confines host file access to a single Linux workspace.
+package fsroot
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"mime"
+	"net/http"
+	"os"
+	"path"
+	"runtime"
+	"strings"
+
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"golang.org/x/sys/unix"
+)
+
+type Root struct{ root *os.Root }
+
+var _ contract.WorkspaceRoot = (*Root)(nil)
+
+func Open(workspaceDir string) (*Root, error) {
+	want, err := os.Lstat(workspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	if !want.IsDir() {
+		return nil, fs.ErrInvalid
+	}
+	root, err := os.OpenRoot(workspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	if got, err := root.Stat("."); err != nil || !os.SameFile(want, got) {
+		root.Close()
+		return nil, fs.ErrInvalid
+	}
+	return &Root{root}, nil
+}
+
+func (r *Root) Close() error { return r.root.Close() }
+
+// os.Root follows in-tree symlinks. Resolve one component at a time instead,
+// pinning each directory by descriptor so a concurrent rename cannot swap in a link.
+func openAt(parent *os.File, base string, flags int, mode uint32) (*os.File, error) {
+	fd, err := unix.Openat(int(parent.Fd()), base, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
+	runtime.KeepAlive(parent)
+	if err != nil {
+		return nil, &fs.PathError{Op: "openat", Path: base, Err: err}
+	}
+	return os.NewFile(uintptr(fd), base), nil
+}
+
+func valid(name string) bool {
+	return fs.ValidPath(name) && !strings.ContainsAny(name, "\x00\\")
+}
+
+func (r *Root) directory(name string, create bool) (*os.File, error) {
+	if !valid(name) {
+		return nil, fs.ErrInvalid
+	}
+	dir, err := r.root.Open(".")
+	if err != nil || name == "." {
+		return dir, err
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if create {
+			err = unix.Mkdirat(int(dir.Fd()), part, 0o750)
+			if err != nil && !errors.Is(err, fs.ErrExist) {
+				dir.Close()
+				return nil, &fs.PathError{Op: "mkdirat", Path: part, Err: err}
+			}
+		}
+		next, err := openAt(dir, part, unix.O_DIRECTORY|unix.O_RDONLY, 0)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		dir = next
+	}
+	return dir, nil
+}
+
+func (r *Root) MkdirAll(name string) error {
+	dir, err := r.directory(name, true)
+	if err != nil {
+		return err
+	}
+	return dir.Close()
+}
+
+func (r *Root) ListDir(name string) ([]fs.DirEntry, error) {
+	dir, err := r.directory(name, false)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	// Go 1.26 Readdir may look up metadata by pathname. Resolve each name
+	// relative to the pinned directory and return a snapshot instead.
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]fs.DirEntry, 0, len(names))
+	for _, base := range names {
+		if !valid(base) {
+			continue
+		}
+		info, err := statAt(dir, base)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode().IsRegular() || info.IsDir() {
+			entries = append(entries, fs.FileInfoToDirEntry(info))
+		}
+	}
+	return entries, nil
+}
+
+func (r *Root) parent(name string) (*os.File, error) {
+	if !valid(name) || name == "." {
+		return nil, fs.ErrInvalid
+	}
+	return r.directory(path.Dir(name), false)
+}
+
+// CreateWrite creates a new upload exclusively. Never truncate existing files,
+// including hard links, or open a device supplied by the workspace.
+func (r *Root) CreateWrite(name string) (io.WriteCloser, error) {
+	dir, err := r.parent(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	f, err := openAt(dir, path.Base(name), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o640)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func statAt(dir *os.File, base string) (fs.FileInfo, error) {
+	// O_PATH inspects the inode without opening a device or waiting for a FIFO.
+	f, err := openAt(dir, base, unix.O_PATH, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
+func statRegular(dir *os.File, base string) (fs.FileInfo, error) {
+	info, err := statAt(dir, base)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fs.ErrInvalid
+	}
+	return info, nil
+}
+
+func (r *Root) StatRegular(name string) (fs.FileInfo, error) {
+	dir, err := r.parent(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return statRegular(dir, path.Base(name))
+}
+
+func (r *Root) OpenRead(name string) (io.ReadCloser, error) {
+	dir, err := r.parent(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	base := path.Base(name)
+	want, err := statRegular(dir, base)
+	if err != nil {
+		return nil, err
+	}
+	f, err := openAt(dir, base, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+	if err != nil {
+		return nil, err
+	}
+	if got, err := f.Stat(); err != nil || !got.Mode().IsRegular() || !os.SameFile(want, got) {
+		f.Close()
+		return nil, fs.ErrInvalid
+	}
+	return f, nil
+}
+
+// SafeDownload serves regular files as opaque attachments without exposing host paths.
+func SafeDownload(w http.ResponseWriter, root contract.WorkspaceRoot, relPath string) {
+	info, err := root.StatRegular(relPath)
+	if err != nil || !info.Mode().IsRegular() {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	f, err := root.OpenRead(relPath)
+	if err != nil {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(relPath)}))
+	io.Copy(w, f)
+}

@@ -1,0 +1,223 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/jiwei/agent-sandbox/internal/contract"
+)
+
+const auth = "Bearer test-secret"
+
+type client struct {
+	*httptest.Server
+	dir string
+}
+
+func setup(t *testing.T) client {
+	t.Helper()
+	dir := t.TempDir()
+	srv := httptest.NewServer(newHandler(dir, "test-secret"))
+	srv.Client().Timeout = 5 * time.Second
+	t.Cleanup(srv.Close)
+	return client{srv, dir}
+}
+
+func (c client) request(t *testing.T, method, path, authorization string, body io.Reader, status int) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, c.URL+path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", authorization)
+	resp, err := c.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	if resp.StatusCode != status {
+		t.Fatalf("%s %s: got %d, want %d", method, path, resp.StatusCode, status)
+	}
+	return resp
+}
+
+func (c client) start(t *testing.T, spec contract.RunSpec) {
+	t.Helper()
+	body, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := c.request(t, "POST", "/runs", auth, bytes.NewReader(body), http.StatusCreated)
+	defer resp.Body.Close()
+	var handle contract.RunHandle
+	if err := json.NewDecoder(resp.Body).Decode(&handle); err != nil || handle.TurnID != spec.TurnID {
+		t.Fatalf("run handle: %v, %v", handle, err)
+	}
+}
+
+func readChunk(t *testing.T, scanner *bufio.Scanner) contract.RunChunk {
+	t.Helper()
+	if !scanner.Scan() || scanner.Text() != "event: chunk" || !scanner.Scan() || !strings.HasPrefix(scanner.Text(), "data: ") {
+		t.Fatalf("invalid SSE event %q: %v", scanner.Text(), scanner.Err())
+	}
+	var chunk contract.RunChunk
+	if err := json.Unmarshal(scanner.Bytes()[6:], &chunk); err != nil {
+		t.Fatal(err)
+	}
+	if !scanner.Scan() || scanner.Text() != "" {
+		t.Fatal("missing SSE separator")
+	}
+	return chunk
+}
+
+func (c client) collect(t *testing.T, id string) []contract.RunChunk {
+	t.Helper()
+	resp := c.request(t, "GET", "/runs/"+id+"/stream", auth, nil, 200)
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Content-Type"); got != "text/event-stream" {
+		t.Fatalf("stream type %q", got)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	var chunks []contract.RunChunk
+	for {
+		chunk := readChunk(t, scanner)
+		chunks = append(chunks, chunk)
+		if chunk.ExitCode != nil {
+			if chunk.Stream != "" || chunk.Data != nil || scanner.Scan() || scanner.Err() != nil {
+				t.Fatalf("invalid exit event or trailing content: %+v, %v", chunk, scanner.Err())
+			}
+			return chunks
+		}
+		if chunk.Stream != "stdout" && chunk.Stream != "stderr" {
+			t.Fatalf("unexpected stream: %q", chunk.Stream)
+		}
+	}
+}
+
+func TestAuthAndHealth(t *testing.T) {
+	c := setup(t)
+	resp := c.request(t, "GET", "/health", "", nil, 200)
+	b, err := io.ReadAll(resp.Body)
+	if err != nil || string(b) != `{"status":"ok"}` || resp.Header.Get("Content-Type") != "application/json" {
+		t.Fatalf("health: %q, %v", b, err)
+	}
+	for _, token := range []string{"", "test-secret", "Bearer test-secrex", "Basic test-secret"} {
+		c.request(t, "POST", "/runs", token, nil, 401)
+		c.request(t, "GET", "/runs/x/stream", token, nil, 401)
+		c.request(t, "POST", "/runs/kill-tree/x", token, nil, 401)
+	}
+	c.request(t, "GET", "/runs/x/stream", auth, nil, 404)
+	for _, input := range []string{"{", "{}", `{"turn_id":"x","command":"/missing"}`, `{"turn_id":"x/y","command":"true"}`} {
+		c.request(t, "POST", "/runs", auth, strings.NewReader(input), 400)
+	}
+}
+
+func TestStreamReplayAndStdin(t *testing.T) {
+	t.Setenv("RUNNER_TOKEN", "hidden")
+	t.Setenv("VNC_PASSWORD", "hidden")
+	t.Setenv("PRIVATE_TEST_VAR", "hidden")
+	c := setup(t)
+	spec := contract.RunSpec{
+		TurnID: "run", RootTurnID: "run", Command: "/bin/sh",
+		Args:  []string{"-c", `cat; printf '%s' "$PWD:$FOO:$RUNNER_TOKEN$VNC_PASSWORD$PRIVATE_TEST_VAR"; printf 'diagnostic' >&2`},
+		Stdin: strings.Repeat("abc\x00é", 32000), Env: map[string]string{"FOO": "merged"},
+	}
+	c.start(t, spec)
+	chunks := c.collect(t, "run")
+	if code := *chunks[len(chunks)-1].ExitCode; code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	var out, diag bytes.Buffer
+	for _, chunk := range chunks {
+		if chunk.Stream == "stdout" {
+			out.Write(chunk.Data)
+		} else {
+			diag.Write(chunk.Data)
+		}
+	}
+	if out.String() != spec.Stdin+c.dir+":merged:" || diag.String() != "diagnostic" {
+		t.Fatalf("incorrect stdin, workspace, environment or output: stdout size %d, stderr %q", out.Len(), diag.String())
+	}
+	if !reflect.DeepEqual(chunks, c.collect(t, "run")) {
+		t.Fatal("replay differed after exit")
+	}
+	c.request(t, "POST", "/runs", auth, strings.NewReader(`{"turn_id":"run","command":"true"}`), 409)
+}
+
+func TestNonzeroExit(t *testing.T) {
+	c := setup(t)
+	c.start(t, contract.RunSpec{TurnID: "fail", Command: "/bin/sh", Args: []string{"-c", "exit 17"}})
+	if chunks := c.collect(t, "fail"); len(chunks) != 1 || *chunks[0].ExitCode != 17 {
+		t.Fatalf("unexpected events: %+v", chunks)
+	}
+}
+
+func TestKillTree(t *testing.T) {
+	c := setup(t)
+	// The shell reaps its own child on TERM. The leaf ignores TERM, requiring
+	// escalation. Reading each PID before cancellation also checks live flush.
+	start := func(id, parent, root, script string) (int, int) {
+		t.Helper()
+		c.start(t, contract.RunSpec{TurnID: id, ParentTurnID: parent, RootTurnID: root,
+			Command: "/bin/sh", Args: []string{"-c", script}})
+		t.Cleanup(func() {
+			c.request(t, "POST", "/runs/kill-tree/"+id, auth, nil, 200)
+		})
+		resp := c.request(t, "GET", "/runs/"+id+"/stream", auth, nil, 200)
+		defer resp.Body.Close()
+		first := readChunk(t, bufio.NewScanner(resp.Body))
+		var pid, child int
+		if _, err := fmt.Sscanf(string(first.Data), "%d %d", &pid, &child); err != nil || pid <= 0 {
+			t.Fatalf("PID notification: %q, %v", first.Data, err)
+		}
+		if group, err := syscall.Getpgid(pid); err != nil || group != pid {
+			t.Fatalf("group for %d: %d, %v", pid, group, err)
+		}
+		return pid, child
+	}
+	const waiting = `echo "$$ 0"; exec sleep 30`
+	const subprocess = `sleep 30 & kid=$!; trap 'wait "$kid"; exit 42' TERM; echo "$$ $kid"; wait "$kid"`
+	const stubborn = `trap '' TERM; echo "$$ 0"; exec sleep 30`
+	root, _ := start("root", "", "root", waiting)
+	parent, kid := start("parent", "root", "root", subprocess)
+	child, _ := start("child", "parent", "root", waiting)
+	leaf, _ := start("leaf", "child", "root", stubborn)
+	other, _ := start("other", "missing", "root", waiting)
+	if group, err := syscall.Getpgid(kid); err != nil || group != parent {
+		t.Fatalf("subprocess not in parent group: %d, %v", group, err)
+	}
+	c.request(t, "POST", "/runs/kill-tree/parent", auth, nil, 200)
+	for id, want := range map[string]int{"parent": 42, "child": -1, "leaf": -1} {
+		chunks := c.collect(t, id)
+		if got := *chunks[len(chunks)-1].ExitCode; got != want {
+			t.Errorf("exit code for %s: got %d, want %d", id, got, want)
+		}
+	}
+	for _, pid := range []int{parent, kid, child, leaf} {
+		if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+			t.Errorf("process %d survived: %v", pid, err)
+		}
+	}
+	for _, pid := range []int{root, other} {
+		if err := syscall.Kill(pid, 0); err != nil {
+			t.Errorf("unrelated process %d killed: %v", pid, err)
+		}
+	}
+	c.request(t, "POST", "/runs/kill-tree/root", auth, nil, 200)
+	for _, id := range []string{"root", "other"} {
+		chunks := c.collect(t, id)
+		if *chunks[len(chunks)-1].ExitCode != -1 {
+			t.Fatalf("root cancellation missed %s", id)
+		}
+	}
+}

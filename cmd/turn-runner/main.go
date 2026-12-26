@@ -1,0 +1,235 @@
+// Command turn-runner is the authenticated process supervisor inside one sandbox.
+package main
+
+import (
+	"bytes"
+	"crypto/subtle"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/jiwei/agent-sandbox/internal/contract"
+)
+
+func main() {
+	addr := flag.String("listen", ":8080", "HTTP listen address")
+	workspace := flag.String("workspace", "/workspace", "working directory for runs")
+	flag.Parse()
+	token := os.Getenv("RUNNER_TOKEN")
+	if token == "" {
+		log.Fatal("RUNNER_TOKEN required")
+	}
+	s := http.Server{Addr: *addr, Handler: newHandler(*workspace, token), ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(s.ListenAndServe())
+}
+
+type runner struct {
+	workspace string
+	mu        sync.Mutex
+	runs      map[string]*run
+}
+
+type run struct {
+	parent, root string
+	pgid         int
+	first, size  int
+	chunks       []contract.RunChunk
+	changed      chan struct{}
+}
+
+func newHandler(workspace, token string) http.Handler {
+	s := &runner{workspace: workspace, runs: make(map[string]*run)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /runs", s.start)
+	mux.HandleFunc("GET /runs/{id}/stream", s.stream)
+	mux.HandleFunc("POST /runs/kill-tree/{id}", s.killTree)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/health" {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
+		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *runner) start(w http.ResponseWriter, r *http.Request) {
+	var spec contract.RunSpec
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+	if err != nil || json.Unmarshal(body, &spec) != nil || spec.Command == "" ||
+		spec.TurnID == "" || spec.TurnID == "." || spec.TurnID == ".." || strings.Contains(spec.TurnID, "/") {
+		http.Error(w, "invalid run", http.StatusBadRequest)
+		return
+	}
+	id := spec.TurnID
+	p := &run{parent: spec.ParentTurnID, root: spec.RootTurnID, changed: make(chan struct{})}
+	cmd := exec.Command(spec.Command, spec.Args...)
+	cmd.Dir, cmd.Stdin = s.workspace, strings.NewReader(spec.Stdin)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}
+	for _, key := range []string{"HOME", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"} {
+		if value, ok := os.LookupEnv(key); ok {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
+	for key, value := range spec.Env {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
+	cmd.Stdout, cmd.Stderr = output{s, p, "stdout"}, output{s, p, "stderr"}
+	s.mu.Lock()
+	if s.runs[id] != nil {
+		s.mu.Unlock()
+		http.Error(w, "duplicate turn", http.StatusConflict)
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		s.mu.Unlock()
+		http.Error(w, "cannot start command", http.StatusBadRequest)
+		return
+	}
+	p.pgid = cmd.Process.Pid
+	s.runs[id] = p
+	s.mu.Unlock()
+	go func() {
+		cmd.Wait() // os/exec drains both output writers before returning.
+		code := cmd.ProcessState.ExitCode()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// A group can outlive its leader if children closed their stdio.
+		syscall.Kill(-p.pgid, syscall.SIGKILL)
+		p.pgid = 0
+		p.append(contract.RunChunk{ExitCode: &code})
+		time.AfterFunc(5*time.Minute, func() { s.expire(id) })
+	}()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(contract.RunHandle{TurnID: id})
+}
+
+// Retain ancestry while a descendant can still be targeted by kill-tree.
+func (s *runner) expire(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.runs {
+		if p.parent == id {
+			time.AfterFunc(5*time.Minute, func() { s.expire(id) })
+			return
+		}
+	}
+	delete(s.runs, id)
+}
+
+type output struct {
+	s      *runner
+	p      *run
+	stream string
+}
+
+func (o output) Write(data []byte) (int, error) {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	o.p.append(contract.RunChunk{Stream: o.stream, Data: bytes.Clone(data)})
+	return len(data), nil
+}
+
+// Bound replay memory independently of subprocess lifetime or reader speed.
+func (p *run) append(chunk contract.RunChunk) {
+	p.chunks = append(p.chunks, chunk)
+	p.size += len(chunk.Data)
+	for p.size > 4<<20 || len(p.chunks) > 4096 {
+		p.size -= len(p.chunks[0].Data)
+		p.chunks[0] = contract.RunChunk{}
+		p.chunks = p.chunks[1:]
+		p.first++
+	}
+	close(p.changed)
+	p.changed = make(chan struct{})
+}
+
+func (s *runner) stream(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	p := s.runs[r.PathValue("id")]
+	if p == nil {
+		s.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	next := p.first
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	rc := http.NewResponseController(w)
+	if rc.Flush() != nil {
+		return
+	}
+	for {
+		s.mu.Lock()
+		i := next - p.first
+		if i < 0 {
+			s.mu.Unlock()
+			return // A slow reader fell behind the replay window.
+		}
+		if i == len(p.chunks) {
+			changed := p.changed
+			s.mu.Unlock()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-changed:
+				continue
+			}
+		}
+		chunk := p.chunks[i]
+		s.mu.Unlock()
+		data, _ := json.Marshal(chunk)
+		if _, err := fmt.Fprintf(w, "event: chunk\ndata: %s\n\n", data); err != nil || rc.Flush() != nil || chunk.ExitCode != nil {
+			return
+		}
+		next++
+	}
+}
+
+func (s *runner) killTree(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	tree := map[string]bool{r.PathValue("id"): true}
+	var groups []*run
+	for prev := 0; prev != len(tree); {
+		prev = len(tree)
+		for id, p := range s.runs {
+			if tree[p.parent] || tree[p.root] {
+				tree[id] = true
+			}
+		}
+	}
+	for id := range tree {
+		if p := s.runs[id]; p != nil && p.pgid != 0 {
+			syscall.Kill(-p.pgid, syscall.SIGTERM)
+			groups = append(groups, p)
+		}
+	}
+	s.mu.Unlock()
+	if len(groups) != 0 {
+		time.Sleep(200 * time.Millisecond)
+		s.mu.Lock()
+		for _, p := range groups {
+			if p.pgid != 0 {
+				syscall.Kill(-p.pgid, syscall.SIGKILL)
+			}
+		}
+		s.mu.Unlock()
+	}
+	w.WriteHeader(http.StatusOK)
+}
