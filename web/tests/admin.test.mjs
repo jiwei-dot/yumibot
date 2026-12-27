@@ -153,14 +153,14 @@ test("inline provider connections", async t => {
     })
   }
 
-  for (const [engine, label] of [["claude", "Sign in with Claude"], ["antigravity", "Sign in with Google"]]) {
+  for (const [engine, mode, label] of [["claude", "pkce", "Sign in with Claude"], ["antigravity", "code", "Sign in with Google"]]) {
     await t.test(engine + " accepts a hosted code or a full callback URL", async t => {
-      const flow = { mode: "pkce", flow_id: "flow", callback_kind: "code", state: "original", authorize_url: "https://example.org/login" }
+      const flow = { mode, flow_id: "flow", callback_kind: "code", state: "original", authorize_url: "https://example.org/login" }
       const invalid = Response.json({ error: { code: "callback_invalid", message: "Check the code." } }, { status: 400 })
       const sent = await mount(t, flow, invalid, { status: "healthy", account_id: "saved" }, { pools: [] }, { accounts: [] })
       if (engine === "antigravity") await click("Antigravity")
       await click(label)
-      assert.deepEqual(sent[3], ["POST", "/api/admin/oauth/start", { pool_id: sent[2][2].id, engine_family: engine, mode: "pkce" }])
+      assert.deepEqual(sent[3], ["POST", "/api/admin/oauth/start", { pool_id: sent[2][2].id, engine_family: engine, mode }])
       assert.doesNotMatch(container.textContent, /ERR_CONNECTION_REFUSED|Client ID|Client Secret/)
       assert.equal(container.querySelector("a").href, flow.authorize_url)
       const field = container.querySelector('input[placeholder="Paste the code shown after signing in"]')

@@ -103,7 +103,7 @@ func (m *FlowManager) launchLogin(ctx context.Context, f *flow) (string, error) 
 	cmd.Dir = p.dir
 	cmd.Env = []string{"HOME=" + p.dir, "TMPDIR=" + p.dir, "PATH=/usr/local/bin:/usr/bin:/bin"}
 	if proxy := settings.OutboundProxy; proxy != "" {
-		cmd.Env = append(cmd.Env, "HTTPS_PROXY="+proxy, "HTTP_PROXY="+proxy)
+		cmd.Env = append(cmd.Env, "HTTPS_PROXY="+proxy, "HTTP_PROXY="+proxy, "https_proxy="+proxy, "http_proxy="+proxy)
 	}
 	cmd.WaitDelay = time.Second
 	reader, writer := io.Pipe()

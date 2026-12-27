@@ -127,7 +127,7 @@ export interface AccountTest {
   message: string
 }
 
-export type OAuthMode = "pkce" | "device"
+export type OAuthMode = "pkce" | "device" | "code"
 
 export interface OAuthStart {
   pool_id: string

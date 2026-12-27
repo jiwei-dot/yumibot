@@ -16,7 +16,7 @@ export const providers: Provider[] = [
   { engine: "grok", name: "Grok", apiUrl: "https://api.x.ai",
     login: { mode: "device", label: "Sign in with Grok" } },
   { engine: "antigravity", name: "Antigravity", subtitle: "Gemini subscription",
-    login: { mode: "pkce", label: "Sign in with Google" } },
+    login: { mode: "code", label: "Sign in with Google" } },
   { engine: "gemini", name: "Gemini API", apiUrl: "https://generativelanguage.googleapis.com" },
 ]
 

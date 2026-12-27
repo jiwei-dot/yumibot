@@ -5,7 +5,7 @@ import type {
 
 const encode = encodeURIComponent
 const oauthDiagnostics = new Set([
-  "flow_not_found", "flow_expired", "callback_invalid", "callback_mismatch", "oauth_denied",
+  "antigravity_unavailable", "flow_not_found", "flow_expired", "callback_invalid", "callback_mismatch", "oauth_denied",
   "network_unreachable", "missing_client_secret", "invalid_grant", "invalid_client", "provider_rejected", "upstream_blocked", "rate_limited",
 ])
 
