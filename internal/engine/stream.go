@@ -179,16 +179,20 @@ type block struct {
 	ToolInput            json.RawMessage `json:"tool_input"`
 }
 
+func (s *stream) toolResult(id string, failed bool) {
+	if w, ok := s.active[id]; ok {
+		w.Phase = "succeeded"
+		if failed {
+			w.Phase = "failed"
+		}
+		s.detail(w, "")
+	}
+}
+
 func (s *stream) tool(b block) {
 	id := first(b.ToolUseID, b.ID)
 	if b.Type == "tool_result" {
-		if w, ok := s.active[id]; ok {
-			w.Phase = "succeeded"
-			if b.IsError {
-				w.Phase = "failed"
-			}
-			s.detail(w, "")
-		}
+		s.toolResult(id, b.IsError)
 		return
 	}
 	name := first(b.Name, b.ToolName)
@@ -216,6 +220,14 @@ type partial struct {
 	Delta        block
 }
 
+func (s *stream) delta(text string) {
+	if s.deltas.Len()+len(text) > maxRecord {
+		s.fail()
+		return
+	}
+	s.deltas.WriteString(text)
+}
+
 func (s *stream) partial(p partial) {
 	switch p.Type {
 	case "message_start":
@@ -226,13 +238,7 @@ func (s *stream) partial(p partial) {
 			s.tool(p.ContentBlock)
 		}
 	case "content_block_delta":
-		if text := p.Delta.Text; text != "" {
-			if s.deltas.Len()+len(text) > maxRecord {
-				s.fail()
-				return
-			}
-			s.deltas.WriteString(text)
-		}
+		s.delta(p.Delta.Text)
 	case "error":
 		s.fail()
 	}

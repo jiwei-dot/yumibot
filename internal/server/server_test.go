@@ -556,6 +556,39 @@ func TestOrchestratorEmitAndDelegation(t *testing.T) {
 	contains(t, readEvent(t, c), true, root.TurnID, "running")
 	contains(t, readEvent(t, c), true, "live detail")
 	token := "ticket-" + root.TurnID
+	for _, method := range []string{"initialize", "tools/list"} {
+		r := httptest.NewRequest("POST", "/internal/mcp", strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q}`, method)))
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		f.internal.ServeHTTP(w, r)
+		contains(t, w.Body.String(), true, "DeepSeek")
+		if method == "tools/list" {
+			var out struct {
+				Result struct {
+					Tools []struct {
+						Name, Description string
+						InputSchema       struct {
+							Properties map[string]struct{ Enum []string }
+						}
+					}
+				}
+			}
+			check(t, json.Unmarshal(w.Body.Bytes(), &out))
+			found := false
+			for _, tool := range out.Result.Tools {
+				switch tool.Name {
+				case "delegate_task":
+					found = slices.Contains(tool.InputSchema.Properties["engine"].Enum, "dsh")
+					fallthrough
+				case "orchestrator_capabilities":
+					contains(t, tool.Description, true, "DeepSeek")
+				}
+			}
+			if !found {
+				t.Fatal("missing dsh in delegate_task engine choices")
+			}
+		}
+	}
 	delegate := func(want int) {
 		r := httptest.NewRequest("POST", "/internal/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{
 			"prompt":"private instructions `+token+`\nBearer hidden-key\nReport back","mode":"async","user_id":"forged",
@@ -702,7 +735,7 @@ func TestAdminRuntime(t *testing.T) {
 	const path = "/api/admin/runtime"
 	got := f.call(t, a, "GET", path, "", 200)
 	contains(t, got, true, `"memory_mb":4096`, `"cpus":2`, `"idle_pause_minutes":10`, `"idle_stop_minutes":60`,
-		`"auto_engine_order":["claude","codex","grok","antigravity"]`)
+		`"auto_engine_order":["claude","codex","grok","antigravity","dsh"]`)
 	dir := t.TempDir()
 	file := filepath.Join(dir, "file")
 	check(t, os.WriteFile(file, []byte("test"), 0o600))

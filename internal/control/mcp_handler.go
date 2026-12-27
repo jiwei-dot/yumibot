@@ -16,13 +16,13 @@ func (o *Orchestrator) MCPHandler() http.Handler {
 	return http.HandlerFunc(o.serveMCP)
 }
 
-const instructions = "YumiBot supports managed cross-model subagents. Call orchestrator_capabilities to discover live connected providers, models, and reasoning efforts (such as Codex, Claude, Grok, and Antigravity/Gemini). Use delegate_task to run delegated subagent work, and task_status / wait_task / cancel_task to track or cancel async subagents. Never probe local CLI binaries, login state, or credential files in the shell to determine provider availability. If MCP tools are deferred, search the YumiBot MCP namespace."
+const instructions = "YumiBot supports managed cross-model subagents. Call orchestrator_capabilities to discover live connected providers, models, and reasoning efforts (such as Codex, Claude, Grok, Antigravity/Gemini, and DeepSeek). Use delegate_task to run delegated subagent work, and task_status / wait_task / cancel_task to track or cancel async subagents. Never probe local CLI binaries, login state, or credential files in the shell to determine provider availability. If MCP tools are deferred, search the YumiBot MCP namespace."
 
 var tools = json.RawMessage(`[
- {"name":"orchestrator_capabilities","description":"Discover connected providers, models, reasoning efforts and limits for cross-model subagents (child agents) including Codex, Claude, Grok and Antigravity/Gemini. Call before delegate_task.","inputSchema":{"type":"object","properties":{}}},
- {"name":"delegate_task","description":"Run a managed child agent or cross-model subagent on Codex, Claude, Grok or Antigravity/Gemini. Choose a provider engine, model and effort from orchestrator_capabilities, or omit for auto. Returns the answer by default or a task_id in async mode.","inputSchema":{"type":"object","properties":{
+ {"name":"orchestrator_capabilities","description":"Discover connected providers, models, reasoning efforts and limits for cross-model subagents (child agents) including Codex, Claude, Grok, Antigravity/Gemini and DeepSeek. Call before delegate_task.","inputSchema":{"type":"object","properties":{}}},
+ {"name":"delegate_task","description":"Run a managed child agent or cross-model subagent on Codex, Claude, Grok, Antigravity/Gemini or DeepSeek. Choose a provider engine, model and effort from orchestrator_capabilities, or omit for auto. Returns the answer by default or a task_id in async mode.","inputSchema":{"type":"object","properties":{
    "task":{"type":"string","description":"Required instructions for the child agent unless prompt is supplied."},"prompt":{"type":"string","description":"Legacy alias for task."},
-   "engine":{"type":"string","enum":["auto","codex","claude","grok","antigravity"]},"engine_hint":{"type":"string","description":"Legacy alias for engine."},
+   "engine":{"type":"string","enum":["auto","codex","claude","grok","antigravity","dsh"]},"engine_hint":{"type":"string","description":"Legacy alias for engine."},
    "model":{"type":"string","description":"Visible model ID for this engine."},"effort":{"type":"string","description":"Reasoning effort supported by the selected model."},
    "title":{"type":"string"},"role":{"type":"string"},"mode":{"type":"string","enum":["wait","async"],"default":"wait"}}}},
  {"name":"task_status","description":"Check a delegated subagent without waiting. Returns child agent status, engine, model, effort and finished summary or error.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}},

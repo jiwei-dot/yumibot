@@ -97,7 +97,7 @@ export interface Pool {
   name: string
 }
 
-export type Engine = "claude" | "codex" | "grok" | "antigravity"
+export type Engine = "claude" | "codex" | "grok" | "antigravity" | "dsh"
 
 export interface ModelOption {
   id: string

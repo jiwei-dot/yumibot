@@ -4,7 +4,8 @@ import { createServer } from "vite"
 import { act } from "react"
 
 export async function mounted(t, aliases = {}) {
-  const { window } = new JSDOM("<!doctype html><div id='root'></div>", { pretendToBeVisual: true, url: "https://example.org" })
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { pretendToBeVisual: true, url: "https://example.org" })
+  const { window } = dom
   window.WebSocket = class { close() {} }
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
   window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
@@ -39,5 +40,5 @@ export async function mounted(t, aliases = {}) {
   const key = (node, key, options) => act(async () => {
     node.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, ...options }))
   })
-  return { window, createRoot, server, input, find, byName, action, press, key }
+  return { dom, window, createRoot, server, input, find, byName, action, press, key }
 }

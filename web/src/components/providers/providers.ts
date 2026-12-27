@@ -18,6 +18,8 @@ export const providers: Provider[] = [
   { engine: "antigravity", name: "Antigravity", subtitle: "Gemini",
     apiUrl: "https://generativelanguage.googleapis.com",
     login: { mode: "code", label: "Sign in with Google" } },
+  { engine: "dsh", name: "DeepSeek", subtitle: "DeepSeek Harness", apiUrl: "https://api.deepseek.com",
+    login: { mode: "pkce", label: "Sign in with DeepSeek" } },
 ]
 
 export function providerFor(engine: string) {

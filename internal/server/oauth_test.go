@@ -72,3 +72,34 @@ func TestHostedCodeAndSlotProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestDSHOAuthProjection(t *testing.T) {
+	f := setup(t)
+	admin := f.register(t, "admin")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/control/oauth/start":
+			fmt.Fprint(w, `{"flow_id":"flow","mode":"pkce","callback_kind":"url","state":"state","authorize_url":"https://platform.deepseek.com/dsh/authorize?ticket=opaque","code_verifier":"private-verifier"}`)
+		case "/control/oauth/complete":
+			fmt.Fprint(w, `{"status":"healthy","engine_family":"dsh","account_id":"a","token":"private-token"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	start := f.call(t, admin, "POST", "/api/admin/oauth/start", `{"engine_family":"dsh","pool_id":"p"}`, 200)
+	contains(t, start, true, `"callback_kind":"url"`, `"mode":"pkce"`, "https://platform.deepseek.com/dsh/authorize?ticket=opaque")
+	done := f.call(t, admin, "POST", "/api/admin/oauth/complete", `{"flow_id":"flow","callback_url":"http://127.0.0.1:53682/oauth/callback?code=private-code&state=state"}`, 200)
+	contains(t, done, true, `"engine_family":"dsh"`, `"account_id":"a"`)
+	contains(t, start+done, false, "private-")
+
+	req := httptest.NewRequest(http.MethodGet, "/oauth/callback?code=private-code&state=private-state", nil)
+	w := httptest.NewRecorder()
+	f.public.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" ||
+		w.Header().Get("Referrer-Policy") != "no-referrer" || !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'nonce-") {
+		t.Fatalf("unexpected oauth callback response: %d %v", w.Code, w.Header())
+	}
+	contains(t, w.Body.String(), false, "private-code", "private-state")
+}

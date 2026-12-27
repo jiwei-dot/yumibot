@@ -140,11 +140,18 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 		}
 		f.redirect, f.state, f.verifier = r.RedirectURI, random(), random()
 		digest := sha256.Sum256([]byte(f.verifier))
+		challenge := base64.RawURLEncoding.EncodeToString(digest[:])
+		if r.Engine == contract.EngineDSH {
+			if err := f.startDSH(ctx, challenge, &out); err != nil {
+				return Started{}, err
+			}
+			break
+		}
 		params.Set("response_type", "code")
 		params.Set("state", f.state)
 		params.Set("redirect_uri", r.RedirectURI)
 		params.Set("code_challenge_method", "S256")
-		params.Set("code_challenge", base64.RawURLEncoding.EncodeToString(digest[:]))
+		params.Set("code_challenge", challenge)
 		switch r.AuthorizeURL {
 		case defaults[contract.EngineClaude].authorize:
 			params.Set("code", "true")
@@ -259,6 +266,9 @@ func (f *flow) grant(r CompleteRequest) (url.Values, error) {
 	if f.account.Engine == contract.EngineClaude && r.CallbackURL == "" && strings.HasPrefix(r.Code, "https://") {
 		r.CallbackURL, r.Code = r.Code, ""
 	}
+	if f.account.Engine == contract.EngineDSH && r.CallbackURL == "" {
+		return nil, failure("callback_invalid")
+	}
 	var rejection string
 	if r.CallbackURL != "" {
 		u, err := url.Parse(r.CallbackURL)
@@ -274,6 +284,10 @@ func (f *flow) grant(r CompleteRequest) (url.Values, error) {
 		q, err := url.ParseQuery(u.RawQuery)
 		if err != nil || len(q["state"]) != 1 || len(q["code"])+len(q["error"]) != 1 {
 			return nil, failure("callback_invalid")
+		}
+		if f.account.Engine == contract.EngineDSH && (u.Host != expected.Host ||
+			(q.Has("redirect_uri") && (len(q["redirect_uri"]) != 1 || q.Get("redirect_uri") != f.redirect))) {
+			return nil, failure("callback_mismatch")
 		}
 		if r.State != "" && r.State != q.Get("state") {
 			return nil, failure("callback_mismatch")
@@ -389,7 +403,9 @@ func (m *FlowManager) Complete(ctx context.Context, r CompleteRequest) (Complete
 		return Completed{}, err
 	}
 	consume = true
-	c.TokenURL, c.ClientID, c.ClientSecret = f.endpoint.Endpoint, f.endpoint.ClientID, f.endpoint.ClientSecret
+	if f.account.Engine != contract.EngineDSH {
+		c.TokenURL, c.ClientID, c.ClientSecret = f.endpoint.Endpoint, f.endpoint.ClientID, f.endpoint.ClientSecret
+	}
 	if err = m.db.PutAccount(f.account, &c); err != nil {
 		return Completed{}, ErrFlow
 	}

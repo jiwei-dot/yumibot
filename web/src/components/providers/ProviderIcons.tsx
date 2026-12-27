@@ -15,4 +15,10 @@ export const OpenAI = glyph("M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.
 export const XAI = glyph("M2 9h4.5l10 14H12L2 9Zm0 14 4.5-6.3 2.2 3.2L6.5 23H2Zm8-11L17.6 1H22l-9.8 14L10 12Zm8.5-4L22 3v20h-3.5Z")
 export const Antigravity = glyph("M1 19.5C6.4 18 6.7 3 12 3s5.6 15 11 16.5v1.4c-7.4-.2-8.4-10-11-10s-3.6 9.8-11 10Z")
 
-export const providerIcons = { claude: Claude, codex: OpenAI, grok: XAI, antigravity: Antigravity }
+export const DeepSeek = glyph(
+  "M16.5 3C15 5.5 16 8 18 9l-.5 1.5C15.5 10 14 7.3 12 6q-.8-1 .8-2-1.8-.5-4 .5C3 3.5 0 7 0 11c0 7 8.5 13 15 8q2 1 4.5-.2L17 17.5Q20 14 20.3 9C23 8.5 24 6.7 24 4q-1.1 1.5-2.5 1.4-1.2-.1-2 1C19 4.5 17.5 5.2 16.5 3Z" +
+  "M1.6 9.5C9 8.4 10 15.7 14.5 18.6c-3 .5-4.5-3-6.5-3l.5 2.6C5 18 1.6 13.6 1.6 9.5Z" +
+  "M12 10.5q2-1 4 2.5-2.5 1-2.5-1.5Z"
+)
+
+export const providerIcons = { claude: Claude, codex: OpenAI, grok: XAI, antigravity: Antigravity, dsh: DeepSeek }

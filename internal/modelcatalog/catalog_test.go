@@ -10,7 +10,7 @@ import (
 )
 
 func TestCatalog(t *testing.T) {
-	if len(Engines()) != 4 {
+	if !slices.Equal(Engines(), []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineAntigravity, contract.EngineDSH}) {
 		t.Fatal(Engines())
 	}
 	for _, e := range Engines() {

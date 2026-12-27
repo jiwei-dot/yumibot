@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"slices"
@@ -14,12 +15,16 @@ import (
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
 	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 )
 
-const modelTTL = 5 * time.Minute
+const (
+	modelTTL      = 5 * time.Minute
+	maxModelBytes = 2 << 20
+)
 
 type modelCache struct {
 	server  *Server
@@ -96,6 +101,10 @@ func (c *modelCache) get(ctx context.Context, engine contract.EngineKind, refres
 		e.loading = make(chan struct{})
 		c.mu.Unlock()
 		models, err := c.server.discoverModels(ctx, engine)
+		if err != nil {
+			// Underlying storage or transport errors may include sensitive details.
+			log.Printf("gateway: %v engine=%s", errDiscovery, engine)
+		}
 		c.mu.Lock()
 		close(e.loading)
 		e.loading = nil
@@ -111,15 +120,16 @@ func (c *modelCache) get(ctx context.Context, engine contract.EngineKind, refres
 }
 
 var errDiscovery = errors.New("model discovery failed")
+var errDSHRejected = errors.New("DeepSeek account rejected")
 
 func (s *Server) discoverModels(ctx context.Context, engine contract.EngineKind) ([]modelcatalog.ModelOption, error) {
 	accounts, err := s.db.Accounts(engine)
 	if err != nil {
 		return nil, err
 	}
-	// Take the first eligible account of each kind in priority order,
-	// without advancing the inference scheduler's rotation.
-	var slot, httpAccount *store.Account
+	// Preserve priority within each auth kind without advancing rotation.
+	var slot *store.Account
+	var subscriptions, keys []store.Account
 	now := time.Now()
 	for _, a := range accounts {
 		if engine == contract.EngineAntigravity && a.Auth == contract.AuthOAuthSubscription {
@@ -132,14 +142,13 @@ func (s *Server) discoverModels(ctx context.Context, engine contract.EngineKind)
 			continue
 		}
 		if a.Auth == contract.AuthOAuthSubscription {
-			httpAccount = &a
-			break
-		}
-		if httpAccount == nil {
-			httpAccount = &a
+			subscriptions = append(subscriptions, a)
+		} else {
+			keys = append(keys, a)
 		}
 	}
-	if slot == nil && httpAccount == nil {
+	httpAccounts := append(subscriptions, keys...)
+	if slot == nil && len(httpAccounts) == 0 {
 		return nil, nil
 	}
 	var models []modelcatalog.ModelOption
@@ -155,11 +164,16 @@ func (s *Server) discoverModels(ctx context.Context, engine contract.EngineKind)
 		})
 	}
 	var remote []modelcatalog.ModelOption
-	if httpAccount != nil {
-		remote, httpErr = s.httpModels(ctx, *httpAccount)
+	httpCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for _, a := range httpAccounts {
+		remote, httpErr = s.httpModels(httpCtx, a)
+		if !errors.Is(httpErr, errDSHRejected) {
+			break
+		}
 	}
 	wg.Wait()
-	if (slot == nil || slotErr != nil) && (httpAccount == nil || httpErr != nil) {
+	if (slot == nil || slotErr != nil) && (len(httpAccounts) == 0 || httpErr != nil) {
 		return nil, errDiscovery
 	}
 	// Apply the same ID rules on both sides of C1 and merge duplicate IDs.
@@ -194,8 +208,6 @@ type modelPage struct {
 }
 
 func (s *Server) httpModels(ctx context.Context, a store.Account) ([]modelcatalog.ModelOption, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	cred, err := s.oauth.Credential(ctx, a, "")
 	if err != nil {
 		return nil, err
@@ -205,21 +217,36 @@ func (s *Server) httpModels(ctx context.Context, a store.Account) ([]modelcatalo
 		return nil, err
 	}
 	var models []modelcatalog.ModelOption
-	remaining := int64(2 << 20)
+	remaining := int64(maxModelBytes)
 	for range 32 {
 		resp, err := s.client.Do(req)
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusOK && a.Engine != contract.EngineDSH {
 			resp.Body.Close()
 			return nil, errDiscovery
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, remaining+1))
 		resp.Body.Close()
 		remaining -= int64(len(body))
+		if err != nil || remaining < 0 {
+			return nil, errDiscovery
+		}
+		if a.Engine == contract.EngineDSH {
+			if reason := pool.ClassifyDSH(resp.StatusCode, body); reason != pool.Other {
+				if err := s.pool.Fail(a, reason, resp.Header.Get("Retry-After")); err != nil {
+					return nil, err
+				}
+				return nil, errDSHRejected
+			}
+			if resp.StatusCode != http.StatusOK {
+				return nil, errDiscovery
+			}
+			return dshModels(body)
+		}
 		var page modelPage
-		if err != nil || remaining < 0 || json.Unmarshal(body, &page) != nil {
+		if json.Unmarshal(body, &page) != nil {
 			return nil, errDiscovery
 		}
 		rows := page.Data
@@ -348,6 +375,8 @@ func modelName(id string) string {
 		switch strings.ToLower(part) {
 		case "gpt":
 			parts[i] = "GPT"
+		case "deepseek":
+			parts[i] = "DeepSeek"
 		case "chatgpt":
 			parts[i] = "ChatGPT"
 		case "codex", "grok", "gemini", "claude", "opus", "sonnet", "haiku", "mini", "nano", "pro", "max", "flash", "lite", "turbo", "fast", "reasoning":
@@ -359,4 +388,129 @@ func modelName(id string) string {
 		name = "GPT-" + strings.TrimPrefix(name, "GPT ")
 	}
 	return name
+}
+
+func dshModels(body []byte) ([]modelcatalog.ModelOption, error) {
+	var page struct {
+		Data []struct {
+			ID           string          `json:"id"`
+			Name         string          `json:"name"`
+			Capabilities json.RawMessage `json:"api_capabilities"`
+			Input        json.RawMessage `json:"input_modalities"`
+			Output       json.RawMessage `json:"output_modalities"`
+			Requirements json.RawMessage `json:"client_requirements"`
+			Effort       json.RawMessage `json:"effort"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &page) != nil || page.Data == nil {
+		return nil, errDiscovery
+	}
+	var models []modelcatalog.ModelOption
+	seen := make(map[string]bool)
+	for _, row := range page.Data {
+		if seen[row.ID] || !dshMessages(row.ID, row.Capabilities) ||
+			!dshModalities(row.Input, "text", "image") || !dshModalities(row.Output, "text") {
+			continue
+		}
+		if row.Requirements != nil {
+			var requirements *struct {
+				Harness struct {
+					MinVersion string `json:"min_version"`
+				} `json:"deepseek-harness"`
+			}
+			if json.Unmarshal(row.Requirements, &requirements) != nil || requirements == nil || !dshCompatible(requirements.Harness.MinVersion) {
+				continue
+			}
+		}
+		seen[row.ID] = true
+		m := modelcatalog.ModelOption{ID: row.ID, Name: cmp.Or(strings.TrimSpace(row.Name), modelName(row.ID))}
+		m.Efforts, m.DefaultEffort = dshEfforts(row.Effort)
+		models = append(models, m)
+	}
+	return models, nil
+}
+
+func dshMessages(id string, raw json.RawMessage) bool {
+	// Older listings omit capabilities for the two built-in models.
+	if raw == nil || string(raw) == "null" {
+		return id == "deepseek-flash" || id == "deepseek-v4-pro"
+	}
+	var caps struct {
+		Messages map[string]any `json:"anthropic_messages"`
+	}
+	return json.Unmarshal(raw, &caps) == nil && caps.Messages != nil
+}
+
+func dshModalities(raw json.RawMessage, supported ...string) bool {
+	if raw == nil || string(raw) == "null" {
+		return true // Defaults to text for both input and output.
+	}
+	var modalities []string
+	return json.Unmarshal(raw, &modalities) == nil && slices.ContainsFunc(modalities, func(m string) bool {
+		return slices.Contains(supported, m)
+	})
+}
+
+func dshEfforts(raw json.RawMessage) ([]string, string) {
+	supported := []string{"off", "low", "high", "max"}
+	var effort struct {
+		Levels  []any `json:"supported_levels"`
+		Default any   `json:"default_level"`
+	}
+	var levels []string
+	if raw != nil && json.Unmarshal(raw, &effort) == nil {
+		for _, value := range effort.Levels {
+			level, _ := value.(string)
+			level = strings.ToLower(strings.TrimSpace(level))
+			if slices.Contains(supported, level) && !slices.Contains(levels, level) {
+				levels = append(levels, level)
+			}
+		}
+	}
+	if len(levels) == 0 {
+		// The harness advertises these for Messages models without effort metadata.
+		return supported, "high"
+	}
+	def, _ := effort.Default.(string)
+	def = strings.ToLower(strings.TrimSpace(def))
+	if !slices.Contains(levels, def) {
+		def = ""
+	}
+	return levels, def
+}
+
+var dshVersion = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+
+// SemVer orders numeric identifiers numerically, before text. A release
+// follows all prereleases of the same major, minor and patch.
+func dshCompatible(minimum string) bool {
+	if minimum == "" {
+		return true
+	}
+	want, have := dshVersion.FindStringSubmatch(minimum), dshVersion.FindStringSubmatch(oauth.DSHVersion)
+	if want == nil || have == nil {
+		return false
+	}
+	numeric := func(s string) bool { return strings.Trim(s, "0123456789") == "" }
+	compare := func(x, y string) int {
+		switch {
+		case numeric(x) && numeric(y):
+			return cmp.Or(cmp.Compare(len(x), len(y)), strings.Compare(x, y))
+		case numeric(x):
+			return -1
+		case numeric(y):
+			return 1
+		}
+		return strings.Compare(x, y)
+	}
+	pre := strings.Split(want[4], ".")
+	for _, part := range pre {
+		if len(part) > 1 && part[0] == '0' && numeric(part) {
+			return false
+		}
+	}
+	if order := slices.CompareFunc(want[1:4], have[1:4], compare); order != 0 {
+		return order < 0
+	}
+	return have[4] == "" || want[4] != "" && slices.CompareFunc(pre, strings.Split(have[4], "."), compare) <= 0
 }

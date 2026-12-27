@@ -154,14 +154,20 @@ func (stoppedDocker) Run(_ context.Context, args ...string) ([]byte, error) {
 type runner struct {
 	dir        string
 	crossModel bool
+	autoChild  contract.EngineKind
 	runs       sync.Map
 }
 
 func runToken(spec contract.RunSpec) string {
-	if spec.Command == "grok" {
+	switch spec.Command {
+	case "claude":
+		return spec.Env["ANTHROPIC_API_KEY"]
+	case "grok":
 		return spec.Env["XAI_API_KEY"]
+	case "dsh":
+		return spec.Env["DEEPSEEK_API_KEY"]
 	}
-	return spec.Env["ANTHROPIC_API_KEY"]
+	return ""
 }
 
 func (s *runner) handler(t *testing.T) http.Handler {
@@ -169,7 +175,7 @@ func (s *runner) handler(t *testing.T) http.Handler {
 	mux.HandleFunc("POST /runs", func(w http.ResponseWriter, r *http.Request) {
 		var spec contract.RunSpec
 		b, err := io.ReadAll(r.Body)
-		if err != nil || privateData(b) || json.Unmarshal(b, &spec) != nil || (spec.Command != "claude" && spec.Command != "grok") || runToken(spec) == "" || strings.Contains(strings.Join(spec.Args, " "), runToken(spec)) {
+		if err != nil || privateData(b) || json.Unmarshal(b, &spec) != nil || runToken(spec) == "" || strings.Contains(strings.Join(spec.Args, " "), runToken(spec)) {
 			t.Error("invalid run or credential leaked to C2")
 			w.WriteHeader(400)
 			return
@@ -188,12 +194,25 @@ func (s *runner) handler(t *testing.T) http.Handler {
 		http.NewResponseController(w).Flush()
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
-		answer, err := s.cli(ctx, v.(contract.RunSpec))
+		spec := v.(contract.RunSpec)
+		answer, err := s.cli(ctx, spec)
 		if err != nil {
 			t.Errorf("mock CLI: %v", err)
 			return
 		}
 		data := fmt.Sprintf("{\"type\":\"tool_use\",\"tool_name\":\"delegate_task\"}\n{\"type\":\"result\",\"result\":%q}\n", answer)
+		if spec.Command == "dsh" {
+			data = `{"type":"session","sessionId":"dsh-session"}
+`
+			if spec.ParentTurnID == "" {
+				data += `{"type":"tool_call","tool":"mcp__yumibot__delegate_task","callId":"review","input":{"task":"Verify sales.csv"}}
+{"type":"tool_result","callId":"review","status":"completed","result":"private child verification"}
+`
+			}
+			data += fmt.Sprintf(`{"type":"text","text":%q}
+{"type":"final","sessionId":"dsh-session","reason":{"kind":"completed"},"text":%q}
+`, answer, answer)
+		}
 		chunk, _ := json.Marshal(contract.RunChunk{Stream: "stdout", Data: []byte(data)})
 		fmt.Fprintf(w, "data: %s\n\ndata: {\"exit_code\":0}\n\n", chunk)
 	})
@@ -225,6 +244,35 @@ func post(ctx context.Context, url, header, token, body string, result any) erro
 	return json.Unmarshal(b, result)
 }
 
+func mcpConnection(ctx context.Context, spec contract.RunSpec) (string, string, error) {
+	token := runToken(spec)
+	if spec.Command == "dsh" {
+		return spec.Env["YUMIBOT_MCP_URL"], "Bearer " + token, nil
+	}
+	// Consume the actual engine-generated MCP configuration and parent lease.
+	var config struct {
+		MCPServers struct {
+			Yumibot struct {
+				URL           string
+				HeadersHelper string
+			}
+		}
+	}
+	i := slices.Index(spec.Args, "--mcp-config")
+	if i < 0 || i+1 >= len(spec.Args) || json.Unmarshal([]byte(spec.Args[i+1]), &config) != nil {
+		return "", "", errors.New("missing MCP config")
+	}
+	mcp := config.MCPServers.Yumibot
+	helper := exec.CommandContext(ctx, "sh", "-c", mcp.HeadersHelper)
+	helper.Env = []string{"PATH=" + os.Getenv("PATH"), "CLAUDE_MCP_TOKEN=" + spec.Env["CLAUDE_MCP_TOKEN"]}
+	data, err := helper.Output()
+	var headers map[string]string
+	if err != nil || json.Unmarshal(data, &headers) != nil || headers["Authorization"] != "Bearer "+token {
+		return "", "", errors.New("invalid Claude MCP header helper")
+	}
+	return mcp.URL, headers["Authorization"], nil
+}
+
 func (s *runner) cli(ctx context.Context, spec contract.RunSpec) (string, error) {
 	task := "root"
 	if spec.ParentTurnID != "" {
@@ -232,7 +280,14 @@ func (s *runner) cli(ctx context.Context, spec contract.RunSpec) (string, error)
 	}
 	token := runToken(spec)
 	endpoint, header, value, prompt := spec.Env["ANTHROPIC_BASE_URL"]+"/v1/messages", "X-Api-Key", token, spec.Stdin
-	if spec.Command == "grok" {
+	switch spec.Command {
+	case "dsh":
+		endpoint = spec.Env["DEEPSEEK_BASE_URL"] + "/v1/messages"
+		if spec.Env["YUMIBOT_DSH_MODEL"] != "deepseek-flash" || spec.Env["YUMIBOT_DSH_EFFORT"] != "high" ||
+			spec.Env["YUMIBOT_MCP_URL"] == "" || strings.Contains(strings.Join(spec.Args, " "), prompt) {
+			return "", errors.New("incorrect DSH run spec")
+		}
+	case "grok":
 		endpoint, header, value, prompt = spec.Env["GROK_XAI_API_BASE_URL"]+"/responses", "Authorization", "Bearer "+token, spec.Args[1]
 	}
 	var out struct{ Text string }
@@ -256,39 +311,23 @@ func (s *runner) cli(ctx context.Context, spec contract.RunSpec) (string, error)
 	if err := cmd.Run(); err != nil {
 		return "", err
 	}
-	// Consume the actual engine-generated MCP configuration and parent lease.
-	var config struct {
-		MCPServers struct {
-			Yumibot struct {
-				URL           string
-				HeadersHelper string
-			}
-		}
-	}
-	i := slices.Index(spec.Args, "--mcp-config")
-	if i < 0 || i+1 >= len(spec.Args) || json.Unmarshal([]byte(spec.Args[i+1]), &config) != nil {
-		return "", errors.New("missing MCP config")
-	}
-	mcp := config.MCPServers.Yumibot
-	helper := exec.CommandContext(ctx, "sh", "-c", mcp.HeadersHelper)
-	helper.Env = []string{"PATH=" + os.Getenv("PATH"), "CLAUDE_MCP_TOKEN=" + spec.Env["CLAUDE_MCP_TOKEN"]}
-	data, err := helper.Output()
-	var headers map[string]string
-	if err != nil || json.Unmarshal(data, &headers) != nil || headers["Authorization"] != "Bearer "+token {
-		return "", errors.New("invalid Claude MCP header helper")
+	mcpURL, authorization, err := mcpConnection(ctx, spec)
+	if err != nil {
+		return "", err
 	}
 	call := func(name, args string, out any) error {
 		rpc := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, args)
 		var reply struct {
 			Result struct{ StructuredContent json.RawMessage }
 		}
-		if err := post(ctx, mcp.URL, "Authorization", headers["Authorization"], rpc, &reply); err != nil {
+		if err := post(ctx, mcpURL, "Authorization", authorization, rpc, &reply); err != nil {
 			return err
 		}
 		return json.Unmarshal(reply.Result.StructuredContent, out)
 	}
 	var caps struct {
 		Selection bool `json:"allow_model_selection"`
+		CanRun    bool `json:"can_run_child_task"`
 		Providers []struct {
 			Engine string
 			Models []struct {
@@ -300,7 +339,7 @@ func (s *runner) cli(ctx context.Context, spec contract.RunSpec) (string, error)
 	if err := call("orchestrator_capabilities", "{}", &caps); err != nil {
 		return "", err
 	}
-	if caps.Selection != s.crossModel || len(caps.Providers) == 0 {
+	if caps.Selection != s.crossModel || !caps.CanRun || (s.autoChild == "" && len(caps.Providers) == 0) {
 		return "", errors.New("unexpected delegation policy")
 	}
 	target := ""
@@ -327,7 +366,8 @@ func (s *runner) cli(ctx context.Context, spec contract.RunSpec) (string, error)
 	if err := call("task_status", fmt.Sprintf(`{"task_id":%q}`, child.TaskID), &status); err != nil {
 		return "", err
 	}
-	if status.TaskID != child.TaskID || status.Role != "reviewer" || (s.crossModel && (status.Engine != contract.EngineGrok || status.Model != "grok-4" || status.Effort != "high")) {
+	if status.TaskID != child.TaskID || status.Role != "reviewer" || (s.autoChild != "" && status.Engine != s.autoChild) ||
+		(s.crossModel && (status.Engine != contract.EngineGrok || status.Model != "grok-4" || status.Effort != "high")) {
 		return "", errors.New("incorrect child status")
 	}
 	var waited contract.WaitTasksResult
@@ -595,5 +635,117 @@ func salesReport(t *testing.T, explicit bool) {
 		c.TurnID != child || c.AccountID != childAccount || c.AuthKind != contract.AuthAPIKey || c.Status != "succeeded" || c.CostMicros != 17 ||
 		a.RequestID == b.RequestID || b.RequestID == "" {
 		t.Fatalf("incorrect root/child retry attribution: %+v", u.Attempts)
+	}
+}
+
+// Exercise both adapters through C2 and C4 with real gateway leases. Use
+// synthetic auto routing and inference so this fixture needs no live catalog.
+func TestDSHBidirectionalDelegation(t *testing.T) {
+	for _, pair := range [][2]contract.EngineKind{
+		{contract.EngineDSH, contract.EngineClaude},
+		{contract.EngineClaude, contract.EngineDSH},
+	} {
+		t.Run(string(pair[0])+" to "+string(pair[1]), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			c1, _ := gateway(t)
+			gw := control.NewGatewayClient(c1, secret)
+			c3 := listen(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				claims, err := gw.VerifyLease(r.Context(), r.Header.Get("X-Api-Key"), contract.ScopeGatewayProxy)
+				var in struct{ Task string }
+				if err != nil || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&in) != nil {
+					http.Error(w, "invalid inference request", 400)
+					return
+				}
+				kind, task, text := pair[0], "root", "generate"
+				if claims.ParentTurnID != "" {
+					kind, task, text = pair[1], "child", "verify"
+				}
+				path := "/anthropic/v1/messages"
+				if kind == contract.EngineDSH {
+					path = "/deepseek" + path
+				}
+				if in.Task != task || r.URL.Path != path {
+					http.Error(w, "wrong lease or provider route", 400)
+					return
+				}
+				fmt.Fprintf(w, `{"text":%q}`, text)
+			}))
+			db, err := store.Open(filepath.Join(t.TempDir(), "control.db"))
+			check(t, err)
+			t.Cleanup(func() { db.Close() })
+			user, err := db.CreateUser(ctx, "fixture@example.com", "fixture", []byte("fixture"))
+			check(t, err)
+			thread, err := db.CreateThread(ctx, user.ID, "Sales")
+			check(t, err)
+			mock := &runner{dir: t.TempDir(), autoChild: pair[1]}
+			check(t, os.Mkdir(filepath.Join(mock.dir, ".uploads"), 0700))
+			check(t, os.WriteFile(filepath.Join(mock.dir, ".uploads/input.txt"), []byte("May,42\n"), 0600))
+			c2 := control.NewRunnerClient(listen(t, mock.handler(t)), "runner-ticket")
+			c4 := httptest.NewUnstartedServer(nil)
+			released := make(chan struct{})
+			registry := engine.NewRegistry()
+			next := pair[:]
+			o := control.NewOrchestrator(control.Config{
+				Store: db, History: db.LoadHandoff, Gateway: gw, GatewayURL: c3,
+				DelegateURL: "http://" + c4.Listener.Addr().String() + "/internal/mcp",
+				Policy:      func() contract.ProductPolicy { return contract.ProductPolicy{AllowMultiAgent: true} },
+				Acquire: func(context.Context, string, string) (contract.TurnRunnerClient, func(), error) {
+					return c2, func() { close(released) }, nil
+				},
+				Resolve: func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
+					if len(next) == 0 || mode != "auto" {
+						return nil, "", errors.New("unexpected turn")
+					}
+					kind := next[0]
+					next = next[1:]
+					return registry.Resolve(kind, mode)
+				},
+			})
+			c4.Config.Handler = o.MCPHandler()
+			c4.Start()
+			t.Cleanup(c4.Close)
+			defer o.Shutdown(context.Background())
+			root, err := o.StartRootTurn(ctx, control.RootRequest{UserID: user.ID, ThreadID: thread.ID, SandboxID: "shared",
+				Prompt: "Generate sales and delegate verification", EnginePrompt: "Attachment: /workspace/.uploads/input.txt"})
+			check(t, err)
+			select {
+			case <-released:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			rows, err := db.Turns(ctx, user.ID, thread.ID)
+			check(t, err)
+			if len(rows) != 2 || rows[0].ID != root.ID || rows[1].ParentTurnID != root.ID || rows[1].RootTurnID != root.ID {
+				t.Fatal("incorrect delegation tree")
+			}
+			for i, row := range rows {
+				if row.Engine != pair[i] || row.Status != contract.TurnSucceeded || row.SandboxID != root.SandboxID {
+					t.Fatal("unexpected engine, status or sandbox", row.Engine, row.Status)
+				}
+				var answer string
+				for _, event := range row.Events {
+					if event.Kind == contract.EventAnswer {
+						answer += event.Text
+					}
+				}
+				if answer != []string{rootAnswer, childAnswer}[i] {
+					t.Fatal("missing or duplicated answer")
+				}
+				spec, ok := mock.runs.Load(row.ID)
+				if !ok {
+					t.Fatal("missing C2 run")
+				}
+				if _, err := gw.VerifyLease(ctx, runToken(spec.(contract.RunSpec)), contract.ScopeGatewayProxy); err == nil {
+					t.Fatal("lease still active")
+				}
+			}
+			handoff, err := db.LoadHandoff(ctx, contract.Turn{UserID: user.ID, ThreadID: thread.ID, Engine: contract.EngineDSH})
+			check(t, err)
+			if (pair[0] == contract.EngineDSH && handoff.SessionID != "dsh-session") ||
+				(pair[1] == contract.EngineDSH && handoff.SessionID != "") {
+				t.Fatal("incorrect DSH checkpoint ownership")
+			}
+		})
 	}
 }

@@ -281,6 +281,34 @@ test("turn projection and mounted chat", async t => {
     assert.equal(sheet(), null)
   })
 
+  await t.test("a DeepSeek delegation opens its model, prompt and rendered assistant turn in the inspector", async t => {
+    const { DeepSeek } = await server.ssrLoadModule("/src/components/providers/ProviderIcons.tsx")
+    const worker = { ...child, engine: "dsh", model: "deepseek-v4-pro", effort: "max",
+      title: "Review tests", prompt: "Check the test results", events: [
+        { ...answer, turn_id: child.turn_id, text: "**All checks passed**" },
+        { ...succeeded, turn_id: child.turn_id },
+      ] }
+    const turn = { ...root, events: [
+      detail(1, { kind: "delegation", id: worker.turn_id, name: "delegate_task", phase: "succeeded" }),
+    ] }
+    await mountThread(t, [turn, worker])
+    await press(trigger())
+    const button = find("#subagent-child")
+    assert.equal(button.textContent, worker.title + worker.model)
+    assert.ok(button.querySelector('[aria-label="Completed"]'))
+    const icon = button.querySelector('svg[fill="currentColor"] path').getAttribute("d")
+    assert.ok(renderToStaticMarkup(createElement(DeepSeek)).includes(`d="${icon}"`))
+    await press(button)
+    assert.equal(title(), worker.title)
+    assert.equal(info(), "DeepSeek · deepseek-v4-pro · max · Completed")
+    assert.equal(sheet().querySelector('[data-slot="sheet-title"] svg[fill="currentColor"] path').getAttribute("d"), icon)
+    const article = sheet().querySelector("article")
+    assert.equal(article.querySelector("p").textContent, worker.prompt)
+    assert.equal(article.querySelector('.markdown-answer [data-streamdown="strong"]').textContent, "All checks passed")
+    assert.ok(article.querySelector('footer button[aria-label="Copy"]'))
+    await escape()
+  })
+
   await t.test("delegations use exact IDs and targets first, then phase and FIFO, dropping only raw leftovers", async t => {
     const render = mount(t)
     const delegate = (sequence, id, name, target) => detail(sequence, { kind: "delegation", id, name, target, phase: "running" })

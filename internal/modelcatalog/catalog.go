@@ -44,7 +44,7 @@ type ProviderModelSettings struct {
 }
 
 func Engines() []contract.EngineKind {
-	return []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineAntigravity}
+	return []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineAntigravity, contract.EngineDSH}
 }
 
 func providerName(engine contract.EngineKind) string {
@@ -57,6 +57,8 @@ func providerName(engine contract.EngineKind) string {
 		return "Grok"
 	case contract.EngineAntigravity:
 		return "Antigravity"
+	case contract.EngineDSH:
+		return "DeepSeek"
 	}
 	return ""
 }

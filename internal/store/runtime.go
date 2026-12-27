@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+
+	"github.com/jiwei/agent-sandbox/internal/contract"
 )
 
 type RuntimeSettings struct {
@@ -20,7 +22,7 @@ type RuntimeSettings struct {
 func DefaultRuntimeSettings() RuntimeSettings {
 	return RuntimeSettings{
 		MemoryMB: 4096, CPUs: 2, IdlePauseMinutes: 10, IdleStopMinutes: 60,
-		AutoEngineOrder: []string{"claude", "codex", "grok", "antigravity"},
+		AutoEngineOrder: []string{"claude", "codex", "grok", "antigravity", string(contract.EngineDSH)},
 	}
 }
 

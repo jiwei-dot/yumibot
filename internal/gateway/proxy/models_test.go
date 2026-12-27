@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"reflect"
 	"slices"
@@ -95,9 +97,14 @@ func TestLiveModelProviders(t *testing.T) {
 	add(t, s, "claude", contract.EngineClaude, contract.AuthOAuthSubscription, 1)
 	add(t, s, "xai", contract.EngineGrok, contract.AuthAPIKey, 1)
 	add(t, s, "gemini", contract.EngineAntigravity, contract.AuthAPIKey, 1)
+	add(t, s, "private-api", contract.EngineDSH, contract.AuthAPIKey, 1)
 	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		if _, ok := r.Context().Deadline(); !ok || r.Method != "GET" || r.Header.Get("Accept") != "application/json" {
 			t.Error("unbounded or invalid request")
+		}
+		if r.Header.Get("X-Api-Key") == "key-private-api" {
+			checkDSHAuth(t, r, false, "/models")
+			return response(200, dshListing), nil
 		}
 		if r.Header.Get("X-Goog-Api-Key") == "key-gemini" {
 			switch r.URL.RequestURI() {
@@ -141,6 +148,33 @@ func TestLiveModelProviders(t *testing.T) {
 	}
 	if got := getModels(t, h, "antigravity"); len(got) != 2 || got[0].Name != "Live Gemini" || got[0].ID != "gemini-live" || got[1].ID != "gemini-next" {
 		t.Fatal(got)
+	}
+	if got := getModels(t, h, "dsh"); len(got) != 2 || got[0].ID != "deepseek-flash" || got[1].ID != "deepseek-v4-pro" {
+		t.Fatal(got)
+	}
+}
+
+func TestModelDiscoveryFailureLog(t *testing.T) {
+	s, _ := testServer(t)
+	addDSHGrant(t, s)
+	h := s.Control("admin")
+	body := `{"data":[{"id":"--unsafe","api_capabilities":{"anthropic_messages":{}}},{"id":"deepseek-flash"}]}`
+	s.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+		return response(200, body), nil
+	})
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+	if got := getModels(t, h, "dsh"); len(got) != 1 || got[0].ID != "deepseek-flash" || logs.Len() != 0 {
+		t.Fatal(got, logs.String())
+	}
+	body = "private-response"
+	if got := getModels(t, h, "dsh?refresh=1"); len(got) != 1 || got[0].ID != "deepseek-flash" {
+		t.Fatal(got)
+	}
+	if line := logs.String(); strings.Count(line, "\n") != 1 || !strings.Contains(line, "model discovery failed engine=dsh") || strings.Contains(line, "private") {
+		t.Fatalf("unexpected discovery log %q", line)
 	}
 }
 

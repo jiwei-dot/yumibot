@@ -4,24 +4,28 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"strings"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
 
 // Only known provider usage envelopes are inspected. Never interpret arbitrary
 // model text as a bill. Bound buffering to one event or one JSON response.
 type counts struct {
-	Input      *int64 `json:"input_tokens"`
-	Output     *int64 `json:"output_tokens"`
-	Prompt     *int64 `json:"prompt_tokens"`
-	Completion *int64 `json:"completion_tokens"`
-	GeminiIn   *int64 `json:"promptTokenCount"`
-	GeminiOut  *int64 `json:"candidatesTokenCount"`
-	Cost       *int64 `json:"cost_micros"`
+	Input         *int64 `json:"input_tokens"`
+	CacheRead     *int64 `json:"cache_read_input_tokens"`
+	CacheCreation *int64 `json:"cache_creation_input_tokens"`
+	Output        *int64 `json:"output_tokens"`
+	Prompt        *int64 `json:"prompt_tokens"`
+	Completion    *int64 `json:"completion_tokens"`
+	GeminiIn      *int64 `json:"promptTokenCount"`
+	GeminiOut     *int64 `json:"candidatesTokenCount"`
+	Cost          *int64 `json:"cost_micros"`
 }
 
 type envelope struct {
@@ -30,10 +34,13 @@ type envelope struct {
 }
 
 type meter struct {
-	event               []byte
-	skipping            bool
-	sse                 bool
-	input, output, cost *int64
+	event                         []byte
+	skipping                      bool
+	sse                           bool
+	input, output, cost           *int64
+	cacheRead, cacheCreation      int64
+	eventType                     string
+	stopped, failed, unauthorized bool
 }
 
 func (m *meter) consume(b []byte) {
@@ -63,6 +70,15 @@ func (m *meter) parse() {
 		return
 	}
 	if m.sse {
+		if len(data) == 0 {
+			m.eventType = ""
+			return
+		}
+		if event, ok := bytes.CutPrefix(data, []byte("event:")); ok {
+			m.eventType = string(bytes.TrimSpace(event))
+			m.failed = m.failed || m.eventType == "error"
+			return
+		}
 		if !bytes.HasPrefix(data, []byte("data:")) {
 			return
 		}
@@ -70,11 +86,24 @@ func (m *meter) parse() {
 	}
 	var e struct {
 		envelope
+		Type     string          `json:"type"`
 		Message  json.RawMessage `json:"message"`
 		Response json.RawMessage `json:"response"`
 	}
 	if len(data) == 0 || json.Unmarshal(data, &e) != nil {
 		return
+	}
+	if m.sse {
+		if e.Type == "" {
+			e.Type = m.eventType
+		}
+		switch e.Type {
+		case "message_stop":
+			m.stopped = true
+		case "error":
+			m.failed = true
+			m.unauthorized = m.unauthorized || pool.ClassifyDSH(http.StatusOK, data) == pool.Unauthorized
+		}
 	}
 	var message, response envelope
 	// Only message_start and response.completed use nested usage objects.
@@ -85,13 +114,21 @@ func (m *meter) parse() {
 		_ = json.Unmarshal(e.Response, &response)
 	}
 	for _, usage := range []counts{e.Usage, e.Gemini, message.Usage, response.Usage} {
+		// Anthropic reports cumulative counters. Deltas may omit or repeat
+		// components, so retain each counter separately until settlement.
+		if usage.CacheRead != nil {
+			m.cacheRead = max(m.cacheRead, *usage.CacheRead)
+		}
+		if usage.CacheCreation != nil {
+			m.cacheCreation = max(m.cacheCreation, *usage.CacheCreation)
+		}
 		for _, in := range []*int64{usage.Input, usage.Prompt, usage.GeminiIn} {
-			if in != nil && *in >= 0 {
+			if in != nil && *in >= 0 && (m.input == nil || e.Type != "message_delta" || *in >= *m.input) {
 				m.input = in
 			}
 		}
 		for _, out := range []*int64{usage.Output, usage.Completion, usage.GeminiOut} {
-			if out != nil && *out >= 0 {
+			if out != nil && *out >= 0 && (m.output == nil || e.Type != "message_delta" || *out >= *m.output) {
 				m.output = out
 			}
 		}
@@ -105,6 +142,26 @@ func (m *meter) bill(a store.Account, r *store.Result) {
 	m.parse()
 	if m.input != nil {
 		r.InputTokens = *m.input
+	}
+	if a.Engine == contract.EngineDSH || a.Engine == contract.EngineClaude {
+		if m.sse {
+			switch {
+			case m.unauthorized && a.Engine == contract.EngineDSH:
+				r.Status = string(pool.Unauthorized)
+			case m.failed:
+				r.Status = "failed"
+			case !m.stopped:
+				r.Status = "interrupted"
+			}
+		}
+		for _, cached := range []int64{m.cacheRead, m.cacheCreation} {
+			if cached > math.MaxInt64-r.InputTokens {
+				// Unusable counts must not wrap or release a reservation.
+				m.input, r.InputTokens = nil, 0
+				break
+			}
+			r.InputTokens += cached
+		}
 	}
 	if m.output != nil {
 		r.OutputTokens = *m.output
@@ -181,9 +238,14 @@ func (s *scrubber) filter(chunk []byte, final bool) []byte {
 	return out
 }
 
+func isSSE(resp *http.Response) bool {
+	contentType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(contentType), "text/event-stream")
+}
+
 func stream(w http.ResponseWriter, resp *http.Response, a store.Account, s *scrubber, result *store.Result) {
 	contentType := "application/json"
-	m := meter{sse: strings.EqualFold(strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0]), "text/event-stream")}
+	m := meter{sse: isSSE(resp)}
 	if m.sse {
 		contentType = "text/event-stream"
 	}
