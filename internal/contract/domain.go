@@ -10,7 +10,6 @@ const (
 	EngineClaude      EngineKind = "claude"
 	EngineCodex       EngineKind = "codex"
 	EngineGrok        EngineKind = "grok"
-	EngineGemini      EngineKind = "gemini"
 	EngineAntigravity EngineKind = "antigravity"
 )
 

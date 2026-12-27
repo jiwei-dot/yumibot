@@ -112,14 +112,6 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 	if m.upstream.Validate(r.BaseURL) != nil || (r.Engine != contract.EngineAntigravity && m.login.Validate(r.TokenURL) != nil) {
 		return Started{}, failure("upstream_blocked")
 	}
-	if r.Engine == contract.EngineGemini {
-		if strings.TrimSpace(r.ClientID) == "" {
-			return Started{}, failure("invalid_client")
-		}
-		if strings.TrimSpace(r.ClientSecret) == "" {
-			return Started{}, failure("missing_client_secret")
-		}
-	}
 	f := &flow{
 		account: store.Account{
 			ID: uuid.NewString(), PoolID: r.PoolID, Engine: r.Engine,
@@ -162,9 +154,6 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 			params.Set("id_token_add_organizations", "true")
 		case defaults[contract.EngineGrok].authorize:
 			params.Set("nonce", random())
-		case defaults[contract.EngineGemini].authorize:
-			params.Set("prompt", "consent")
-			params.Set("access_type", "offline")
 		}
 		out.AuthorizeURL, out.State = r.AuthorizeURL+"?"+params.Encode(), f.state
 	case "device":

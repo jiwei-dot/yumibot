@@ -37,7 +37,7 @@ func TestBuildRunSpec(t *testing.T) {
 			map[string]string{"OPENAI_BASE_URL": "http://gateway:9000/openai/v1", "OPENAI_API_KEY": "turn-lease"}},
 		{Grok{}, "grok", []string{"-p", buildInput().Prompt, "--output-format", "stream-json", "--include-partial-messages", "--always-approve", "--sandbox", "disabled", "--no-memory", "--no-subagents", "--cwd", "/workspace", "-m", "example"},
 			map[string]string{"XAI_BASE_URL": "http://gateway:9000/xai/v1", "XAI_API_KEY": "turn-lease", "OPENAI_BASE_URL": "http://gateway:9000/xai/v1", "OPENAI_API_KEY": "turn-lease"}},
-		{Gemini{}, "node", []string{"--input-type=module", "-e", geminiRequest},
+		{Antigravity{}, "node", []string{"--input-type=module", "-e", geminiRequest},
 			map[string]string{"GEMINI_BASE_URL": "http://gateway:9000/gemini", "GEMINI_API_KEY": "turn-lease", "GEMINI_MODEL": "example"}},
 	} {
 		t.Run(string(tc.r.Kind()), func(t *testing.T) {
@@ -94,7 +94,7 @@ func TestBuildRunSpec(t *testing.T) {
 				if !slices.Equal(spec.Args[len(spec.Args)-2:], []string{"--resume", "prior"}) {
 					t.Fatal(spec.Args)
 				}
-			case contract.EngineGemini:
+			case contract.EngineAntigravity:
 				if spec.Env["GEMINI_MODEL"] == "" || !strings.Contains(geminiRequest, ":streamGenerateContent?alt=sse") {
 					t.Fatal(spec)
 				}
@@ -148,7 +148,7 @@ func TestParseStream(t *testing.T) {
 {"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}
 {"type":"assistant","message":{"content":"OK"}}
 {"type":"result","result":"OK"}`, "OK", "g"},
-		{Gemini{}, `data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"private"},{"text":"one"}]}}]}
+		{Antigravity{}, `data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"private"},{"text":"one"}]}}]}
 
 data: {"candidates":[{"content":{"parts":[{"text":" two"}]},"finishReason":"STOP"}]}
 `, "one two", ""},
@@ -179,7 +179,7 @@ data: {"candidates":[{"content":{"parts":[{"text":" two"}]},"finishReason":"STOP
 }
 
 func TestStreamFailures(t *testing.T) {
-	for _, r := range []contract.EngineRunner{Claude{}, Codex{}, Grok{}, Gemini{}} {
+	for _, r := range []contract.EngineRunner{Claude{}, Codex{}, Grok{}, Antigravity{}} {
 		var got error
 		for ev, err := range r.ParseStream("turn", chunks("", 19)) {
 			if ev.Kind != contract.EventError {
@@ -233,19 +233,19 @@ func TestResolve(t *testing.T) {
 		model string
 	}{
 		{"", "auto", "claude", ""}, {"", "", "claude", ""}, {"", "codex:large", "codex", "large"}, {"", "grok", "grok", ""},
-		{"gemini", "auto", "gemini", ""}, {"grok", "claude:large", "grok", ""}, {"codex", "codex:large", "codex", "large"},
+		{"antigravity", "auto", "antigravity", ""}, {"", "antigravity:gemini-pro", "antigravity", "gemini-pro"}, {"grok", "claude:large", "grok", ""}, {"codex", "codex:large", "codex", "large"},
 	} {
 		r, model, err := reg.Resolve(tc.hint, tc.mode)
 		if err != nil || r.Kind() != tc.want || model != tc.model {
 			t.Fatal(tc, r, model, err)
 		}
 	}
-	for _, bad := range []string{"unknown", "claude:", ":thing", "auto:large", "codex:--config"} {
+	for _, bad := range []string{"unknown", "gemini", "claude:", ":thing", "auto:large", "codex:--config"} {
 		if _, _, err := reg.Resolve("", bad); err == nil {
 			t.Fatal(bad)
 		}
 	}
-	subset := NewRegistry(Gemini{}, Grok{}, Codex{})
+	subset := NewRegistry(Antigravity{}, Grok{}, Codex{})
 	r, _, err := subset.Resolve("", "auto")
 	if err != nil || r.Kind() != contract.EngineCodex {
 		t.Fatal(r, err)

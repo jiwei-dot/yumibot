@@ -50,8 +50,8 @@ func TestRestoresNetworkBeforeProviderSetup(t *testing.T) {
 	t.Setenv("GATEWAY_PROXY_ADDR", "127.0.0.1:0")
 	t.Setenv("GATEWAY_CONTROL_ADDR", "127.0.0.1:0")
 	t.Setenv("GATEWAY_UPSTREAM_HOSTS", "")
-	t.Setenv("GATEWAY_GEMINI_TOKEN_URL", "https://issuer.example/token")
-	t.Setenv("GATEWAY_GEMINI_CLIENT_ID", "public-client")
+	t.Setenv("GATEWAY_GROK_TOKEN_URL", "https://issuer.example/token")
+	t.Setenv("GATEWAY_GROK_CLIENT_ID", "public-client")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := run(ctx); err == nil {

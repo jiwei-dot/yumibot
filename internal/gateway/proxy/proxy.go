@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -72,7 +71,7 @@ func route(path string) (contract.EngineKind, string) {
 		}
 	case "gemini":
 		if geminiPath.MatchString(suffix) {
-			return contract.EngineGemini, suffix
+			return contract.EngineAntigravity, suffix
 		}
 	}
 	return "", ""
@@ -242,9 +241,6 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 }
 
 func (s *Server) sendUpstream(ctx context.Context, call inference, a store.Account, c store.Credential) (*http.Response, error) {
-	if codeAssist(a) {
-		return s.generateGemini(ctx, call, a, c)
-	}
 	req, err := upstream(ctx, call, a, c)
 	if err != nil {
 		return nil, err
@@ -273,7 +269,7 @@ func upstream(ctx context.Context, call inference, a store.Account, c store.Cred
 			req.URL.RawQuery = "beta=true"
 		}
 	}
-	if a.Engine == contract.EngineGemini && call.r.URL.Query().Get("alt") == "sse" {
+	if a.Engine == contract.EngineAntigravity && call.r.URL.Query().Get("alt") == "sse" {
 		req.URL.RawQuery = "alt=sse"
 	}
 	applyCredential(req, a, c)
@@ -326,15 +322,10 @@ func applyCredential(req *http.Request, a store.Account, c store.Credential) {
 				}
 			}
 			req.Header.Set("Anthropic-Beta", strings.Trim(current+","+beta, ","))
-		case a.Engine == contract.EngineGemini:
-			req.Header.Set("X-Goog-Api-Client", "yumibot/1.0")
-			if project := os.Getenv("GATEWAY_GEMINI_PROJECT_ID"); project != "" && req.URL.Host == "generativelanguage.googleapis.com" {
-				req.Header.Set("X-Goog-User-Project", project)
-			}
 		}
 	case a.Engine == contract.EngineClaude:
 		req.Header.Set("X-Api-Key", c.APIKey)
-	case a.Engine == contract.EngineGemini:
+	case a.Engine == contract.EngineAntigravity:
 		req.Header.Set("X-Goog-Api-Key", c.APIKey)
 	default:
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)

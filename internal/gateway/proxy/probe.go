@@ -35,7 +35,7 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 		result.Message = "account unavailable"
 		return
 	}
-	if a.Engine == contract.EngineAntigravity {
+	if a.Engine == contract.EngineAntigravity && a.Auth == contract.AuthOAuthSubscription {
 		if s.flows.AntigravityReady(a) {
 			result.OK, result.StatusCode, result.Message = true, http.StatusOK, "Antigravity slot ready"
 		}
@@ -45,25 +45,11 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if codeAssist(a) {
-		project, resp, err := s.assistProject(ctx, a, c)
-		if err != nil {
-			result.Message = "connection failed"
-			return
-		}
-		resp.Body.Close()
-		result.StatusCode = resp.StatusCode
-		result.OK = resp.StatusCode == 200 && project != ""
-		if result.OK {
-			result.Message = "upstream reachable"
-		} else if resp.StatusCode == 401 {
-			result.Message = "authentication failed"
-		} else {
-			result.Message = "Check Gemini Code Assist access and the gateway’s Google Cloud project."
-		}
-		return
+	path := "/v1/models"
+	if a.Engine == contract.EngineAntigravity {
+		path = "/v1beta/models"
 	}
-	endpoint := upstreamURL(a, "/v1/models")
+	endpoint := upstreamURL(a, path)
 	if codexBackend(a) {
 		endpoint += "?client_version=" + codexVersion
 	}
@@ -85,7 +71,7 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	result.StatusCode = resp.StatusCode
 	switch resp.StatusCode {
 	case 200, 400, 404, 405:
-		if codexBackend(a) && resp.StatusCode != 200 {
+		if (codexBackend(a) || a.Engine == contract.EngineAntigravity) && resp.StatusCode != 200 {
 			result.Message = "upstream rejected probe"
 			return
 		}

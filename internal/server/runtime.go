@@ -88,7 +88,7 @@ func (s *Server) runtime(w http.ResponseWriter, r *http.Request, _ store.User) e
 type resolver = func(contract.EngineKind, string) (contract.EngineRunner, string, error)
 
 // Keep explicit model selections and delegated engine hints authoritative.
-// Auto chooses the first registered runner in the administrator's order.
+// Auto prefers registered runners with a healthy account in the configured order.
 func (s *Server) withAutoOrder(resolve resolver) resolver {
 	return func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
 		if hint != "" || mode != "auto" {
@@ -98,9 +98,15 @@ func (s *Server) withAutoOrder(resolve resolver) resolver {
 		if err != nil {
 			return nil, "", err
 		}
-		for _, name := range cfg.AutoEngineOrder {
-			if runner, model, err := resolve("", name); err == nil {
-				return runner, model, nil
+		healthy := s.admin.healthyEngines()
+		for _, requireHealthy := range []bool{true, false} {
+			for _, name := range cfg.AutoEngineOrder {
+				if requireHealthy && !healthy[name] {
+					continue
+				}
+				if runner, model, err := resolve("", name); err == nil {
+					return runner, model, nil
+				}
 			}
 		}
 		return nil, "", errors.New("no configured auto engine available")

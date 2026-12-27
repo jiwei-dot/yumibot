@@ -210,7 +210,7 @@ func (s *Server) admin(mux *http.ServeMux) {
 			v.ID = id
 		}
 		// Only a successful CLI login may bind a new local slot.
-		if (v.Engine == contract.EngineAntigravity && v.Credential != nil) || s.guard.Validate(v.BaseURL) != nil {
+		if (v.Engine == contract.EngineAntigravity && v.Auth != contract.AuthAPIKey && v.Credential != nil) || s.guard.Validate(v.BaseURL) != nil {
 			reply(w, nil, netguard.ErrDestination)
 			return
 		}

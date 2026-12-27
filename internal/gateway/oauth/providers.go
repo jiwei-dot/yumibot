@@ -13,7 +13,7 @@ import (
 // issuer must be approved in the network settings before it can be used.
 func LoginPolicy(g Policy) Policy {
 	if guard, ok := g.(*netguard.Guard); ok {
-		return guard.WithHosts("claude.ai", "platform.claude.com", "auth.openai.com", "auth.x.ai", "accounts.google.com", "oauth2.googleapis.com")
+		return guard.WithHosts("claude.ai", "platform.claude.com", "auth.openai.com", "auth.x.ai")
 	}
 	return g
 }
@@ -42,11 +42,6 @@ var defaults = map[contract.EngineKind]provider{
 		redirect: "http://127.0.0.1:56121/callback", scopes: "openid profile email offline_access grok-cli:access api:access",
 	},
 	contract.EngineAntigravity: {mode: "code", base: CodeAssistURL},
-	contract.EngineGemini: {
-		base: CodeAssistURL, authorize: "https://accounts.google.com/o/oauth2/v2/auth",
-		token: "https://oauth2.googleapis.com/token", device: "https://oauth2.googleapis.com/device/code",
-		redirect: "http://127.0.0.1:8085/oauth2callback", scopes: "https://www.googleapis.com/auth/cloud-platform",
-	},
 }
 
 func (r *StartRequest) configure() error {

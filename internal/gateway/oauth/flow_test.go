@@ -44,11 +44,8 @@ func (p flowPolicy) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestProviderDefaultsAndExpiry(t *testing.T) {
 	g := netguard.New()
 	m := NewFlowManager(flowDB(t), g)
-	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineGemini} {
+	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok} {
 		r := StartRequest{Engine: kind, PoolID: "p", Mode: "pkce"}
-		if kind == contract.EngineGemini {
-			r.ClientID, r.ClientSecret = "fixture", "fixture-secret"
-		}
 		a, err := m.Start(t.Context(), r)
 		if err != nil {
 			t.Fatal(kind, err)
@@ -74,7 +71,9 @@ func TestProviderDefaultsAndExpiry(t *testing.T) {
 		{PoolID: "p", Engine: contract.EngineGrok, BaseURL: "https://auth.x.ai"},
 		{PoolID: "p", Engine: contract.EngineCodex, TokenURL: "https://unknown.example/token"},
 		{PoolID: "p", Engine: contract.EngineClaude, RedirectURI: "http://example.com/callback"},
-		{PoolID: "p", Engine: contract.EngineGemini, DeviceURL: "http://localhost", Mode: "device"},
+		{PoolID: "p", Engine: "gemini"},
+		{PoolID: "p", Engine: contract.EngineAntigravity, Mode: "pkce"},
+		{PoolID: "p", Engine: contract.EngineGrok, DeviceURL: "http://localhost", Mode: "device"},
 	} {
 		if _, err := m.Start(t.Context(), r); err == nil {
 			t.Fatal("bad flow accepted", r)

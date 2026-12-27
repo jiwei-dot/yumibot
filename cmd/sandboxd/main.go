@@ -78,7 +78,7 @@ func run(ctx context.Context) error {
 	})
 	registry := engine.NewRegistry()
 	var catalog []string
-	for mode := range strings.SplitSeq(env("ALLOWED_MODELS", "claude,codex,grok,gemini"), ",") {
+	for mode := range strings.SplitSeq(env("ALLOWED_MODELS", "claude,codex,grok,antigravity"), ",") {
 		mode = strings.TrimSpace(mode)
 		if _, _, err := registry.Resolve("", mode); mode == "" || err != nil {
 			return fmt.Errorf("invalid ALLOWED_MODELS entry %q", mode)

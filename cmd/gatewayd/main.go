@@ -63,7 +63,7 @@ func run(ctx context.Context) error {
 	}
 	login := oauth.LoginPolicy(guard)
 	providers := map[contract.EngineKind]oauth.Refresher{}
-	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineGemini} {
+	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok} {
 		prefix := "GATEWAY_" + strings.ToUpper(string(kind)) + "_"
 		endpoint, client := os.Getenv(prefix+"TOKEN_URL"), os.Getenv(prefix+"CLIENT_ID")
 		if endpoint != "" && (login.Validate(endpoint) != nil || client == "") {

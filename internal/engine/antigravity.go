@@ -8,11 +8,11 @@ import (
 	"github.com/jiwei/agent-sandbox/internal/contract"
 )
 
-// Gemini uses the Node runtime already present in the image. The script is
+// Antigravity uses the Node runtime already present in the image. The script is
 // constant. The prompt arrives on stdin and the lease stays out of argv.
-type Gemini struct{}
+type Antigravity struct{}
 
-func (Gemini) Kind() contract.EngineKind { return contract.EngineGemini }
+func (Antigravity) Kind() contract.EngineKind { return contract.EngineAntigravity }
 
 const geminiRequest = `
 import { readFileSync } from "node:fs";
@@ -27,7 +27,7 @@ if (!response.ok) process.exit(1);
 for await (const chunk of response.body) process.stdout.write(chunk);
 `
 
-func (Gemini) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
+func (Antigravity) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 	spec, err := runSpec(in, "node", "--input-type=module", "-e", geminiRequest)
 	if err != nil {
 		return spec, err
@@ -39,7 +39,7 @@ func (Gemini) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) 
 	return spec, nil
 }
 
-func (Gemini) ParseStream(id string, chunks iter.Seq2[contract.RunChunk, error]) iter.Seq2[contract.TurnEvent, error] {
+func (Antigravity) ParseStream(id string, chunks iter.Seq2[contract.RunChunk, error]) iter.Seq2[contract.TurnEvent, error] {
 	return parseLines(id, chunks, geminiJSON)
 }
 

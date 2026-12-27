@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +24,7 @@ func TestOAuthErrorsRedactedAndRetryable(t *testing.T) {
 	log.SetOutput(&logs)
 	defer log.SetOutput(previous)
 	s, _ := testServer(t)
-	s.flows = oauth.NewFlowManager(s.db, loginPolicy{netguard.New("accounts.google.com", "oauth2.googleapis.com"), s.client})
+	s.flows = oauth.NewFlowManager(s.db, loginPolicy{netguard.New("auth.x.ai"), s.client})
 	h := s.Control("admin")
 	post := func(path, body, code string) string {
 		t.Helper()
@@ -43,10 +42,10 @@ func TestOAuthErrorsRedactedAndRetryable(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	post("start", `{"pool_id":"p","engine_family":"gemini","token_url":"https://blocked.example/sensitive-path"}`, "upstream_blocked")
+	post("start", `{"pool_id":"p","engine_family":"grok","token_url":"https://blocked.example/sensitive-path"}`, "upstream_blocked")
 	start := func() oauth.Started {
 		var v oauth.Started
-		if json.Unmarshal([]byte(post("start", `{"pool_id":"p","engine_family":"gemini","client_id":"fixture","client_secret":"sensitive-secret"}`, "")), &v) != nil {
+		if json.Unmarshal([]byte(post("start", `{"pool_id":"p","engine_family":"grok","mode":"pkce","client_id":"fixture","client_secret":"sensitive-secret"}`, "")), &v) != nil {
 			t.Fatal("invalid start")
 		}
 		return v
@@ -55,9 +54,9 @@ func TestOAuthErrorsRedactedAndRetryable(t *testing.T) {
 	callback := func(prefix, params string) string {
 		return fmt.Sprintf(`{"flow_id":%q,"callback_url":%q}`, flow.FlowID, prefix+"?state="+flow.State+"&"+params)
 	}
-	const redirect = "http://localhost:8085/oauth2callback"
+	const redirect = "http://localhost:56121/callback"
 	const params = "code=sensitive-code"
-	for _, bad := range []string{"http://localhost:8086/oauth2callback", "http://127.0.0.1:8085/other", "https://localhost:8085/oauth2callback", "http://localhost.example:8085/oauth2callback"} {
+	for _, bad := range []string{"http://localhost:56122/callback", "http://127.0.0.1:56121/other", "https://localhost:56121/callback", "http://localhost.example:56121/callback"} {
 		post("complete", callback(bad, params), "callback_mismatch")
 	}
 	for _, bad := range []string{params + "#sensitive-fragment", params + "&state=extra", params + "&code=duplicate", params + "&error=access_denied"} {
@@ -106,7 +105,7 @@ func TestOAuthErrorsRedactedAndRetryable(t *testing.T) {
 			post("complete", callback(redirect, params), "flow_not_found")
 		}
 	}
-	post("start", `{"pool_id":"p","engine_family":"gemini","mode":"device","client_id":"fixture","client_secret":"sensitive-secret"}`, "provider_rejected")
+	post("start", `{"pool_id":"p","engine_family":"grok","mode":"device","client_id":"fixture","client_secret":"sensitive-secret"}`, "provider_rejected")
 }
 
 func TestCodexSubscriptionInferenceAndProbe(t *testing.T) {
@@ -166,92 +165,14 @@ func TestClaudeSubscriptionBeta(t *testing.T) {
 	}
 }
 
-func TestGeminiSubscriptionWireFormat(t *testing.T) {
-	t.Setenv("GATEWAY_GEMINI_PROJECT_ID", "configured")
-	s, lease := testServer(t)
-	a := store.Account{ID: "fixture", PoolID: "p", Engine: contract.EngineGemini, Auth: contract.AuthOAuthSubscription, BaseURL: oauth.CodeAssistURL}
-	if err := s.db.PutAccount(a, &store.Credential{AccessToken: "fake-access"}); err != nil {
-		t.Fatal(err)
-	}
-	const data = `{"candidates":[],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}`
-	const envelope = `{"response":` + data + `,"traceId":"private-trace"}`
-	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
-		if r.Method != "POST" || r.URL.Host != "cloudcode-pa.googleapis.com" || r.Header.Get("Authorization") != "Bearer fake-access" || r.Header.Get("X-Goog-Api-Key") != "" {
-			t.Fatal("incorrect Gemini headers")
-		}
-		b, _ := io.ReadAll(r.Body)
-		switch r.URL.RequestURI() {
-		case "/v1internal:loadCodeAssist":
-			if !bytes.Contains(b, []byte(`"cloudaicompanionProject":"configured"`)) {
-				t.Fatal("missing project hint")
-			}
-			return response(200, `{"cloudaicompanionProject":"resolved"}`), nil
-		case "/v1internal:countTokens":
-			if !bytes.Contains(b, []byte(`"model":"models/gemini-2.5-flash"`)) {
-				t.Fatal("incorrect token count model")
-			}
-			return response(200, `{"totalTokens":3}`), nil
-		case "/v1internal:streamGenerateContent?alt=sse", "/v1internal:generateContent":
-			for _, part := range []string{`"project":"resolved"`, `"model":"gemini-2.5-flash"`, `"request":{"contents":[]}`} {
-				if !bytes.Contains(b, []byte(part)) {
-					t.Fatal("incorrect Code Assist request")
-				}
-			}
-			if r.URL.RawQuery != "" {
-				return response(200, "data: "+envelope+"\n\ndata: [DONE]\n\n"), nil
-			}
-			return response(200, envelope), nil
-		}
-		t.Fatal("unexpected Code Assist path")
-		return nil, nil
-	})
-	if !strings.Contains(send(s.Control("admin"), "POST", "/control/accounts/fixture/test", "admin", "").Body.String(), `"ok":true`) {
-		t.Fatal("Gemini probe")
-	}
-	for method, want := range map[string]string{"generateContent": data, "streamGenerateContent?alt=sse": "data: " + data + "\n\ndata: [DONE]\n\n", "countTokens": `{"totalTokens":3}`} {
-		w := send(s, "POST", "/gemini/v1beta/models/gemini-2.5-flash:"+method, lease, `{"contents":[]}`)
-		if w.Code != 200 || w.Body.String() != want {
-			t.Fatal("incorrect Gemini response", method)
-		}
-	}
-	usage, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
-	if err != nil || usage.InputTokens != 6 || usage.OutputTokens != 4 {
-		t.Fatal("Gemini metering")
-	}
-}
-
-func TestPublicSubscriptionHeaders(t *testing.T) {
-	t.Setenv("GATEWAY_GEMINI_PROJECT_ID", "fixture-project")
-	for _, tc := range []struct {
-		engine              contract.EngineKind
-		base, path, project string
-	}{
-		{contract.EngineGrok, "https://api.x.ai", "/v1/responses", ""},
-		{contract.EngineGemini, "https://generativelanguage.googleapis.com", "/v1beta/models/gemini:generateContent", "fixture-project"},
-		{contract.EngineGemini, "https://up.example", "/v1beta/models/gemini:generateContent", ""},
-	} {
-		r := httptest.NewRequest("POST", "/unused", nil)
-		r.Header.Set("X-Goog-User-Project", "untrusted")
-		r.Header.Set("ChatGPT-Account-Id", "untrusted")
-		req, err := upstream(t.Context(), inference{r: r, path: tc.path}, store.Account{Engine: tc.engine, BaseURL: tc.base, Auth: contract.AuthOAuthSubscription}, store.Credential{AccessToken: "fixture-access"})
-		if err != nil || req.URL.String() != tc.base+tc.path || req.Header.Get("Authorization") != "Bearer fixture-access" ||
-			req.Header.Get("X-Goog-User-Project") != tc.project || req.Header.Get("ChatGPT-Account-Id") != "" {
-			t.Fatal("incorrect subscription request", tc.engine)
-		}
-	}
-}
-
-func TestGeminiProbeRequiresProject(t *testing.T) {
-	s, _ := testServer(t)
-	a := store.Account{ID: "fixture", PoolID: "p", Engine: contract.EngineGemini, Auth: contract.AuthOAuthSubscription, BaseURL: oauth.CodeAssistURL}
-	if err := s.db.PutAccount(a, &store.Credential{AccessToken: "fake-access"}); err != nil {
-		t.Fatal(err)
-	}
-	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
-		return response(200, `{"ineligibleTiers":["sensitive-data"]}`), nil
-	})
-	w := send(s.Control("admin"), "POST", "/control/accounts/fixture/test", "admin", "")
-	if !strings.Contains(w.Body.String(), `"ok":false`) || !strings.Contains(w.Body.String(), "Code Assist") || strings.Contains(w.Body.String(), "sensitive-data") {
-		t.Fatal("missing or unsafe project diagnostic")
+func TestGrokSubscriptionHeaders(t *testing.T) {
+	r := httptest.NewRequest("POST", "/unused", nil)
+	r.Header.Set("X-Goog-User-Project", "untrusted")
+	r.Header.Set("ChatGPT-Account-Id", "untrusted")
+	a := store.Account{Engine: contract.EngineGrok, BaseURL: "https://api.x.ai", Auth: contract.AuthOAuthSubscription}
+	req, err := upstream(t.Context(), inference{r: r, path: "/v1/responses"}, a, store.Credential{AccessToken: "fixture-access"})
+	if err != nil || req.URL.String() != "https://api.x.ai/v1/responses" || req.Header.Get("Authorization") != "Bearer fixture-access" ||
+		req.Header.Get("X-Goog-User-Project") != "" || req.Header.Get("ChatGPT-Account-Id") != "" {
+		t.Fatal("incorrect subscription request")
 	}
 }

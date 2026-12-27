@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/control"
+	runners "github.com/jiwei/agent-sandbox/internal/engine"
 	"github.com/jiwei/agent-sandbox/internal/fsroot"
 	"github.com/jiwei/agent-sandbox/internal/policy"
 	"github.com/jiwei/agent-sandbox/internal/sandbox"
@@ -622,13 +624,13 @@ func TestAdminRuntime(t *testing.T) {
 	const path = "/api/admin/runtime"
 	got := f.call(t, a, "GET", path, "", 200)
 	contains(t, got, true, `"memory_mb":4096`, `"cpus":2`, `"idle_pause_minutes":10`, `"idle_stop_minutes":60`,
-		`"auto_engine_order":["claude","codex","grok","gemini"]`)
+		`"auto_engine_order":["claude","codex","grok","antigravity"]`)
 	dir := t.TempDir()
 	file := filepath.Join(dir, "file")
 	check(t, os.WriteFile(file, []byte("test"), 0o600))
 	link := filepath.Join(dir, "link")
 	check(t, os.Symlink(f.rt.dir, link))
-	valid := store.RuntimeSettings{MemoryMB: 512, CPUs: 0.5, IdlePauseMinutes: 1, IdleStopMinutes: 1, SkillsDir: dir, AutoEngineOrder: []string{"grok", "gemini"}}
+	valid := store.RuntimeSettings{MemoryMB: 512, CPUs: 0.5, IdlePauseMinutes: 1, IdleStopMinutes: 1, SkillsDir: dir, AutoEngineOrder: []string{"grok", "antigravity"}}
 	put := func(v store.RuntimeSettings, want int) string {
 		data, err := json.Marshal(v)
 		check(t, err)
@@ -656,6 +658,7 @@ func TestAdminRuntime(t *testing.T) {
 		func(v *store.RuntimeSettings) { v.IdlePauseMinutes = 0 }, func(v *store.RuntimeSettings) { v.IdlePauseMinutes = 2 },
 		func(v *store.RuntimeSettings) { v.IdleStopMinutes = 200000000 },
 		func(v *store.RuntimeSettings) { v.AutoEngineOrder = []string{"unknown"} },
+		func(v *store.RuntimeSettings) { v.AutoEngineOrder = []string{"gemini"} },
 		func(v *store.RuntimeSettings) { v.AutoEngineOrder = []string{"grok", "grok"} },
 		func(v *store.RuntimeSettings) { v.AutoEngineOrder = []string{} },
 	} {
@@ -675,7 +678,7 @@ func TestAdminRuntime(t *testing.T) {
 		}
 		return engine{}, string(hint) + mode, nil
 	})
-	for _, tc := range []struct{ hint, mode, want string }{{"", "auto", "gemini"}, {"", "manual", "manual"}, {"codex", "auto", "codexauto"}} {
+	for _, tc := range []struct{ hint, mode, want string }{{"", "auto", "antigravity"}, {"", "manual", "manual"}, {"codex", "auto", "codexauto"}} {
 		_, model, err := resolve(contract.EngineKind(tc.hint), tc.mode)
 		check(t, err)
 		if model != tc.want {
@@ -684,6 +687,82 @@ func TestAdminRuntime(t *testing.T) {
 	}
 	valid.MemoryMB, valid.CPUs, valid.SkillsDir = 65536, 32, ""
 	put(valid, 200)
+}
+
+func TestAutoConnectedAccounts(t *testing.T) {
+	f := setup(t)
+	claude := accountView{Engine: contract.EngineClaude, Status: "healthy"}
+	codex := accountView{Engine: contract.EngineCodex, Status: "healthy"}
+	cooling, expired, unhealthy, disabled := claude, codex, claude, claude
+	cooling.CooldownUntil = time.Now().Add(time.Hour)
+	expired.CooldownUntil = time.Now().Add(-time.Hour)
+	unhealthy.Status, disabled.Status = "unhealthy", "disabled"
+	for _, tc := range []struct {
+		name     string
+		accounts []accountView
+		want     contract.EngineKind
+	}{
+		{"only Codex connected", []accountView{codex}, contract.EngineCodex},
+		{"both connected", []accountView{codex, claude}, contract.EngineClaude},
+		{"cooldown", []accountView{cooling, expired}, contract.EngineCodex},
+		{"unhealthy and disabled", []accountView{unhealthy, disabled, codex}, contract.EngineCodex},
+		{"one healthy Claude", []accountView{cooling, claude, unhealthy, codex}, contract.EngineClaude},
+		{"none eligible", []accountView{unhealthy, cooling}, contract.EngineClaude},
+		{"gateway error", nil, contract.EngineClaude},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.RequestURI() != "/control/accounts" || r.Header.Get("Authorization") != "Bearer control-key" {
+					t.Errorf("unexpected gateway request %s %s", r.Method, r.URL)
+				}
+				if tc.accounts == nil {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				reply(w, 200, tc.accounts)
+			}))
+			defer upstream.Close()
+			f.admin = newAdminClient(upstream.URL, "control-key")
+			resolve := f.withAutoOrder(runners.NewRegistry().Resolve)
+			got, _, err := resolve("", "auto")
+			check(t, err)
+			if got.Kind() != tc.want {
+				t.Fatalf("got %s, want %s", got.Kind(), tc.want)
+			}
+		})
+	}
+}
+
+func TestAutoOrderChangesImmediately(t *testing.T) {
+	f := setup(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"engine_family":"claude","status":"healthy"},{"engine_family":"codex","status":"healthy","cooldown_until":""}]`)
+	}))
+	defer upstream.Close()
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	resolve := f.withAutoOrder(runners.NewRegistry().Resolve)
+	cfg := store.DefaultRuntimeSettings()
+	for _, want := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex} {
+		check(t, f.db.SaveRuntimeSettings(t.Context(), cfg))
+		got, _, err := resolve("", "auto")
+		check(t, err)
+		if got.Kind() != want {
+			t.Fatalf("order %v selected %s, want %s", cfg.AutoEngineOrder, got.Kind(), want)
+		}
+		cfg.AutoEngineOrder[0], cfg.AutoEngineOrder[1] = cfg.AutoEngineOrder[1], cfg.AutoEngineOrder[0]
+	}
+}
+
+func TestLegacyAutoEngineOrder(t *testing.T) {
+	f := setup(t)
+	cfg := store.DefaultRuntimeSettings()
+	cfg.AutoEngineOrder = []string{"grok", "gemini", "claude", "antigravity", "gemini", "codex"}
+	check(t, f.db.SaveRuntimeSettings(t.Context(), cfg))
+	got, err := f.db.RuntimeSettings(t.Context())
+	check(t, err)
+	if !slices.Equal(got.AutoEngineOrder, []string{"grok", "antigravity", "claude", "codex"}) || !validRuntime(got) {
+		t.Fatal(got.AutoEngineOrder)
+	}
 }
 
 func TestGatewayAdminRoutes(t *testing.T) {

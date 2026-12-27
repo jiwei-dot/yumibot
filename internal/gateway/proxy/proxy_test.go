@@ -299,9 +299,9 @@ func TestLiveStreamRevocation(t *testing.T) {
 	}
 }
 
-func TestGeminiAndPolicy(t *testing.T) {
+func TestAntigravityAPIKeyAndPolicy(t *testing.T) {
 	s, token := testServer(t)
-	add(t, s, "private-api", contract.EngineGemini, contract.AuthAPIKey, 1)
+	add(t, s, "private-api", contract.EngineAntigravity, contract.AuthAPIKey, 1)
 	calls := 0
 	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		calls++
@@ -368,5 +368,65 @@ func TestParallelSubscriptionRequests(t *testing.T) {
 		if attempt.UsageSource != contract.UsageEstimated {
 			t.Fatal("missing subscription bill marked exact")
 		}
+	}
+}
+
+func TestAntigravityAccountsAndHTTPFallback(t *testing.T) {
+	s, lease := testServer(t)
+	control := s.Control("admin")
+	const accounts = "/control/accounts"
+	const base = "https://generativelanguage.googleapis.com"
+	const path = "/gemini/v1beta/models/gemini-pro:streamGenerateContent?alt=sse"
+	slot := store.Account{ID: "slot", PoolID: "p", Engine: contract.EngineAntigravity, Auth: contract.AuthOAuthSubscription, BaseURL: oauth.CodeAssistURL}
+	for _, c := range []store.Credential{{AccessToken: "raw"}, {AntigravitySlot: "wrong"}, {AntigravitySlot: slot.ID, AccessToken: "raw"}} {
+		if err := s.db.PutAccount(slot, &c); !errors.Is(err, store.ErrInvalid) {
+			t.Fatalf("invalid slot credential returned %v", err)
+		}
+	}
+	body := fmt.Sprintf(`{"pool_id":"p","engine_family":"antigravity","auth_kind":"oauth_subscription","base_url":%q,"credential":{"antigravity_slot":%q}}`, slot.BaseURL, slot.ID)
+	if send(control, "PUT", accounts+"/"+slot.ID, "admin", body).Code != 400 {
+		t.Fatal("manual slot creation accepted")
+	}
+	if err := s.db.PutAccount(slot, &store.Credential{AntigravitySlot: slot.ID}); err != nil {
+		t.Fatal(err)
+	}
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		t.Fatal("ACP slot used for HTTP")
+		return nil, nil
+	})
+	if w := send(s, "POST", path, lease, "{}"); w.Code != 503 {
+		t.Fatal("expected no HTTP account", w.Code)
+	}
+	const keyAccount = `{"id":"key","pool_id":"p","engine_family":"antigravity","auth_kind":"api_key","base_url":"https://generativelanguage.googleapis.com","metadata":{"reserve_micros":100},"credential":{"api_key":"original"}}`
+	if w := send(control, "POST", accounts, "admin", keyAccount); w.Code != 204 {
+		t.Fatal("create key", w.Code)
+	}
+	if w := send(control, "PUT", accounts+"/key", "admin", strings.Replace(keyAccount, "original", "updated", 1)); w.Code != 204 {
+		t.Fatal("update key", w.Code)
+	}
+	const data = "data: " + `{"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}` + "\n\n"
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("X-Goog-Api-Key") != "updated" || r.Header.Get("Authorization") != "" {
+			t.Fatal("incorrect API key headers")
+		}
+		if r.Method == "GET" && r.URL.String() == base+"/v1beta/models" {
+			return response(200, "{}"), nil
+		}
+		if r.Method != "POST" || r.URL.String() != base+strings.TrimPrefix(path, "/gemini") {
+			t.Fatal("unexpected inference URL", r.URL)
+		}
+		resp := response(200, data)
+		resp.Header.Set("Content-Type", "text/event-stream")
+		return resp, nil
+	})
+	if w := send(control, "POST", accounts+"/key/test", "admin", ""); !strings.Contains(w.Body.String(), `"ok":true`) {
+		t.Fatal(w.Body.String())
+	}
+	if w := send(s, "POST", path, lease, "{}"); w.Code != 200 || w.Body.String() != data {
+		t.Fatal("expected API key stream", w.Code, w.Body.String())
+	}
+	usage, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
+	if err != nil || len(usage.Attempts) != 1 || usage.InputTokens != 3 || usage.OutputTokens != 2 {
+		t.Fatal("unexpected attempts or metering", usage, err)
 	}
 }

@@ -115,8 +115,8 @@ func (s *Store) seal(a Account, c Credential) ([]byte, error) {
 	if strings.ContainsAny(c.APIKey+c.AccessToken+c.RefreshToken+c.ClientSecret+c.ChatGPTAccountID, "\r\n\x00") {
 		return nil, ErrInvalid
 	}
-	if a.Engine == contract.EngineAntigravity {
-		if a.Auth != contract.AuthOAuthSubscription || c != (Credential{AntigravitySlot: a.ID}) {
+	if a.Engine == contract.EngineAntigravity && a.Auth == contract.AuthOAuthSubscription {
+		if c != (Credential{AntigravitySlot: a.ID}) {
 			return nil, ErrInvalid
 		}
 	} else if c.AntigravitySlot != "" {
@@ -151,7 +151,7 @@ func (s *Store) PutAccount(a Account, c *Credential) error {
 		return ErrInvalid
 	}
 	switch a.Engine {
-	case contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineGemini, contract.EngineAntigravity:
+	case contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineAntigravity:
 	default:
 		return ErrInvalid
 	}

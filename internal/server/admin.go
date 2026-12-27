@@ -166,6 +166,38 @@ type accountView struct {
 	} `json:"metadata"`
 }
 
+// Account discovery is advisory. Auto can still resolve a runner when C1 is down.
+func (c *adminClient) healthyEngines() map[string]bool {
+	if c == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var accounts []struct {
+		Engine        string `json:"engine_family"`
+		Status        string `json:"status"`
+		CooldownUntil string `json:"cooldown_until"`
+	}
+	if err := c.call(ctx, http.MethodGet, "accounts", nil, &accounts); err != nil {
+		return nil
+	}
+	healthy := make(map[string]bool)
+	now := time.Now()
+	for _, a := range accounts {
+		if a.Status != "healthy" {
+			continue
+		}
+		if a.CooldownUntil != "" {
+			until, err := time.Parse(time.RFC3339, a.CooldownUntil)
+			if err != nil || until.After(now) {
+				continue
+			}
+		}
+		healthy[a.Engine] = true
+	}
+	return healthy
+}
+
 func (s *Server) collection(name string) endpoint {
 	return func(w http.ResponseWriter, r *http.Request, _ store.User) error {
 		target := name

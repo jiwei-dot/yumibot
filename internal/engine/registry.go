@@ -16,7 +16,7 @@ type Registry struct {
 // NewRegistry uses the four built-in runners unless a set is explicitly supplied.
 func NewRegistry(runners ...contract.EngineRunner) *Registry {
 	if len(runners) == 0 {
-		runners = []contract.EngineRunner{Claude{}, Codex{}, Grok{}, Gemini{}}
+		runners = []contract.EngineRunner{Claude{}, Codex{}, Grok{}, Antigravity{}}
 	}
 	r := &Registry{runners: make(map[contract.EngineKind]contract.EngineRunner)}
 	for _, runner := range runners {
@@ -37,7 +37,7 @@ func (r *Registry) Resolve(hint contract.EngineKind, mode string) (contract.Engi
 		kind, model = hint, ""
 	}
 	if kind == "" || kind == "auto" {
-		for _, k := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineGemini} {
+		for _, k := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineAntigravity} {
 			if runner := r.runners[k]; runner != nil {
 				return runner, "", nil
 			}

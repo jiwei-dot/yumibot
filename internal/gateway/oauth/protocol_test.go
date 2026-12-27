@@ -15,12 +15,12 @@ import (
 )
 
 func TestProviderPKCEAndRefresh(t *testing.T) {
-	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGemini, contract.EngineGrok} {
+	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok} {
 		t.Run(string(kind), func(t *testing.T) {
 			cfg := defaults[kind]
 			db := flowDB(t)
 			secret := ""
-			if kind == contract.EngineGemini {
+			if kind == contract.EngineGrok {
 				secret = "fake-desktop-secret"
 			}
 			prefix := "GATEWAY_" + strings.ToUpper(string(kind)) + "_"
@@ -28,7 +28,7 @@ func TestProviderPKCEAndRefresh(t *testing.T) {
 			t.Setenv(prefix+"CLIENT_ID", "fixture-client")
 			var auth url.Values
 			calls := 0
-			policy := flowPolicy{netguard.New("auth.openai.com", "platform.claude.com", "claude.ai", "auth.x.ai", "accounts.google.com", "oauth2.googleapis.com"), func(r *http.Request) (int, string) {
+			policy := flowPolicy{netguard.New("auth.openai.com", "platform.claude.com", "claude.ai", "auth.x.ai"), func(r *http.Request) (int, string) {
 				calls++
 				if r.URL.String() != cfg.token || r.Method != "POST" {
 					t.Fatal("wrong token endpoint")
@@ -99,11 +99,6 @@ func TestProviderPKCEAndRefresh(t *testing.T) {
 					t.Fatal("missing Codex options")
 				}
 				input.CallbackURL = " http://127.0.0.1:1455/auth/callback?code=fake-code&state=" + start.State + "#\n"
-			case contract.EngineGemini:
-				if auth.Get("access_type") != "offline" {
-					t.Fatal("missing offline access")
-				}
-				input.CallbackURL = "\nhttp://localhost:8085/oauth2callback?code=fake-code&state=" + start.State + "  "
 			case contract.EngineGrok:
 				if auth.Get("nonce") == "" || !strings.Contains(auth.Get("scope"), "grok-cli:access api:access") {
 					t.Fatal("missing Grok options")
@@ -134,12 +129,12 @@ func TestProviderPKCEAndRefresh(t *testing.T) {
 }
 
 func TestSecretBoundToConfiguredClient(t *testing.T) {
-	t.Setenv("GATEWAY_GEMINI_CLIENT_SECRET", "fake-private")
-	t.Setenv("GATEWAY_GEMINI_CLIENT_ID", "default")
+	t.Setenv("GATEWAY_GROK_CLIENT_SECRET", "fake-private")
+	t.Setenv("GATEWAY_GROK_CLIENT_ID", "default")
 	for _, tc := range []StartRequest{
 		{TokenURL: "https://up.example/token"}, {ClientID: "override"},
 	} {
-		tc.Engine = contract.EngineGemini
+		tc.Engine = contract.EngineGrok
 		if err := tc.configure(); err != nil || tc.ClientSecret != "" {
 			t.Fatal("secret escaped its configured issuer or client")
 		}
@@ -339,23 +334,5 @@ func TestClaudeHostedCallbacks(t *testing.T) {
 		if _, err := m.Complete(t.Context(), input); err != nil {
 			t.Fatal("hosted callback rejected", format)
 		}
-	}
-}
-
-func TestGeminiRequiresConfiguredClient(t *testing.T) {
-	t.Setenv("GATEWAY_GEMINI_CLIENT_ID", "")
-	t.Setenv("GATEWAY_GEMINI_CLIENT_SECRET", "")
-	m := NewFlowManager(flowDB(t), netguard.New())
-	req := StartRequest{Engine: contract.EngineGemini, PoolID: "p"}
-	if _, err := m.Start(t.Context(), req); Diagnostic(err).Code != "invalid_client" {
-		t.Fatal("unexpected Gemini client default")
-	}
-	req.ClientID = "fixture"
-	if _, err := m.Start(t.Context(), req); Diagnostic(err).Code != "missing_client_secret" {
-		t.Fatal("started secretless Gemini login")
-	}
-	req.ClientSecret = "fixture-secret"
-	if out, err := m.Start(t.Context(), req); err != nil || out.CallbackKind != "url" || strings.Contains(out.AuthorizeURL, req.ClientSecret) {
-		t.Fatal("custom Gemini login failed")
 	}
 }

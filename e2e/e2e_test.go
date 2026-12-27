@@ -352,6 +352,8 @@ func TestDelegatedSalesReport(t *testing.T) {
 	friend := register(t, base, "friend", "user")
 	admin.json("PUT", "/api/admin/policy", `{"policy":{"allow_multi_agent":true,"show_execution_details":false}}`, 200, nil)
 	admin.json("PUT", "/api/admin/quotas/"+friend.user.ID, `{"daily_api_micros":500,"root_turn_api_micros":200,"requests_per_minute":10}`, 200, nil)
+	// Auto must skip the first registered engine when only Claude is connected.
+	admin.json("PUT", "/api/admin/runtime", `{"memory_mb":4096,"cpus":2,"idle_pause_minutes":10,"idle_stop_minutes":60,"auto_engine_order":["codex","claude","grok","antigravity"]}`, 200, nil)
 	admin.json("PUT", "/api/admin/pools/main", `{"name":"Main"}`, 204, nil)
 	const account = `{"pool_id":"main","engine_family":"claude","base_url":"https://example.com",`
 	admin.json("PUT", "/api/admin/accounts/"+subID, account+`"auth_kind":"oauth_subscription","credential":{"access_token":"`+access+`","refresh_token":"`+refresh+`"}}`, 204, nil)

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 )
 
 type RuntimeSettings struct {
@@ -19,7 +20,7 @@ type RuntimeSettings struct {
 func DefaultRuntimeSettings() RuntimeSettings {
 	return RuntimeSettings{
 		MemoryMB: 4096, CPUs: 2, IdlePauseMinutes: 10, IdleStopMinutes: 60,
-		AutoEngineOrder: []string{"claude", "codex", "grok", "gemini"},
+		AutoEngineOrder: []string{"claude", "codex", "grok", "antigravity"},
 	}
 }
 
@@ -30,10 +31,24 @@ func (s *Store) RuntimeSettings(ctx context.Context) (RuntimeSettings, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, nil
 	}
-	if err == nil {
-		err = json.Unmarshal([]byte(data), &out)
+	if err != nil {
+		return out, err
 	}
-	return out, err
+	if err := json.Unmarshal([]byte(data), &out); err != nil {
+		return out, err
+	}
+	// Preserve the first position when an older order names both aliases.
+	order := out.AutoEngineOrder[:0]
+	for _, name := range out.AutoEngineOrder {
+		if name == "gemini" {
+			name = "antigravity"
+		}
+		if !slices.Contains(order, name) {
+			order = append(order, name)
+		}
+	}
+	out.AutoEngineOrder = order
+	return out, nil
 }
 
 // SeedRuntimeSettings preserves an explicit empty skills directory across restarts.

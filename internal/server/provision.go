@@ -174,8 +174,7 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request, _ store.Use
 	// Never expose an upstream diagnostic that might echo authorization data.
 	switch result.Message {
 	case "credential unavailable", "account unavailable", "connection failed",
-		"Antigravity slot ready", "upstream reachable", "authentication failed", "upstream rejected probe",
-		"Check Gemini Code Assist access and the gateway’s Google Cloud project.":
+		"Antigravity slot ready", "upstream reachable", "authentication failed", "upstream rejected probe":
 	default:
 		result.Message = http.StatusText(result.StatusCode)
 		if result.OK {

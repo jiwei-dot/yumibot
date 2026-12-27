@@ -44,14 +44,14 @@ curl -fsS http://127.0.0.1:8090/ >/dev/null
 1. 本地打开 [http://127.0.0.1:8090](http://127.0.0.1:8090)。VPS 首次部署时可在自己的电脑上执行 `ssh -N -L 8090:127.0.0.1:8090 user@your-server`，再访问同一网址。
 2. **第一个注册用户自动成为管理员。** 先在本地入口完成注册，再开放团队访问。注册接口默认开放，请在入口限制可访问的用户或网络。
 3. 在 Settings 的 Providers 中配置账号池和供应商。可使用 API Key 或供应商支持的订阅授权。使用 API Key 时设置正数的单次预留额度，例如 500000 微美元等于 0.50 美元。通过 Test 检查连通性。
-4. 在 Users & Quotas 确认默认额度和个人覆盖值。在 Settings → Runtime 将已配账号的引擎放到 Auto 顺序首位。选择 Wake 检查桌面，再创建会话发送一条消息。
+4. 在 Users & Quotas 确认默认额度和个人覆盖值。在 Settings → Runtime 设置 Auto 的引擎优先顺序。选择 Wake 检查桌面，再创建会话发送一条消息。
 
 ### 订阅授权与网络
 
 - 如果访问供应商需要代理，先在 **Settings → Network → Outbound proxy** 填写网关容器可达的地址和端口，例如 `http://proxy.example.com:3128`。容器中的 `127.0.0.1` 指向容器自身。网关不会自动读取宿主机代理，且需要在本地将供应商域名解析到公网地址。
 - 在 **Providers → Connect → Subscription** 发起浏览器授权。批准后，浏览器跳转到 `localhost` 或 `127.0.0.1` 时可能显示连接被拒绝。直接将地址栏的完整网址粘贴到原对话框，Claude 也可粘贴完整的 `code#state`。请勿分享回调网址、授权码或密钥。网络错误可在会话过期前重试，授权码失效时选择 **Start over**。
-- 可在 **Advanced** 填写配套的 Client ID 和 Client Secret，也可在网关设置 `GATEWAY_<ENGINE>_CLIENT_ID` 和 `GATEWAY_<ENGINE>_CLIENT_SECRET`（`GEMINI`、`CODEX`、`CLAUDE`、`GROK`）。环境中的密钥只用于对应的客户端和令牌端点。修改 Compose 环境后执行 `docker compose up -d gatewayd`，再重新授权。
-- Google 桌面 OAuth 客户端可能要求 Client Secret。新建 Gemini 订阅默认使用 Code Assist，需已有使用权限，必要时设置 `GATEWAY_GEMINI_PROJECT_ID`。API Key 仍使用 Gemini Developer API。原有账号保留原地址。授权后点击 **Test**，再发送一条消息确认推理可用。
+- 可在 **Advanced** 填写配套的 Client ID 和 Client Secret，也可在网关设置 `GATEWAY_<ENGINE>_CLIENT_ID` 和 `GATEWAY_<ENGINE>_CLIENT_SECRET`（`CLAUDE`、`CODEX`、`GROK`）。环境中的密钥只用于对应的客户端和令牌端点。修改 Compose 环境后执行 `docker compose up -d gatewayd`，再重新授权。
+- Antigravity 的订阅授权由网关运行 `antigravity acp --login` 完成。将浏览器返回的授权码粘贴到对话框，**Test** 会检查本地登录目录是否就绪。当前沙箱通过 HTTP 调用模型，需要在 Antigravity 下配置 Gemini API Key，上游地址为 `https://generativelanguage.googleapis.com`。网关会跳过仅支持 ACP 的订阅账号。
 
 ### VPS 使用 HTTPS
 
@@ -80,11 +80,11 @@ work.example.com {
 | --- | --- |
 | `sandboxd` | 托管构建好的 Web UI、REST、WebSocket 和 noVNC，管理会话、权限、短期票据和桌面。独占 `/srv/yumibot/data/zeno.db`。使用主机网络连接只绑定主机回环的动态 C2 与 VNC 端口。 |
 | `gatewayd` | 独占 `gateway-db` 卷里的 `gateway.db`，负责账号凭证加密、OAuth、账号轮换、限额与用量。独立网桥允许访问上游 HTTPS。C1 只监听网关容器内的 `127.0.0.1:9091`，由 `control-socket` 在同一网络命名空间转接到私有 Unix socket。 |
-| 用户桌面 | 每人单独的 Docker 网络、XFCE、Chrome 和 `turn-runner`。Claude、Codex、Grok 和 Gemini 通过引擎适配器使用短期票据访问 C3（网桥端口 9090）。协作开启后，持有对应票据的任务可以访问 C4（网桥端口 8091）的 `delegate_task`。 |
+| 用户桌面 | 每人单独的 Docker 网络、XFCE、Chrome 和 `turn-runner`。Claude、Codex、Grok 和 Antigravity 通过引擎适配器使用短期票据访问 C3（网桥端口 9090）。协作开启后，持有对应票据的任务可以访问 C4（网桥端口 8091）的 `delegate_task`。 |
 
 - 默认每个桌面 4096 MiB、2 CPU。空闲 10 分钟暂停，累计空闲 60 分钟停止。运行中的任务和已连接的 VNC 会话保持活跃。管理员修改休眠时间后下一轮扫描生效，资源和挂载在下次冷启动或 Reset 时生效。Reset 保留 `/workspace` 和 `/home/ubuntu` 两个持久化目录。
 - 可在宿主机的 `/srv/yumibot/skills` 下放置公开给所有桌面的技能文件。在设置中填写该目录或其子目录的绝对路径，即可只读挂载到 `/opt/yumibot/skills`。留空关闭。容器与宿主机使用相同的绝对路径，便于 Docker 正确解析绑定挂载。
-- Auto 按保存的顺序选第一个已注册的引擎适配器，默认依次为 Claude、Codex、Grok、Gemini。账号轮换由网关在同一引擎内完成。三个全局策略分别控制手动选模型、执行细节和多 Agent 协作。
+- Auto 默认依次检查 Claude、Codex、Grok、Antigravity，优先选择有健康账号且账号不在冷却期的已注册引擎。修改顺序后，下次选择立即生效。如果两秒内无法获取账号列表，或没有符合条件的引擎，Auto 会按相同顺序选择第一个已注册的引擎。账号轮换由网关在同一引擎内完成。三个全局策略分别控制手动选模型、执行细节和多 Agent 协作。
 - 只有 `sandboxd` 挂载 Docker socket。该权限等同宿主机管理权限，请保护管理员账号、宿主机和 `.env`。桌面无 Docker socket 或供应商登录目录。工作区文件操作经 `internal/fsroot`，对话历史和实时事件统一经 `internal/policy.Project`。
 - 每用户网络和容器隔离不能替代防火墙。部署前限制桌面对宿主机管理服务、内网和云元数据地址的访问，仅放行必要的网关、协作端点和公共网络。Docker 共享宿主机内核，建议在专用节点上为受信任团队运行。
 
@@ -93,6 +93,8 @@ work.example.com {
 ## 运维与迁移
 
 通过 `docker compose logs --tail=100 sandboxd gatewayd control-socket` 排查启动问题。升级代码后执行 `docker compose up -d --build`。用户桌面由控制面单独管理，Compose 停机后仍可能运行。
+
+升级后，Auto 顺序中的旧名称 `gemini` 会自动映射到 `antigravity`，重复项只保留第一次出现的位置。旧版 Gemini 账号需在 Antigravity 下重新配置。
 
 迁移前先结束任务，停止服务和用户桌面，确认没有进程写入数据目录。备份整个 `/srv/yumibot/data`、技能目录和 `yumibot_gateway-db` 卷，并单独安全保管 `.env`。不要使用 `docker compose down -v` 删除持久卷。在新服务器恢复数据及文件所有权，使用原主密钥，重新获取 Docker 组 ID 和网桥地址，再按上面的命令启动。
 

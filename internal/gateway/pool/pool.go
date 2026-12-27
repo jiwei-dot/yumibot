@@ -38,6 +38,10 @@ func (p *Scheduler) Next(engine contract.EngineKind, exclude map[string]bool) (s
 	}
 	now := time.Now()
 	for _, kind := range []contract.AuthKind{contract.AuthOAuthSubscription, contract.AuthAPIKey} {
+		// ACP login slots have no bearer token for HTTP inference.
+		if engine == contract.EngineAntigravity && kind != contract.AuthAPIKey {
+			continue
+		}
 		var tier []store.Account
 		for _, a := range accounts {
 			if a.Auth != kind || exclude[a.ID] || a.Status != store.Healthy || a.CooldownUntil.After(now) {
