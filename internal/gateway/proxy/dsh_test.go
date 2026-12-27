@@ -113,7 +113,7 @@ func TestDSHInferenceAndFailover(t *testing.T) {
 				t.Fatal("bad failover", calls, w.Code, w.Body.String())
 			}
 			u, err := s.db.QueryUsage(contract.UsageFilter{})
-			if err != nil || len(u.Attempts) != 2 || u.Attempts[0].Status != tc.status || u.Attempts[1].Status != "succeeded" ||
+			if err != nil || len(u.Attempts) != 2 || u.Attempts[0].Status != "succeeded" || u.Attempts[1].Status != tc.status ||
 				u.Attempts[0].RequestID != u.Attempts[1].RequestID || u.CostMicros != 14 || u.InputTokens != 2 || u.CachedInputTokens != 5 || u.CacheCreationTokens != 3 || u.OutputTokens != 4 {
 				t.Fatal(u, err)
 			}

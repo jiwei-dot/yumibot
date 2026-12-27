@@ -350,8 +350,8 @@ func TestQuotaControlAndAnalytics(t *testing.T) {
 		t.Fatal(first)
 	}
 	get(path+"&cursor="+first.NextCursor, 200, &second)
-	if second.NextCursor != "" || len(second.Attempts) != 1 || first.Attempts[0].ID == second.Attempts[0].ID || second.InputTokens != 20 {
-		t.Fatal(second)
+	if second.NextCursor != "" || len(second.Attempts) != 1 || first.Attempts[0].ID == second.Attempts[0].ID || second.InputTokens != 20 || first.Attempts[0].CreatedAt.Before(second.Attempts[0].CreatedAt) {
+		t.Fatal(first.Attempts[0].CreatedAt, second.Attempts[0].CreatedAt, second)
 	}
 	if w := send(h, "POST", "/control/users/u/revoke", "admin", ""); w.Code != 204 {
 		t.Fatal(w.Code)

@@ -204,11 +204,11 @@ func TestFailoverAndIdempotency(t *testing.T) {
 		t.Fatal(u, err)
 	}
 	for i, a := range u.Attempts {
-		if a.Status != []string{"rate_limited", "window_exhausted", "succeeded"}[i] || a.RequestID != u.Attempts[0].RequestID {
+		if a.Status != []string{"succeeded", "window_exhausted", "rate_limited"}[i] || a.RequestID != u.Attempts[0].RequestID {
 			t.Fatal(a)
 		}
 	}
-	if u.Attempts[2].UsageSource != contract.UsageProviderExact || u.Attempts[2].ProviderRequestID != "req_123" {
+	if u.Attempts[0].UsageSource != contract.UsageProviderExact || u.Attempts[0].ProviderRequestID != "req_123" {
 		t.Fatal(u)
 	}
 }
@@ -249,7 +249,8 @@ func TestUnauthorizedRefreshOnce(t *testing.T) {
 			t.Fatal(w.Code, calls, f.calls.Load())
 		}
 		usage, err := s.db.QueryUsage(contract.UsageFilter{})
-		if err != nil || len(usage.Attempts) != calls || usage.Attempts[1].UsageSource != map[bool]contract.UsageSource{true: contract.UsageMissing, false: contract.UsageEstimated}[success] {
+		// Attempts are ordered newest-first, so the second attempt is index len-2.
+		if err != nil || len(usage.Attempts) != calls || usage.Attempts[calls-2].UsageSource != map[bool]contract.UsageSource{true: contract.UsageMissing, false: contract.UsageEstimated}[success] {
 			t.Fatal(usage, err)
 		}
 	}
@@ -637,7 +638,7 @@ read -r cancel`
 			if mode == "quota" {
 				want = 2
 			}
-			if err != nil || len(got.Attempts) != want || got.InputTokens != 4 || got.OutputTokens != 3 || got.ReasoningTokens != 1 || got.Attempts[want-1].CostMicros != 10 {
+			if err != nil || len(got.Attempts) != want || got.InputTokens != 4 || got.OutputTokens != 3 || got.ReasoningTokens != 1 || got.Attempts[0].CostMicros != 10 {
 				t.Fatal(got, err)
 			}
 		})

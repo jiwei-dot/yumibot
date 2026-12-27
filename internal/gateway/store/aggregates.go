@@ -156,7 +156,8 @@ func buckets(tx *sql.Tx, key, where string, args []any) ([]contract.UsageBucket,
 }
 
 // QueryUsage aggregates over the entire filter. A cursor advances only the
-// attempt page, in insertion order, within the same read snapshot as totals.
+// attempt page, in reverse insertion order (newest first), within the same
+// read snapshot as totals.
 func (s *Store) QueryUsage(f contract.UsageFilter) (contract.UsageSummary, error) {
 	u := contract.UsageSummary{Attempts: []contract.AttemptSummary{}}
 	if f.Limit < 0 {
@@ -192,8 +193,15 @@ func (s *Store) QueryUsage(f contract.UsageFilter) (contract.UsageSummary, error
 			return u, err
 		}
 	}
+	cursorClause := ""
+	pageArgs := append([]any(nil), args...)
+	if cursor > 0 {
+		cursorClause = " AND a.rowid<?"
+		pageArgs = append(pageArgs, cursor)
+	}
+	pageArgs = append(pageArgs, f.Limit+1)
 	rows, err := tx.Query(`SELECT a.rowid,a.id,r.id,a.user_id,a.root_turn_id,r.turn_id,a.account_id,a.provider_request_id,a.engine,a.model,a.effort,a.auth_kind,a.usage_source,a.cost_source,
- a.input_tokens,a.cached_input_tokens,a.cache_creation_tokens,a.output_tokens,a.reasoning_tokens,a.cost_micros,a.equivalent_cost_micros,a.budget_charge_micros,a.reserved_micros,a.status,a.created_at,a.settled_at`+where+" AND a.rowid>? ORDER BY a.rowid LIMIT ?", append(args, cursor, f.Limit+1)...)
+ a.input_tokens,a.cached_input_tokens,a.cache_creation_tokens,a.output_tokens,a.reasoning_tokens,a.cost_micros,a.equivalent_cost_micros,a.budget_charge_micros,a.reserved_micros,a.status,a.created_at,a.settled_at`+where+cursorClause+" ORDER BY a.rowid DESC LIMIT ?", pageArgs...)
 	if err != nil {
 		return u, err
 	}

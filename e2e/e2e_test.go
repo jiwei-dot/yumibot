@@ -626,7 +626,12 @@ func salesReport(t *testing.T, explicit bool) {
 	if len(u.Attempts) != wantAttempts || u.CostMicros != 17 || u.InputTokens != 8 || u.OutputTokens != 10 {
 		t.Fatalf("incorrect usage: %+v", u)
 	}
-	a, b, c := u.Attempts[0], u.Attempts[1], u.Attempts[len(u.Attempts)-1]
+	// Attempts are ordered newest-first: [child succeeded, (child rate_limited), root succeeded].
+	c, a := u.Attempts[0], u.Attempts[len(u.Attempts)-1]
+	b := c
+	if !explicit {
+		b = u.Attempts[1]
+	}
 	childAccount := apiID
 	if explicit {
 		childAccount = grokID
