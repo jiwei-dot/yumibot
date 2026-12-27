@@ -13,11 +13,12 @@ import (
 )
 
 type User struct {
-	ID        string    `json:"id"`
-	Email     string    `json:"email"`
-	Username  string    `json:"username"`
-	Role      string    `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
+	ID               string    `json:"id"`
+	Email            string    `json:"email"`
+	Username         string    `json:"username"`
+	Role             string    `json:"role"`
+	CreatedAt        time.Time `json:"created_at"`
+	HasQuotaOverride bool      `json:"has_quota_override"`
 }
 
 var ErrDuplicateUser = errors.New("email or username already registered")
@@ -34,16 +35,22 @@ func (s *Store) CreateUser(ctx context.Context, email, username string, password
 	return u, err
 }
 
+// An explicit all-zero quota still has a settings row.
+const userColumns = "u.id,u.email,u.username,u.role,u.created_at,q.key IS NOT NULL"
+const usersWithQuota = " FROM users u LEFT JOIN settings q ON q.key=?||u.id"
+
 func (s *Store) User(ctx context.Context, id string) (User, error) {
 	var u User
-	err := s.db.QueryRowContext(ctx, "SELECT id,email,username,role,created_at FROM users WHERE id=?", id).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt)
+	err := s.db.QueryRowContext(ctx, "SELECT "+userColumns+usersWithQuota+" WHERE u.id=?", quotaKey(""), id).
+		Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &u.HasQuotaOverride)
 	return u, err
 }
 
 func (s *Store) Credentials(ctx context.Context, email string) (User, []byte, error) {
 	var u User
 	var hash []byte
-	err := s.db.QueryRowContext(ctx, "SELECT id,email,username,role,created_at,password_hash FROM users WHERE email=?", email).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &hash)
+	err := s.db.QueryRowContext(ctx, "SELECT "+userColumns+",u.password_hash"+usersWithQuota+" WHERE u.email=?", quotaKey(""), email).
+		Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &u.HasQuotaOverride, &hash)
 	return u, hash, err
 }
 
@@ -85,8 +92,9 @@ func (s *Store) CreateSession(ctx context.Context, userID, token string, expires
 func (s *Store) SessionUser(ctx context.Context, token string) (User, error) {
 	hash := sha256.Sum256([]byte(token))
 	var u User
-	err := s.db.QueryRowContext(ctx, `SELECT u.id,u.email,u.username,u.role,u.created_at FROM sessions s JOIN users u ON s.user_id=u.id
- WHERE s.token_hash=? AND s.expires_at>?`, hash[:], time.Now().UTC()).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt)
+	err := s.db.QueryRowContext(ctx, "SELECT "+userColumns+usersWithQuota+`
+ JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=? AND s.expires_at>?`, quotaKey(""), hash[:], time.Now().UTC()).
+		Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &u.HasQuotaOverride)
 	return u, err
 }
 
@@ -146,14 +154,18 @@ func (s *Store) SaveQuota(ctx context.Context, id string, q contract.UserQuota) 
  ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, quotaKey(id), string(b), id))
 }
 
+func (s *Store) ResetQuota(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM settings WHERE key=?", quotaKey(id))
+	return err
+}
+
 type UserQuota struct {
 	User
 	Quota contract.UserQuota `json:"quota"`
 }
 
 func (s *Store) Users(ctx context.Context) ([]UserQuota, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT u.id,u.email,u.username,u.role,u.created_at,COALESCE(s.value_json,'{}')
- FROM users u LEFT JOIN settings s ON s.key=?||u.id ORDER BY u.rowid`, quotaKey(""))
+	rows, err := s.db.QueryContext(ctx, "SELECT "+userColumns+",COALESCE(q.value_json,'{}')"+usersWithQuota+" ORDER BY u.rowid", quotaKey(""))
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +174,7 @@ func (s *Store) Users(ctx context.Context) ([]UserQuota, error) {
 	for rows.Next() {
 		var u UserQuota
 		var quota string
-		if err = rows.Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &quota); err != nil {
+		if err = rows.Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &u.HasQuotaOverride, &quota); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(quota), &u.Quota); err != nil {

@@ -133,6 +133,7 @@ func TestSettingsAndQuotas(t *testing.T) {
 	}
 	users, err := s.Users(ctx)
 	must(t, err)
+	a.HasQuotaOverride = true
 	if !reflect.DeepEqual(users, []UserQuota{{a, q}, {b, contract.UserQuota{}}}) {
 		t.Fatalf("%+v", users)
 	}
@@ -140,6 +141,35 @@ func TestSettingsAndQuotas(t *testing.T) {
 	if _, err = s.User(ctx, a.ID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
+}
+
+func TestZeroQuotaOverrideAndReset(t *testing.T) {
+	s := database(t)
+	ctx := t.Context()
+	u := user(t, s, "alice")
+	must(t, s.CreateSession(ctx, u.ID, "token", time.Now().Add(time.Hour)))
+	assertOverride := func(want bool) {
+		t.Helper()
+		users, err := s.Users(ctx)
+		must(t, err)
+		got, err := s.User(ctx, u.ID)
+		must(t, err)
+		login, _, err := s.Credentials(ctx, u.Email)
+		must(t, err)
+		session, err := s.SessionUser(ctx, "token")
+		must(t, err)
+		expected := u
+		expected.HasQuotaOverride = want
+		if len(users) != 1 || users[0] != (UserQuota{User: expected}) || got != expected || login != expected || session != expected {
+			t.Fatalf("want override %v, got list=%+v user=%+v login=%+v session=%+v", want, users, got, login, session)
+		}
+	}
+	assertOverride(false)
+	must(t, s.SaveQuota(ctx, u.ID, contract.UserQuota{}))
+	assertOverride(true)
+	must(t, s.ResetQuota(ctx, u.ID))
+	assertOverride(false)
+	must(t, s.ResetQuota(ctx, u.ID))
 }
 
 func TestThreadAndAttachmentIsolation(t *testing.T) {

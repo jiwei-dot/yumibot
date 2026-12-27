@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,6 +258,63 @@ func TestAuthAndAdminAccess(t *testing.T) {
 	f.call(t, a, "GET", "/api/sandbox", "", 200)
 	f.call(t, a, "POST", "/api/sandbox/wake", "", 200)
 	contains(t, f.call(t, a, "POST", "/api/sandbox/reset", "", 200), true, "stopped")
+}
+
+func TestAdminQuotaOverrideAndReset(t *testing.T) {
+	f := setup(t)
+	admin, user := f.register(t, "admin"), f.register(t, "user")
+	path := "/api/admin/quotas/" + user.ID
+	var resets atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "DELETE" || r.URL.Path != "/control/quotas/"+user.ID || r.Header.Get("Authorization") != "Bearer control-key" {
+			t.Errorf("unexpected gateway request: %s %s", r.Method, r.URL.Path)
+		}
+		if resets.Add(1) == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer upstream.Close()
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	assertOverride := func(want bool) {
+		t.Helper()
+		body := f.call(t, admin, "GET", "/api/admin/users", "", 200)
+		var result struct {
+			Users []struct {
+				ID               string              `json:"id"`
+				HasQuotaOverride *bool               `json:"has_quota_override"`
+				Quota            *contract.UserQuota `json:"quota"`
+			}
+		}
+		check(t, json.Unmarshal([]byte(body), &result))
+		if len(result.Users) != 2 || result.Users[1].ID != user.ID {
+			t.Fatal(body)
+		}
+		for _, u := range result.Users {
+			if u.HasQuotaOverride == nil || *u.HasQuotaOverride != (u.ID == user.ID && want) || u.Quota == nil || *u.Quota != (contract.UserQuota{}) {
+				t.Fatalf("want user override %v: %s", want, body)
+			}
+		}
+	}
+	assertOverride(false)
+	f.call(t, admin, "PUT", path, `{"daily_api_micros":0,"root_turn_api_micros":0,"requests_per_minute":0}`, 200)
+	if f.gw.quotaID != user.ID || f.gw.quota != (contract.UserQuota{}) {
+		t.Fatal("zero quota not synced")
+	}
+	assertOverride(true)
+	f.call(t, user, "DELETE", path, "", 403)
+	f.call(t, admin, "DELETE", "/api/admin/quotas/absent", "", 404)
+	f.call(t, admin, "DELETE", path, "", 502)
+	assertOverride(true)
+	if body := f.call(t, admin, "DELETE", path, "", 204); body != "" {
+		t.Fatal(body)
+	}
+	assertOverride(false)
+	f.call(t, admin, "DELETE", path, "", 204)
+	if resets.Load() != 3 {
+		t.Fatalf("got %d gateway resets, want 3", resets.Load())
+	}
 }
 
 func (f *fixture) uploadFile(t *testing.T, b browser, id, name string, data io.Reader, want int) string {

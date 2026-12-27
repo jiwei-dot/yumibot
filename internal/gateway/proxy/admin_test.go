@@ -59,6 +59,42 @@ func TestDefaultAndNetworkControl(t *testing.T) {
 	}
 }
 
+func TestResetUserQuota(t *testing.T) {
+	s, token := testServer(t)
+	h := s.Control("admin")
+	for _, id := range []string{"default", "_default"} {
+		if send(h, "DELETE", "/control/quotas/"+id, "admin", "").Code != 400 {
+			t.Fatalf("accepted reset of %s", id)
+		}
+	}
+	const path = "/control/quotas/u"
+	if send(h, "PUT", path, "admin", "{}").Code != 204 || send(h, "DELETE", path, token, "").Code != 401 {
+		t.Fatal("unexpected quota control status")
+	}
+	reserve := func(id string) error {
+		r := store.Request{ID: id, IdempotencyKey: id, Claims: contract.LeaseClaims{UserID: "u", TurnID: "turn", RootTurnID: "root"}}
+		_, err := s.db.Reserve(r, store.Account{ID: "a", Auth: contract.AuthOAuthSubscription})
+		return err
+	}
+	if err := reserve("blocked"); !errors.Is(err, store.ErrRate) {
+		t.Fatal("zero override ignored", err)
+	}
+	for range 2 {
+		if w := send(h, "DELETE", path, "admin", ""); w.Code != 204 || w.Body.Len() != 0 {
+			t.Fatal("reset failed", w.Code)
+		}
+	}
+	if err := reserve("allowed"); err != nil {
+		t.Fatal("did not inherit default", err)
+	}
+	if send(h, "PUT", "/control/quotas/default", "admin", "{}").Code != 204 {
+		t.Fatal("default quota update failed")
+	}
+	if err := reserve("blocked-again"); !errors.Is(err, store.ErrRate) {
+		t.Fatal("did not inherit changed default", err)
+	}
+}
+
 type loginPolicy struct {
 	*netguard.Guard
 	client *http.Client

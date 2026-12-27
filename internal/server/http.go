@@ -140,7 +140,8 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/admin/oauth/start", s.startOAuth)
 	admin("POST /api/admin/oauth/complete", s.completeOAuth)
 	admin("POST /api/admin/accounts/{id}/test", s.testAccount)
-	admin("PUT /api/admin/quotas/{user_id}", s.setQuota)
+	admin("PUT /api/admin/quotas/{user_id}", s.updateQuota)
+	admin("DELETE /api/admin/quotas/{user_id}", s.updateQuota)
 	admin("GET /api/admin/usage", s.usage)
 	for _, collection := range []string{"pools", "accounts"} {
 		for _, method := range []string{"GET", "POST", "PUT", "DELETE"} {

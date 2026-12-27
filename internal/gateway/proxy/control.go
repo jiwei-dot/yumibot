@@ -133,6 +133,9 @@ func (s *Server) Control(secret string) http.Handler {
 			reply(w, nil, s.db.SyncUserQuota(id, q))
 		}
 	})
+	mux.HandleFunc("DELETE /control/quotas/{user_id}", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, nil, s.db.ResetUserQuota(r.PathValue("user_id")))
+	})
 	mux.HandleFunc("POST /control/usage/query", func(w http.ResponseWriter, r *http.Request) {
 		var f contract.UsageFilter
 		if !decode(w, r, &f) {

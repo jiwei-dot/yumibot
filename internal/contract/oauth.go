@@ -16,7 +16,7 @@ func OAuthDiagnostic(code, reason string) *ProjectedError {
 	case "oauth_denied":
 		message = "Sign-in was canceled or denied by the provider."
 	case "network_unreachable":
-		message = "Gateway could not reach the provider's sign-in server. If this machine needs a proxy, configure Outbound proxy in System & Network."
+		message = "Gateway could not reach the provider's sign-in server. If this machine needs a proxy, configure Outbound proxy in Settings → Network."
 	case "missing_client_secret":
 		message = "This provider's OAuth client requires a Client Secret. Add it under Advanced or use an API key."
 	case "invalid_grant":
@@ -26,7 +26,7 @@ func OAuthDiagnostic(code, reason string) *ProjectedError {
 	case "rate_limited":
 		message = "The provider rate-limited sign-in requests. Wait a moment and try again."
 	case "upstream_blocked":
-		message = "The provider host is not in the gateway allowlist. Add it in System & Network."
+		message = "The provider host is not in the gateway allowlist. Add it in Settings → Network."
 	case "provider_rejected":
 		message = "The provider rejected the sign-in request."
 		for _, token := range []string{"invalid_request", "invalid_scope", "unauthorized_client", "unsupported_grant_type", "unsupported_response_type", "server_error", "temporarily_unavailable"} {

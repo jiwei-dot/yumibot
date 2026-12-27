@@ -33,6 +33,14 @@ func (s *Store) SyncUserQuota(user string, q contract.UserQuota) error {
 	return err
 }
 
+func (s *Store) ResetUserQuota(user string) error {
+	if user == "" || user == DefaultUser || user == "default" {
+		return ErrInvalid
+	}
+	_, err := s.db.Exec("DELETE FROM user_quotas WHERE user_id=?", user)
+	return err
+}
+
 type Request struct {
 	ID, IdempotencyKey string
 	Claims             contract.LeaseClaims

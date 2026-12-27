@@ -60,23 +60,39 @@ func decodeQuota(w http.ResponseWriter, r *http.Request) (contract.UserQuota, er
 	return *q, nil
 }
 
-func (s *Server) setQuota(w http.ResponseWriter, r *http.Request, _ store.User) error {
+func (s *Server) updateQuota(w http.ResponseWriter, r *http.Request, _ store.User) error {
 	id := r.PathValue("user_id")
-	q, err := decodeQuota(w, r)
-	if err != nil {
-		return err
+	reset := r.Method == http.MethodDelete
+	var q contract.UserQuota
+	if !reset {
+		var err error
+		q, err = decodeQuota(w, r)
+		if err != nil {
+			return err
+		}
 	}
 	s.quotaMu.Lock()
 	defer s.quotaMu.Unlock()
 	if _, err := s.db.User(r.Context(), id); err != nil {
 		return err
 	}
-	if err := s.gateway.SyncUserQuota(r.Context(), id, q); err != nil {
+	if reset {
+		if err := s.admin.call(r.Context(), http.MethodDelete, "quotas/"+url.PathEscape(id), nil, nil); err != nil {
+			return err
+		}
+	} else if err := s.gateway.SyncUserQuota(r.Context(), id, q); err != nil {
 		return errGateway
 	}
 	// Finish recording an acknowledged C1 mutation even after disconnection.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 	defer cancel()
+	if reset {
+		if err := s.db.ResetQuota(ctx, id); err != nil {
+			return err
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
 	if err := s.db.SaveQuota(ctx, id, q); err != nil {
 		return err
 	}

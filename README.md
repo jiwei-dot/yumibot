@@ -44,11 +44,11 @@ curl -fsS http://127.0.0.1:8090/ >/dev/null
 1. 本地打开 [http://127.0.0.1:8090](http://127.0.0.1:8090)。VPS 首次部署时可在自己的电脑上执行 `ssh -N -L 8090:127.0.0.1:8090 user@your-server`，再访问同一网址。
 2. **第一个注册用户自动成为管理员。** 先在本地入口完成注册，再开放团队访问。注册接口默认开放，请在入口限制可访问的用户或网络。
 3. 在 Settings 的 Providers 中配置账号池和供应商。可使用 API Key 或供应商支持的订阅授权。使用 API Key 时设置正数的单次预留额度，例如 500000 微美元等于 0.50 美元。通过 Test 检查连通性。
-4. 在 Users & Quotas 确认默认额度和个人覆盖值。在 System & Network 将已配账号的引擎放到 Auto 顺序首位。选择 Wake 检查桌面，再创建会话发送一条消息。
+4. 在 Users & Quotas 确认默认额度和个人覆盖值。在 Settings → Runtime 将已配账号的引擎放到 Auto 顺序首位。选择 Wake 检查桌面，再创建会话发送一条消息。
 
 ### 订阅授权与网络
 
-- 如果访问供应商需要代理，先在 **System & Network → Outbound proxy** 填写网关容器可达的地址和端口，例如 `http://proxy.example.com:3128`。容器中的 `127.0.0.1` 指向容器自身。网关不会自动读取宿主机代理，且需要在本地将供应商域名解析到公网地址。
+- 如果访问供应商需要代理，先在 **Settings → Network → Outbound proxy** 填写网关容器可达的地址和端口，例如 `http://proxy.example.com:3128`。容器中的 `127.0.0.1` 指向容器自身。网关不会自动读取宿主机代理，且需要在本地将供应商域名解析到公网地址。
 - 在 **Providers → Connect → Subscription** 发起浏览器授权。批准后，浏览器跳转到 `localhost` 或 `127.0.0.1` 时可能显示连接被拒绝。直接将地址栏的完整网址粘贴到原对话框，Claude 也可粘贴完整的 `code#state`。请勿分享回调网址、授权码或密钥。网络错误可在会话过期前重试，授权码失效时选择 **Start over**。
 - 可在 **Advanced** 填写配套的 Client ID 和 Client Secret，也可在网关设置 `GATEWAY_<ENGINE>_CLIENT_ID` 和 `GATEWAY_<ENGINE>_CLIENT_SECRET`（`GEMINI`、`CODEX`、`CLAUDE`、`GROK`）。环境中的密钥只用于对应的客户端和令牌端点。修改 Compose 环境后执行 `docker compose up -d gatewayd`，再重新授权。
 - Google 桌面 OAuth 客户端可能要求 Client Secret。新建 Gemini 订阅默认使用 Code Assist，需已有使用权限，必要时设置 `GATEWAY_GEMINI_PROJECT_ID`。API Key 仍使用 Gemini Developer API。原有账号保留原地址。授权后点击 **Test**，再发送一条消息确认推理可用。

@@ -42,6 +42,9 @@ func TestOAuthDiagnosticProjection(t *testing.T) {
 				if json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Error == nil || *got.Error != *want {
 					t.Fatal("diagnostic was not reconstructed")
 				}
+				if code == "network_unreachable" || code == "upstream_blocked" {
+					contains(t, got.Error.Message, true, "Settings → Network")
+				}
 			}
 		})
 	}
