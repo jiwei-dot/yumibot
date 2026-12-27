@@ -3,7 +3,7 @@ import { JSDOM } from "jsdom"
 import { createServer } from "vite"
 import { act } from "react"
 
-export async function mounted(t) {
+export async function mounted(t, aliases = {}) {
   const { window } = new JSDOM("<div id='root'></div>", { pretendToBeVisual: true, url: "https://example.org" })
   window.WebSocket = class { close() {} }
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
@@ -24,7 +24,7 @@ export async function mounted(t) {
   const { createRoot } = await import("react-dom/client")
   const root = fileURLToPath(new URL("../", import.meta.url))
   const server = await createServer({
-    root, configFile: false, resolve: { alias: { "@": root + "src" } },
+    root, configFile: false, resolve: { alias: { "@": root + "src", ...aliases } },
     server: { middlewareMode: true, hmr: false, ws: false, watch: null }, optimizeDeps: { noDiscovery: true },
   })
   t.after(() => server.close())
