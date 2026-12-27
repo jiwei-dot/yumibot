@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
 
@@ -40,10 +40,14 @@ func (m *Manager) Credential(ctx context.Context, a store.Account, rejected stri
 		c, _, err := m.db.Credential(a)
 		return c, err
 	}
-	value, _ := m.locks.LoadOrStore(a.ID, &sync.Mutex{})
-	lock := value.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
+	value, _ := m.locks.LoadOrStore(a.ID, make(chan struct{}, 1))
+	lock := value.(chan struct{})
+	select {
+	case lock <- struct{}{}:
+		defer func() { <-lock }()
+	case <-ctx.Done():
+		return store.Credential{}, ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
 		return store.Credential{}, err
 	}
@@ -55,17 +59,27 @@ func (m *Manager) Credential(ctx context.Context, a store.Account, rejected stri
 		return c, nil
 	}
 	provider := m.providers[a.Engine]
+	if p, ok := provider.(TokenEndpoint); ok && c.TokenURL != "" {
+		// The issuer and public client selected at onboarding survive restarts.
+		p.Endpoint, p.ClientID = c.TokenURL, c.ClientID
+		provider = p
+	}
 	if provider == nil || c.RefreshToken == "" {
 		return store.Credential{}, ErrRefresh
 	}
 	// Once the provider is rotating a single-use token, client cancellation
 	// must not prevent us from saving its replacement.
-	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	limit := 20 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline))
+	}
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	defer cancel()
 	next, err := provider.Refresh(refreshCtx, c.RefreshToken)
 	if err != nil || next.AccessToken == "" || (!next.ExpiresAt.IsZero() && !next.ExpiresAt.After(time.Now())) {
 		return store.Credential{}, ErrRefresh
 	}
+	next.TokenURL, next.ClientID = c.TokenURL, c.ClientID
 	if next.RefreshToken == "" {
 		next.RefreshToken = c.RefreshToken
 	}
@@ -75,40 +89,56 @@ func (m *Manager) Credential(ctx context.Context, a store.Account, rejected stri
 	return next, nil
 }
 
+type Policy interface {
+	Validate(string) error
+	Client() *http.Client
+}
+
 // TokenEndpoint implements the standard refresh grant for public clients.
 // Endpoint and ClientID come from gateway operator configuration only.
 type TokenEndpoint struct {
-	Guard              *netguard.Guard
+	Guard              Policy
 	Endpoint, ClientID string
 }
 
 func (p TokenEndpoint) Refresh(ctx context.Context, refresh string) (store.Credential, error) {
-	var empty store.Credential
-	if p.Guard.Validate(p.Endpoint) != nil {
-		return empty, ErrRefresh
-	}
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {p.ClientID}}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, p.Endpoint, strings.NewReader(form.Encode()))
+	c, _, err := p.exchange(ctx, form)
+	return c, err
+}
+
+func post(ctx context.Context, guard Policy, endpoint string, form url.Values, out any) (int, error) {
+	if guard.Validate(endpoint) != nil {
+		return 0, ErrRefresh
+	}
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return empty, ErrRefresh
+		return 0, ErrRefresh
 	}
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := p.Guard.Client().Do(r)
+	r.Header.Set("Accept", "application/json")
+	res, err := guard.Client().Do(r)
 	if err != nil {
-		return empty, ErrRefresh
+		return 0, ErrRefresh
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return empty, ErrRefresh
+	dec := json.NewDecoder(http.MaxBytesReader(nil, res.Body, 1<<20))
+	if dec.Decode(out) != nil || dec.Decode(new(any)) != io.EOF {
+		return 0, ErrRefresh
 	}
+	return res.StatusCode, nil
+}
+
+func (p TokenEndpoint) exchange(ctx context.Context, form url.Values) (store.Credential, string, error) {
 	var grant struct {
 		Access  string `json:"access_token"`
 		Refresh string `json:"refresh_token"`
 		Seconds int64  `json:"expires_in"`
+		Error   string `json:"error"`
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(nil, res.Body, 1<<20))
-	if dec.Decode(&grant) != nil || grant.Access == "" || grant.Seconds <= 0 || grant.Seconds > 365*24*3600 {
-		return empty, ErrRefresh
+	status, err := post(ctx, p.Guard, p.Endpoint, form, &grant)
+	if err != nil || status != http.StatusOK || grant.Error != "" || grant.Access == "" || grant.Seconds <= 0 || grant.Seconds > 365*24*3600 {
+		return store.Credential{}, grant.Error, ErrRefresh
 	}
-	return store.Credential{AccessToken: grant.Access, RefreshToken: grant.Refresh, ExpiresAt: time.Now().Add(time.Duration(grant.Seconds) * time.Second)}, nil
+	return store.Credential{AccessToken: grant.Access, RefreshToken: grant.Refresh, ExpiresAt: time.Now().Add(time.Duration(grant.Seconds) * time.Second)}, "", nil
 }

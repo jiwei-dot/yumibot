@@ -6,11 +6,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,14 +22,27 @@ var ErrTooLarge = errors.New("request too large")
 
 type Guard struct {
 	hosts     map[string]bool
+	network   *network
 	lookup    func(context.Context, string, string) ([]netip.Addr, error)
 	transport http.RoundTripper
 }
 
+type network struct {
+	sync.RWMutex
+	extra   map[string]bool
+	proxy   *url.URL
+	tunnels map[string]*http.Transport
+}
+
+const defaults = "api.anthropic.com,api.openai.com,api.x.ai,generativelanguage.googleapis.com,chatgpt.com"
+
 func New(hosts ...string) *Guard {
-	g := &Guard{hosts: make(map[string]bool), lookup: net.DefaultResolver.LookupNetIP}
-	for _, host := range hosts {
-		g.hosts[strings.ToLower(strings.TrimSpace(host))] = true
+	g := &Guard{network: &network{}, hosts: make(map[string]bool), lookup: net.DefaultResolver.LookupNetIP}
+	for _, host := range append(strings.Split(defaults, ","), hosts...) {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host != "" {
+			g.hosts[host] = true
+		}
 	}
 	g.transport = &http.Transport{
 		DialContext: g.dial, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second,
@@ -36,11 +52,30 @@ func New(hosts ...string) *Guard {
 	return g
 }
 
+func (g *Guard) DefaultHosts() []string {
+	return slices.Sorted(maps.Keys(g.hosts))
+}
+
+// WithHosts confines provider login hosts to the OAuth client while sharing
+// live proxy settings and operator-approved destinations with inference.
+func (g *Guard) WithHosts(hosts ...string) *Guard {
+	child := New(append(g.DefaultHosts(), hosts...)...)
+	child.network = g.network
+	child.lookup = g.lookup
+	return child
+}
+
 func (g *Guard) Client() *http.Client {
 	return &http.Client{Transport: g, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func (g *Guard) Validate(raw string) error {
+	g.network.RLock()
+	defer g.network.RUnlock()
+	return g.validate(raw)
+}
+
+func (g *Guard) validate(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.Opaque != "" || u.User != nil || strings.Contains(raw, "#") || u.RawQuery != "" || u.ForceQuery || !g.allowed(u.Hostname()) ||
 		(u.Port() != "" && u.Port() != "443") || strings.HasSuffix(u.Host, ":") {
@@ -50,7 +85,8 @@ func (g *Guard) Validate(raw string) error {
 }
 
 func (g *Guard) allowed(host string) bool {
-	if !g.hosts[strings.ToLower(host)] {
+	host = strings.ToLower(host)
+	if !g.hosts[host] && !g.network.extra[host] {
 		return false
 	}
 	ip, err := netip.ParseAddr(host)
@@ -63,6 +99,8 @@ var special = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"), netip.MustParsePrefix("2002::/16"),
 	netip.MustParsePrefix("::/96"), netip.MustParsePrefix("fec0::/10"),
+	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("2001:db8::/32"),
 }
 
 func public(ip netip.Addr) bool {
@@ -80,19 +118,17 @@ func public(ip netip.Addr) bool {
 
 func (g *Guard) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
-	if err != nil || port != "443" || !g.allowed(host) {
+	g.network.RLock()
+	allowed := g.allowed(host)
+	g.network.RUnlock()
+	if err != nil || port != "443" || !allowed {
 		return nil, ErrDestination
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	ips, err := g.lookup(ctx, "ip", host)
-	if err != nil || len(ips) == 0 {
-		return nil, ErrDestination
-	}
-	for _, ip := range ips {
-		if !public(ip) {
-			return nil, ErrDestination
-		}
+	ips, err := g.resolve(ctx, host)
+	if err != nil {
+		return nil, err
 	}
 	// Pin the validated address. Never resolve the hostname a second time.
 	var d net.Dialer
@@ -106,13 +142,37 @@ func (g *Guard) dial(ctx context.Context, network, address string) (net.Conn, er
 	return nil, err
 }
 
+func (g *Guard) resolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	ips, err := g.lookup(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil, ErrDestination
+	}
+	for _, ip := range ips {
+		if !public(ip) {
+			return nil, ErrDestination
+		}
+	}
+	return ips, nil
+}
+
 func (g *Guard) RoundTrip(r *http.Request) (*http.Response, error) {
 	u := *r.URL
 	u.RawQuery = "" // Proxy constructs the allowed query parameters itself.
-	if g.Validate(u.String()) != nil || (r.Host != "" && r.Host != u.Host) {
+	n := g.network
+	n.RLock()
+	valid := g.validate(u.String()) == nil && (r.Host == "" || r.Host == u.Host)
+	proxy := n.proxy
+	n.RUnlock()
+	if !valid {
+		if r.Body != nil {
+			r.Body.Close()
+		}
 		return nil, ErrDestination
 	}
-	return g.transport.RoundTrip(r)
+	if proxy == nil {
+		return g.transport.RoundTrip(r)
+	}
+	return g.tunnel(r, proxy)
 }
 
 func ReadBody(r *http.Request, max int64) ([]byte, error) {

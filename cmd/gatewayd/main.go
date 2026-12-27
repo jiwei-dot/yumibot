@@ -51,24 +51,26 @@ func run(ctx context.Context) error {
 	if host, _, err := net.SplitHostPort(control); err != nil || host != "127.0.0.1" {
 		return errors.New("control must bind to 127.0.0.1")
 	}
-	hosts := env("GATEWAY_UPSTREAM_HOSTS", "api.anthropic.com,api.openai.com,api.x.ai,generativelanguage.googleapis.com,chatgpt.com")
-	guard := netguard.New(strings.Split(hosts, ",")...)
-	providers := map[contract.EngineKind]oauth.Refresher{}
-	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok} {
-		prefix := "GATEWAY_" + strings.ToUpper(string(kind)) + "_"
-		if endpoint := os.Getenv(prefix + "TOKEN_URL"); endpoint != "" {
-			client := os.Getenv(prefix + "CLIENT_ID")
-			if guard.Validate(endpoint) != nil || client == "" {
-				return errors.New("invalid gateway OAuth configuration")
-			}
-			providers[kind] = oauth.TokenEndpoint{Guard: guard, Endpoint: endpoint, ClientID: client}
-		}
-	}
 	db, err := store.Open(env("GATEWAY_DB", "gateway.db"), key)
 	if err != nil {
 		return errors.New("cannot open private gateway database")
 	}
 	defer db.Close()
+	guard := netguard.New(strings.Split(os.Getenv("GATEWAY_UPSTREAM_HOSTS"), ",")...)
+	settings, err := db.Network()
+	if err != nil || guard.Configure(settings.AllowedHosts, settings.OutboundProxy, nil) != nil {
+		return errors.New("invalid gateway network settings")
+	}
+	login := oauth.LoginPolicy(guard)
+	providers := map[contract.EngineKind]oauth.Refresher{}
+	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineGemini} {
+		prefix := "GATEWAY_" + strings.ToUpper(string(kind)) + "_"
+		endpoint, client := os.Getenv(prefix+"TOKEN_URL"), os.Getenv(prefix+"CLIENT_ID")
+		if endpoint != "" && (login.Validate(endpoint) != nil || client == "") {
+			return errors.New("invalid gateway OAuth configuration")
+		}
+		providers[kind] = oauth.TokenEndpoint{Guard: login, Endpoint: endpoint, ClientID: client}
+	}
 	gateway := proxy.New(db, ledger.New(db), pool.New(db), oauth.New(db, providers), guard)
 	servers := []*http.Server{
 		{Addr: control, Handler: gateway.Control(secret), WriteTimeout: 30 * time.Second},

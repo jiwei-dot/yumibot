@@ -6,12 +6,15 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
+	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
 
@@ -93,10 +96,22 @@ func (s *Server) Control(secret string) http.Handler {
 		s.ledger.RevokeTree(v.Turn)
 		reply(w, nil, nil)
 	})
+	mux.HandleFunc("GET /control/quotas/default", func(w http.ResponseWriter, r *http.Request) {
+		q, err := s.db.DefaultQuota()
+		reply(w, q, err)
+	})
 	mux.HandleFunc("PUT /control/quotas/{user_id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("user_id")
+		switch id {
+		case store.DefaultUser:
+			http.Error(w, "reserved user", 400)
+			return
+		case "default":
+			id = store.DefaultUser
+		}
 		var q contract.UserQuota
 		if decode(w, r, &q) {
-			reply(w, nil, s.db.SyncUserQuota(r.PathValue("user_id"), q))
+			reply(w, nil, s.db.SyncUserQuota(id, q))
 		}
 	})
 	mux.HandleFunc("POST /control/usage/query", func(w http.ResponseWriter, r *http.Request) {
@@ -121,6 +136,29 @@ func (s *Server) Control(secret string) http.Handler {
 }
 
 func (s *Server) admin(mux *http.ServeMux) {
+	mux.HandleFunc("GET /control/network", s.network)
+	mux.HandleFunc("PUT /control/network", s.network)
+	mux.HandleFunc("POST /control/accounts/{id}/test", s.testAccount)
+	mux.HandleFunc("POST /control/oauth/start", func(w http.ResponseWriter, r *http.Request) {
+		var req oauth.StartRequest
+		if decode(w, r, &req) {
+			v, err := s.flows.Start(r.Context(), req)
+			reply(w, v, err)
+		}
+	})
+	mux.HandleFunc("POST /control/oauth/complete", func(w http.ResponseWriter, r *http.Request) {
+		var req oauth.CompleteRequest
+		if decode(w, r, &req) {
+			v, err := s.flows.Complete(r.Context(), req)
+			if errors.Is(err, oauth.ErrPending) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				json.NewEncoder(w).Encode(v)
+				return
+			}
+			reply(w, v, err)
+		}
+	})
 	putPool := func(w http.ResponseWriter, r *http.Request) {
 		var p store.Pool
 		if !decode(w, r, &p) {
@@ -166,4 +204,44 @@ func (s *Server) admin(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /control/accounts/{id}", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, nil, s.db.DeleteAccount(r.PathValue("id")))
 	})
+}
+
+func (s *Server) network(w http.ResponseWriter, r *http.Request) {
+	g, ok := s.guard.(*netguard.Guard)
+	if !ok {
+		http.Error(w, "network settings unavailable", 503)
+		return
+	}
+	v := store.NetworkSettings{AllowedHosts: []string{}}
+	if r.Method == http.MethodPut && !decode(w, r, &v) {
+		return
+	}
+	s.networkMu.Lock()
+	defer s.networkMu.Unlock()
+	if r.Method == http.MethodPut {
+		if v.AllowedHosts == nil {
+			v.AllowedHosts = []string{}
+		}
+		for i, host := range v.AllowedHosts {
+			v.AllowedHosts[i] = strings.ToLower(strings.TrimSpace(host))
+		}
+		err := g.Configure(v.AllowedHosts, v.OutboundProxy, func() error { return s.db.PutNetwork(v) })
+		reply(w, nil, err)
+		return
+	}
+	v, err := s.db.Network()
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	u, err := url.Parse(v.OutboundProxy)
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	v.OutboundProxy = u.Redacted()
+	reply(w, struct {
+		store.NetworkSettings
+		Defaults []string `json:"default_hosts"`
+	}{v, g.DefaultHosts()}, nil)
 }

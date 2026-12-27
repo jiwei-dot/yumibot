@@ -91,6 +91,7 @@ func (s *Store) initialize() error {
 
 const schema = `
 CREATE TABLE IF NOT EXISTS key_check(value BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS gateway_settings(name TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS account_pools(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts(
  id TEXT PRIMARY KEY, pool_id TEXT NOT NULL REFERENCES account_pools(id),
@@ -101,6 +102,7 @@ CREATE TABLE IF NOT EXISTS accounts(
 CREATE TABLE IF NOT EXISTS user_quotas(
  user_id TEXT PRIMARY KEY, daily INTEGER NOT NULL, root_limit INTEGER NOT NULL, rpm INTEGER NOT NULL
 );
+INSERT INTO user_quotas VALUES('_default',20000000,5000000,60) ON CONFLICT(user_id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS model_requests(
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, turn_id TEXT NOT NULL,
  root_turn_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, reserved_cost INTEGER NOT NULL,

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/jiwei/agent-sandbox/internal/contract"
@@ -29,16 +30,18 @@ type UpstreamPolicy interface {
 }
 
 type Server struct {
-	db     *store.Store
-	ledger *ledger.Ledger
-	pool   *pool.Scheduler
-	oauth  *oauth.Manager
-	guard  UpstreamPolicy
-	client *http.Client
+	db        *store.Store
+	ledger    *ledger.Ledger
+	pool      *pool.Scheduler
+	oauth     *oauth.Manager
+	guard     UpstreamPolicy
+	client    *http.Client
+	networkMu sync.Mutex
+	flows     *oauth.FlowManager
 }
 
 func New(db *store.Store, l *ledger.Ledger, p *pool.Scheduler, o *oauth.Manager, g UpstreamPolicy) *Server {
-	return &Server{db: db, ledger: l, pool: p, oauth: o, guard: g, client: g.Client()}
+	return &Server{db: db, ledger: l, pool: p, oauth: o, guard: g, client: g.Client(), flows: oauth.NewFlowManager(db, g)}
 }
 
 // A sandbox has inference authority only. In particular it must not gain
@@ -239,15 +242,11 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 }
 
 func upstream(ctx context.Context, call inference, a store.Account, c store.Credential) (*http.Request, error) {
-	base := strings.TrimRight(a.BaseURL, "/")
-	path := call.path
-	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
-		path = strings.TrimPrefix(path, "/v1")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(call.body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL(a, call.path), bytes.NewReader(call.body))
 	if err != nil {
 		return nil, err
 	}
+	applyCredential(req, a, c)
 	// Rebuild headers from scratch. Never relay sandbox auth, cookies,
 	// forwarding metadata, alternate upstream hosts or user query credentials.
 	req.Header.Set("Content-Type", "application/json")
@@ -267,6 +266,21 @@ func upstream(ctx context.Context, call inference, a store.Account, c store.Cred
 	if a.Engine == contract.EngineGemini && call.r.URL.Query().Get("alt") == "sse" {
 		req.URL.RawQuery = "alt=sse"
 	}
+	return req, nil
+}
+
+func upstreamURL(a store.Account, path string) string {
+	base := strings.TrimRight(a.BaseURL, "/")
+	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	if base == "https://chatgpt.com/backend-api/codex" {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	return base + path
+}
+
+func applyCredential(req *http.Request, a store.Account, c store.Credential) {
 	switch {
 	case a.Auth == contract.AuthOAuthSubscription:
 		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
@@ -277,5 +291,4 @@ func upstream(ctx context.Context, call inference, a store.Account, c store.Cred
 	default:
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
-	return req, nil
 }

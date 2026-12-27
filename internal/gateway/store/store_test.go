@@ -101,3 +101,77 @@ func TestCredentialHygiene(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDefaultQuotaAndNetworkPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	open := func() *Store {
+		s, err := Open(path, make([]byte, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	s := open()
+	want := contract.UserQuota{DailyAPIMicros: 20_000_000, RootTurnAPIMicros: 5_000_000, RequestsPerMinute: 60}
+	if got, err := s.DefaultQuota(); err != nil || got != want {
+		t.Fatal(got, err)
+	}
+	reserve := func(user, id string) error {
+		r := Request{ID: id, IdempotencyKey: id, Claims: contract.LeaseClaims{UserID: user, TurnID: "turn", RootTurnID: "root"}}
+		_, err := s.Reserve(r, Account{ID: "api", Auth: contract.AuthAPIKey, Metadata: Metadata{ReserveMicros: 5_000_000}})
+		return err
+	}
+	if err := reserve("a", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserve("a", "2"); !errors.Is(err, ErrQuota) {
+		t.Fatal(err)
+	}
+	if err := reserve("b", "3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncUserQuota("c", contract.UserQuota{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserve("c", "4"); !errors.Is(err, ErrRate) {
+		t.Fatal("zero override ignored", err)
+	}
+	want.RequestsPerMinute = 1
+	if err := s.SyncUserQuota(DefaultUser, want); err != nil {
+		t.Fatal(err)
+	}
+	v := NetworkSettings{OutboundProxy: "https://user:private-value@proxy.example:8080", AllowedHosts: []string{"extra.example"}}
+	if err := s.PutNetwork(v); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{path, path + "-wal"} {
+		data, err := os.ReadFile(name)
+		if err != nil || bytes.Contains(data, []byte("private-value")) {
+			t.Fatal("proxy credential at rest", err)
+		}
+	}
+	s.Close()
+	s = open()
+	if got, err := s.DefaultQuota(); err != nil || got != want {
+		t.Fatal(got, err)
+	}
+	if got, err := s.Network(); err != nil || got.OutboundProxy != v.OutboundProxy || len(got.AllowedHosts) != 1 || got.AllowedHosts[0] != v.AllowedHosts[0] {
+		t.Fatal("settings lost", err)
+	}
+	if _, err := s.db.Exec("DELETE FROM user_quotas WHERE user_id=?", DefaultUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserve("d", "5"); err == nil {
+		t.Fatal("missing default failed open")
+	}
+	if err := reserve("c", "6"); !errors.Is(err, ErrRate) {
+		t.Fatal("explicit quota lost", err)
+	}
+	if _, err := s.db.Exec("UPDATE gateway_settings SET value='corrupt'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Network(); err == nil {
+		t.Fatal("corrupt settings silently disabled proxy")
+	}
+}

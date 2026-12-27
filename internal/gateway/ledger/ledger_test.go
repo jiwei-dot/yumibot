@@ -150,9 +150,6 @@ func TestReleaseAndBreaker(t *testing.T) {
 	tok := issue(t, l, "root", "", "root")
 	a := store.Account{ID: "api-account", Auth: contract.AuthAPIKey, Metadata: store.Metadata{ReserveMicros: 10}}
 	r := request("one", "root")
-	if _, err = l.Reserve(r, a); err == nil {
-		t.Fatal("missing quota accepted")
-	}
 	if err = db.SyncUserQuota("u", contract.UserQuota{DailyAPIMicros: 10, RootTurnAPIMicros: 10, RequestsPerMinute: 2}); err != nil {
 		t.Fatal(err)
 	}

@@ -16,6 +16,14 @@ var (
 	ErrOverrun   = errors.New("provider charge exceeded configured reservation")
 )
 
+const DefaultUser = "_default"
+
+func (s *Store) DefaultQuota() (contract.UserQuota, error) {
+	var q contract.UserQuota
+	err := s.db.QueryRow("SELECT daily,root_limit,rpm FROM user_quotas WHERE user_id=?", DefaultUser).Scan(&q.DailyAPIMicros, &q.RootTurnAPIMicros, &q.RequestsPerMinute)
+	return q, err
+}
+
 func (s *Store) SyncUserQuota(user string, q contract.UserQuota) error {
 	if user == "" || q.DailyAPIMicros < 0 || q.RootTurnAPIMicros < 0 || q.RequestsPerMinute < 0 {
 		return ErrInvalid
@@ -52,10 +60,11 @@ func (s *Store) Reserve(r Request, a Account) (Attempt, error) {
 	defer tx.Rollback()
 	c := r.Claims
 	var q contract.UserQuota
-	if err = tx.QueryRow("SELECT daily,root_limit,rpm FROM user_quotas WHERE user_id=?", c.UserID).Scan(&q.DailyAPIMicros, &q.RootTurnAPIMicros, &q.RequestsPerMinute); err != nil {
+	if err = tx.QueryRow(`SELECT daily,root_limit,rpm FROM user_quotas
+ WHERE user_id IN (?,?) ORDER BY user_id=? DESC LIMIT 1`, c.UserID, DefaultUser, c.UserID).Scan(&q.DailyAPIMicros, &q.RootTurnAPIMicros, &q.RequestsPerMinute); err != nil {
 		return empty, err
 	}
-	if r.ID == "" || r.IdempotencyKey == "" || c.TurnID == "" || c.RootTurnID == "" {
+	if c.UserID == "" || c.UserID == DefaultUser || r.ID == "" || r.IdempotencyKey == "" || c.TurnID == "" || c.RootTurnID == "" {
 		return empty, ErrInvalid
 	}
 	var existing string

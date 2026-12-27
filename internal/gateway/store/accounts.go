@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -17,9 +18,10 @@ type Pool struct {
 
 // Metadata is intentionally typed. Never accept arbitrary secret-bearing JSON.
 type Metadata struct {
-	ReserveMicros          int64 `json:"reserve_micros,omitempty"`
-	InputMicrosPerMillion  int64 `json:"input_micros_per_million,omitempty"`
-	OutputMicrosPerMillion int64 `json:"output_micros_per_million,omitempty"`
+	Label                  string `json:"label,omitempty"`
+	ReserveMicros          int64  `json:"reserve_micros,omitempty"`
+	InputMicrosPerMillion  int64  `json:"input_micros_per_million,omitempty"`
+	OutputMicrosPerMillion int64  `json:"output_micros_per_million,omitempty"`
 }
 
 type Account struct {
@@ -42,6 +44,8 @@ const (
 )
 
 type Credential struct {
+	TokenURL     string    `json:"token_url,omitempty"`
+	ClientID     string    `json:"client_id,omitempty"`
 	APIKey       string    `json:"api_key,omitempty"`
 	AccessToken  string    `json:"access_token,omitempty"`
 	RefreshToken string    `json:"refresh_token,omitempty"`
@@ -169,36 +173,51 @@ func (s *Store) PutAccount(a Account, c *Credential) error {
 	return err
 }
 
+const accountSelect = `SELECT id,pool_id,engine_family,auth_kind,priority,base_url,metadata_json,status,cooldown_until,updated_at FROM accounts`
+
+func scanAccount(row interface{ Scan(...any) error }) (Account, error) {
+	var a Account
+	var m string
+	var until, updated int64
+	if err := row.Scan(&a.ID, &a.PoolID, &a.Engine, &a.Auth, &a.Priority, &a.BaseURL, &m, &a.Status, &until, &updated); err != nil {
+		return Account{}, err
+	}
+	if err := json.Unmarshal([]byte(m), &a.Metadata); err != nil {
+		return Account{}, ErrInvalid
+	}
+	if until != 0 {
+		a.CooldownUntil = time.UnixMilli(until).UTC()
+	}
+	a.UpdatedAt = time.Unix(0, updated).UTC()
+	return a, nil
+}
+
+func (s *Store) Account(id string) (Account, error) {
+	return scanAccount(s.db.QueryRow(accountSelect+" WHERE id=?", id))
+}
+
 func (s *Store) Accounts(engine contract.EngineKind) ([]Account, error) {
-	rows, err := s.db.Query(`SELECT id,pool_id,engine_family,auth_kind,priority,base_url,metadata_json,status,cooldown_until,updated_at
- FROM accounts WHERE ?='' OR engine_family=? ORDER BY priority DESC,id`, engine, engine)
+	rows, err := s.db.Query(accountSelect+` WHERE ?='' OR engine_family=? ORDER BY priority DESC,id`, engine, engine)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []Account{}
 	for rows.Next() {
-		var a Account
-		var m string
-		var until, updated int64
-		if err = rows.Scan(&a.ID, &a.PoolID, &a.Engine, &a.Auth, &a.Priority, &a.BaseURL, &m, &a.Status, &until, &updated); err != nil {
+		a, err := scanAccount(rows)
+		if err != nil {
 			return nil, err
 		}
-		if err = json.Unmarshal([]byte(m), &a.Metadata); err != nil {
-			return nil, ErrInvalid
-		}
-		if until != 0 {
-			a.CooldownUntil = time.UnixMilli(until).UTC()
-		}
-		a.UpdatedAt = time.Unix(0, updated).UTC()
 		out = append(out, a)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) Credential(a Account) (Credential, []byte, error) {
+	// Scheduling supplies only healthy accounts. A C1 probe can inspect an
+	// unhealthy account without enabling it. Reject stale status snapshots.
 	var enc []byte
-	err := s.db.QueryRow("SELECT credential_enc FROM accounts WHERE id=? AND status=?", a.ID, Healthy).Scan(&enc)
+	err := s.db.QueryRow("SELECT credential_enc FROM accounts WHERE id=? AND status=?", a.ID, cmp.Or(a.Status, Healthy)).Scan(&enc)
 	if err != nil {
 		return Credential{}, nil, err
 	}
@@ -227,4 +246,9 @@ func (s *Store) Cooldown(id string, until time.Time) error {
 func (s *Store) MarkUnhealthy(id string) error {
 	_, err := s.db.Exec("UPDATE accounts SET status=?,updated_at=? WHERE id=? AND status=?", Unhealthy, time.Now().UnixNano(), id, Healthy)
 	return err
+}
+
+func (s *Store) CheckPool(id string) error {
+	var found string
+	return s.db.QueryRow("SELECT id FROM account_pools WHERE id=?", id).Scan(&found)
 }

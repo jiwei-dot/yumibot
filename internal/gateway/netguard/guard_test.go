@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -64,4 +65,75 @@ func TestRedirectAndLimit(t *testing.T) {
 			t.Fatalf("body limit: %v", err)
 		}
 	}
+}
+
+func TestProxyTunnelPinsPublicIP(t *testing.T) {
+	g := New()
+	g.SetExtraHosts([]string{"up.example"})
+	proxyCalls := make(chan string, 5)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCalls <- r.Method + " " + r.Host
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	for _, raw := range []string{"http://proxy.example", "ftp://proxy.example:21", "http://:88", "https://proxy.example:65536", "socks5://proxy.example:0", "https://proxy.example:443/x", "http://proxy.example:80?x=y", "http://proxy.example:80#bad"} {
+		if g.SetOutboundProxy(raw) == nil {
+			t.Error("accepted", raw)
+		}
+	}
+	for _, raw := range []string{"https://proxy.example:443", "socks5://127.0.0.1:1080", server.URL} {
+		if err := g.SetOutboundProxy(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, host := range []string{"*.example", "bad path", "10.1.1.1", "localhost", "a..b", "example.com:8080", "http://host.example"} {
+		if g.Configure([]string{host}, "", nil) == nil {
+			t.Fatal("accepted", host)
+		}
+	}
+	g.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("10.0.0.1")}, nil
+	}
+	for _, raw := range []string{"https://up.example", "http://up.example", "https://evil.example", "https://127.0.0.1"} {
+		if _, err := g.Client().Get(raw); !errors.Is(err, ErrDestination) {
+			t.Fatal(raw, err)
+		}
+	}
+	if len(proxyCalls) != 0 {
+		t.Fatal("invalid host reached proxy")
+	}
+	g.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+	}
+	if _, err := g.Client().Get("https://up.example"); err == nil || len(proxyCalls) != 1 || <-proxyCalls != "CONNECT 8.8.8.8:443" {
+		t.Fatal("CONNECT did not pin IP", err)
+	}
+	if err := g.SetOutboundProxy(""); err != nil {
+		t.Fatal(err)
+	}
+	if g.network.proxy != nil {
+		t.Fatal("proxy still enabled")
+	}
+}
+
+func TestNetworkUpdatesConcurrent(t *testing.T) {
+	g := New()
+	auth := g.WithHosts("auth.example")
+	if g.Validate("https://auth.example") == nil || auth.Validate("https://auth.example") != nil {
+		t.Fatal("login policy leaked")
+	}
+	g.lookup = func(context.Context, string, string) ([]netip.Addr, error) { return nil, ErrDestination }
+	g.transport = transportFunc(func(r *http.Request) (*http.Response, error) { return nil, ErrDestination })
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() {
+			g.SetExtraHosts([]string{"up.example"})
+			g.SetOutboundProxy("http://127.0.0.1:8118")
+			g.Client().Get("https://up.example")
+			g.SetExtraHosts(nil)
+			auth.Validate("https://up.example")
+			g.SetOutboundProxy("")
+		})
+	}
+	wg.Wait()
 }
