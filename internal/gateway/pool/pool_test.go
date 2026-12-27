@@ -96,3 +96,27 @@ func TestPriorityRotationAndCooldown(t *testing.T) {
 		}
 	}
 }
+
+func TestEligibleForHTTP(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		engine contract.EngineKind
+		auth   contract.AuthKind
+		status string
+		until  time.Time
+		want   bool
+	}{
+		{contract.EngineAntigravity, contract.AuthOAuthSubscription, store.Healthy, now, false},
+		{contract.EngineAntigravity, contract.AuthAPIKey, store.Healthy, now, true},
+		{contract.EngineClaude, contract.AuthOAuthSubscription, store.Healthy, now.Add(-time.Second), true},
+		{contract.EngineCodex, contract.AuthAPIKey, store.Unhealthy, now, false},
+		{contract.EngineGrok, contract.AuthAPIKey, "disabled", now, false},
+		{contract.EngineCodex, contract.AuthAPIKey, store.Healthy, now.Add(time.Second), false},
+		{contract.EngineGrok, "unknown", store.Healthy, now, false},
+	} {
+		a := store.Account{Engine: tc.engine, Auth: tc.auth, Status: tc.status, CooldownUntil: tc.until}
+		if Eligible(a, now) != tc.want {
+			t.Errorf("eligibility mismatch: %+v", a)
+		}
+	}
+}

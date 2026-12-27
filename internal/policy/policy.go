@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 )
 
 type Projector struct{}
@@ -23,14 +24,28 @@ func (Projector) Project(p contract.ProductPolicy, in contract.ProjectionInput) 
 var ErrModelNotAllowed = errors.New("model selection not allowed")
 
 // ValidateModelSelection returns the requested mode, defaulting to server routing.
-func ValidateModelSelection(p contract.ProductPolicy, allowedModels []string, requestedModel string) (string, error) {
-	if requestedModel == "" || requestedModel == "auto" {
+func ValidateModelSelection(p contract.ProductPolicy, catalog []modelcatalog.ProviderCatalog, model, effort string) (string, error) {
+	if model == "" || model == "auto" {
+		if effort != "" {
+			return "auto", ErrModelNotAllowed
+		}
 		return "auto", nil
 	}
-	if !p.AllowModelSelection || !slices.Contains(allowedModels, requestedModel) {
+	name, id, ok := strings.Cut(model, ":")
+	if !p.AllowModelSelection || !ok {
 		return "auto", ErrModelNotAllowed
 	}
-	return requestedModel, nil
+	for _, provider := range catalog {
+		if !provider.Available || string(provider.Engine) != name {
+			continue
+		}
+		for _, m := range provider.Models {
+			if !m.Hidden && m.ID == id && (effort == "" || slices.Contains(m.Efforts, effort)) {
+				return model, nil
+			}
+		}
+	}
+	return "auto", ErrModelNotAllowed
 }
 
 func Project(p contract.ProductPolicy, in contract.ProjectionInput) contract.ProjectedResponse {
@@ -41,7 +56,7 @@ func Project(p contract.ProductPolicy, in contract.ProjectionInput) contract.Pro
 		}
 		out.TurnID, out.Status = t.ID, t.Status
 		if p.ShowExecutionDetails {
-			out.Engine, out.Model = t.Engine, t.Model
+			out.Engine, out.Model, out.Effort = t.Engine, t.Model, t.Effort
 		}
 		for _, ev := range in.Events {
 			if ev.TurnID != t.ID {

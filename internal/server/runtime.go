@@ -98,15 +98,14 @@ func (s *Server) withAutoOrder(resolve resolver) resolver {
 		if err != nil {
 			return nil, "", err
 		}
-		healthy := s.admin.healthyEngines()
-		for _, requireHealthy := range []bool{true, false} {
-			for _, name := range cfg.AutoEngineOrder {
-				if requireHealthy && !healthy[name] {
-					continue
-				}
-				if runner, model, err := resolve("", name); err == nil {
-					return runner, model, nil
-				}
+		available := s.admin.availableEngines(context.Background())
+		for _, name := range cfg.AutoEngineOrder {
+			// Fall back to configured order only if discovery itself failed.
+			if available != nil && !slices.Contains(available, contract.EngineKind(name)) {
+				continue
+			}
+			if runner, model, err := resolve("", name); err == nil {
+				return runner, model, nil
 			}
 		}
 		return nil, "", errors.New("no configured auto engine available")

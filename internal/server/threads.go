@@ -84,6 +84,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, u store.User) err
 	var in struct {
 		Prompt string   `json:"prompt"`
 		Model  string   `json:"model"`
+		Effort string   `json:"effort,omitempty"`
 		IDs    []string `json:"attachment_ids"`
 	}
 	if err := decode(w, r, &in); err != nil {
@@ -95,13 +96,6 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, u store.User) err
 	ctx := r.Context()
 	th, err := s.db.Thread(ctx, u.ID, r.PathValue("id"))
 	if err != nil {
-		return err
-	}
-	cfg, err := s.db.Settings(ctx)
-	if err != nil {
-		return err
-	}
-	if _, err = policy.ValidateModelSelection(cfg.Policy, cfg.AllowedModels, in.Model); err != nil {
 		return err
 	}
 	var prompt strings.Builder
@@ -118,7 +112,8 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, u store.User) err
 	if err != nil {
 		return err
 	}
-	turn, err := s.turns.StartRootTurn(ctx, control.RootRequest{UserID: u.ID, ThreadID: th.ID, SandboxID: info.ID, Model: in.Model, Prompt: prompt.String()})
+	// StartRootTurn validates the current selection before acquiring the sandbox.
+	turn, err := s.turns.StartRootTurn(ctx, control.RootRequest{UserID: u.ID, ThreadID: th.ID, SandboxID: info.ID, Model: in.Model, Effort: in.Effort, Prompt: prompt.String()})
 	if err != nil {
 		return err
 	}

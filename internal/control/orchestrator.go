@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 	"github.com/jiwei/agent-sandbox/internal/policy"
 )
 
@@ -23,7 +24,8 @@ type Config struct {
 	Store                   TurnStore
 	Gateway                 contract.GatewayControlClient
 	Policy                  func() contract.ProductPolicy
-	AllowedModels           []string
+	AllowedModels           []string // Optional operator restrictions for server catalog composition.
+	ModelCatalog            func(context.Context) ([]modelcatalog.ProviderCatalog, error)
 	GatewayURL, DelegateURL string
 	LeaseTTLSeconds         int64
 	// Acquire holds sandbox activity and returns its authenticated runner and release function.
@@ -52,6 +54,7 @@ func NewOrchestrator(cfg Config) *Orchestrator {
 type RootRequest struct {
 	UserID, SandboxID, ThreadID string
 	Prompt, Model               string
+	Effort                      string `json:"effort,omitempty"`
 }
 
 var (
@@ -78,12 +81,26 @@ type task struct {
 	leaseToken string // scrub opaque bearer echoes before persistence
 }
 
+// Re-read the catalog after Acquire too: provisioning, visibility and policy
+// can all change while a sandbox is starting.
+func (o *Orchestrator) validateSelection(ctx context.Context, p contract.ProductPolicy, model, effort string) (string, error) {
+	var catalog []modelcatalog.ProviderCatalog
+	if p.AllowModelSelection && model != "" && model != "auto" && o.cfg.ModelCatalog != nil {
+		var err error
+		catalog, err = o.cfg.ModelCatalog(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
+	return policy.ValidateModelSelection(p, catalog, model, effort)
+}
+
 // StartRootTurn returns after C2 accepts the run. The run outlives the request.
 func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (contract.Turn, error) {
 	if req.UserID == "" || req.SandboxID == "" || req.ThreadID == "" || strings.TrimSpace(req.Prompt) == "" {
 		return contract.Turn{}, ErrInvalidRequest
 	}
-	mode, err := policy.ValidateModelSelection(o.cfg.Policy(), o.cfg.AllowedModels, req.Model)
+	mode, err := o.validateSelection(ctx, o.cfg.Policy(), req.Model, req.Effort)
 	if err != nil {
 		return contract.Turn{}, err
 	}
@@ -95,7 +112,7 @@ func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (cont
 	t := &task{
 		turn: contract.Turn{
 			ID: id, RootTurnID: id, UserID: req.UserID, SandboxID: req.SandboxID,
-			ThreadID: req.ThreadID, RequestedMode: mode,
+			ThreadID: req.ThreadID, RequestedMode: mode, Effort: req.Effort,
 		},
 		runner: runner, release: release, gate: &sync.RWMutex{},
 	}
@@ -135,7 +152,7 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt string, hint 
 		stop := context.AfterFunc(base, cancel)
 		defer stop()
 		ctx = launchCtx
-	} else if _, err := policy.ValidateModelSelection(p, o.cfg.AllowedModels, t.turn.RequestedMode); err != nil {
+	} else if _, err := o.validateSelection(ctx, p, t.turn.RequestedMode, t.turn.Effort); err != nil {
 		return nil, err
 	}
 	engine, model, err := o.cfg.Resolve(hint, t.turn.RequestedMode)

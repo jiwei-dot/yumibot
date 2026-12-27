@@ -430,3 +430,37 @@ func TestAntigravityAccountsAndHTTPFallback(t *testing.T) {
 		t.Fatal("unexpected attempts or metering", usage, err)
 	}
 }
+
+func TestAvailability(t *testing.T) {
+	s, _ := testServer(t)
+	h := s.Control("admin")
+	const path = "/control/availability"
+	if w := send(h, "GET", path, "bad", ""); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	check := func(want string) {
+		t.Helper()
+		w := send(h, "GET", path, "admin", "")
+		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != want {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	slot := store.Account{ID: "slot", PoolID: "p", Engine: contract.EngineAntigravity, Auth: contract.AuthOAuthSubscription, BaseURL: oauth.CodeAssistURL}
+	if err := s.db.PutAccount(slot, &store.Credential{AntigravitySlot: slot.ID}); err != nil {
+		t.Fatal(err)
+	}
+	check(`{"engines":[]}`)
+	add(t, s, "one", contract.EngineCodex, contract.AuthAPIKey, 10)
+	add(t, s, "two", contract.EngineCodex, contract.AuthOAuthSubscription, 20)
+	add(t, s, "three", contract.EngineClaude, contract.AuthAPIKey, 5)
+	check(`{"engines":["claude","codex"]}`)
+	if err := s.db.MarkUnhealthy("one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Cooldown("two", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	check(`{"engines":["claude"]}`)
+	add(t, s, "key", contract.EngineAntigravity, contract.AuthAPIKey, 10)
+	check(`{"engines":["antigravity","claude"]}`)
+}

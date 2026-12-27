@@ -4,6 +4,7 @@ package engine
 import (
 	"errors"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
@@ -49,12 +50,17 @@ func (r *Registry) Resolve(hint contract.EngineKind, mode string) (contract.Engi
 	return nil, "", errors.New("engine unavailable")
 }
 
+var effortToken = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
 func runSpec(in contract.RunBuildInput, command string, args ...string) (contract.RunSpec, error) {
 	if strings.TrimSpace(in.Lease.Token) == "" || strings.ContainsAny(in.Lease.Token, "\r\n\x00") {
 		return contract.RunSpec{}, errors.New("invalid turn lease")
 	}
 	if !validEndpoint(in.GatewayURL) || (in.DelegateURL != "" && !validEndpoint(in.DelegateURL)) {
 		return contract.RunSpec{}, errors.New("invalid sandbox endpoint")
+	}
+	if in.Turn.Effort != "" && !effortToken.MatchString(in.Turn.Effort) {
+		return contract.RunSpec{}, errors.New("invalid effort")
 	}
 	if strings.HasPrefix(in.SessionID, "-") || strings.HasPrefix(in.Turn.Model, "-") {
 		return contract.RunSpec{}, errors.New("invalid session or model")

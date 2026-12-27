@@ -269,3 +269,37 @@ func TestResolve(t *testing.T) {
 		t.Fatal("missing hint accepted")
 	}
 }
+
+func TestEffortFlags(t *testing.T) {
+	for _, tc := range []struct {
+		engine contract.EngineRunner
+		flag   string
+	}{{Claude{}, "--effort"}, {Codex{}, "--effort"}, {Grok{}, "--reasoning-effort"}} {
+		for _, session := range []string{"", "session-id"} {
+			in := buildInput()
+			in.SessionID = session
+			in.Turn.Effort = "high"
+			spec, err := tc.engine.BuildRunSpec(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.Index(spec.Args, tc.flag)
+			if i < 0 || i+1 >= len(spec.Args) || spec.Args[i+1] != "high" || slices.Contains(spec.Args[i+1:], tc.flag) {
+				t.Fatal(spec.Args)
+			}
+			if tc.engine.Kind() == contract.EngineCodex {
+				pos := slices.Index(spec.Args, "exec")
+				if pos < 0 || pos >= i || (session != "" && (spec.Args[pos+1] != "resume" || spec.Args[len(spec.Args)-2] != session)) || spec.Args[len(spec.Args)-1] != "-" {
+					t.Fatal(spec.Args)
+				}
+			}
+		}
+	}
+	for _, bad := range []string{"--config", "hi gh", "high\n", "x\x00", "é", "a;b"} {
+		in := buildInput()
+		in.Turn.Effort = bad
+		if _, err := (Claude{}).BuildRunSpec(in); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}

@@ -104,6 +104,9 @@ func gateway(t *testing.T) (c1, c3 string) {
 	db, err := gwstore.Open(filepath.Join(t.TempDir(), "gateway.db"), make([]byte, 32))
 	check(t, err)
 	t.Cleanup(func() { db.Close() })
+	check(t, db.PutPool(gwstore.Pool{ID: "slots", Name: "ACP"}))
+	slot := gwstore.Account{ID: "private-slot", PoolID: "slots", Engine: contract.EngineAntigravity, Auth: contract.AuthOAuthSubscription, BaseURL: oauth.CodeAssistURL}
+	check(t, db.PutAccount(slot, &gwstore.Credential{AntigravitySlot: slot.ID}))
 	g := proxy.New(db, ledger.New(db), pool.New(db), oauth.New(db, nil), testProvider{netguard.New("example.com"), client})
 	return listen(t, g.Control(secret)), listen(t, g)
 }
@@ -321,6 +324,11 @@ func (b browser) upload(path string) string {
 }
 
 func TestDelegatedSalesReport(t *testing.T) {
+	t.Run("auto", func(t *testing.T) { salesReport(t, false) })
+	t.Run("explicit effort", func(t *testing.T) { salesReport(t, true) })
+}
+
+func salesReport(t *testing.T, explicit bool) {
 	c1, c3 := gateway(t)
 	gw := control.NewGatewayClient(c1, secret)
 	data := t.TempDir()
@@ -352,8 +360,8 @@ func TestDelegatedSalesReport(t *testing.T) {
 	friend := register(t, base, "friend", "user")
 	admin.json("PUT", "/api/admin/policy", `{"policy":{"allow_multi_agent":true,"show_execution_details":false}}`, 200, nil)
 	admin.json("PUT", "/api/admin/quotas/"+friend.user.ID, `{"daily_api_micros":500,"root_turn_api_micros":200,"requests_per_minute":10}`, 200, nil)
-	// Auto must skip the first registered engine when only Claude is connected.
-	admin.json("PUT", "/api/admin/runtime", `{"memory_mb":4096,"cpus":2,"idle_pause_minutes":10,"idle_stop_minutes":60,"auto_engine_order":["codex","claude","grok","antigravity"]}`, 200, nil)
+	// Auto must skip the ACP-only engine and the disconnected engine.
+	admin.json("PUT", "/api/admin/runtime", `{"memory_mb":4096,"cpus":2,"idle_pause_minutes":10,"idle_stop_minutes":60,"auto_engine_order":["antigravity","codex","claude","grok"]}`, 200, nil)
 	admin.json("PUT", "/api/admin/pools/main", `{"name":"Main"}`, 204, nil)
 	const account = `{"pool_id":"main","engine_family":"claude","base_url":"https://example.com",`
 	admin.json("PUT", "/api/admin/accounts/"+subID, account+`"auth_kind":"oauth_subscription","credential":{"access_token":"`+access+`","refresh_token":"`+refresh+`"}}`, 204, nil)
@@ -362,6 +370,17 @@ func TestDelegatedSalesReport(t *testing.T) {
 	var th struct{ Thread store.Thread }
 	friend.json("POST", "/api/threads", `{"title":"Sales"}`, 201, &th)
 	path := "/api/threads/" + th.Thread.ID
+	var selection string
+	if explicit {
+		admin.json("PUT", "/api/admin/policy", `{"policy":{"allow_model_selection":true,"allow_multi_agent":true}}`, 200, nil)
+		admin.json("PUT", "/api/admin/providers/claude/models", `{"revision":0,"hidden_models":["claude-opus-4-6"],"custom_models":[{"id":"custom"}]}`, 200, nil)
+		bootstrap := string(friend.json("GET", "/api/bootstrap", "", 200, nil))
+		if !strings.Contains(bootstrap, "claude:custom") || !strings.Contains(bootstrap, "claude:claude-sonnet-4-6") || strings.Contains(bootstrap, "claude-opus-4-6") || strings.Contains(bootstrap, "antigravity") || strings.Contains(bootstrap, "https://example.com") || strings.Contains(bootstrap, "private-slot") {
+			t.Fatal(bootstrap)
+		}
+		friend.json("POST", path+"/turns", `{"prompt":"test","model":"antigravity:gemini-2.5-pro"}`, 400, nil)
+		selection = `,"model":"claude:claude-sonnet-4-6","effort":"high"`
+	}
 	id := friend.upload(path)
 	friend.json("POST", "/internal/mcp", "{}", 404, nil)
 	ws, _, err := (&websocket.Dialer{Jar: friend.Jar}).DialContext(t.Context(), "ws"+strings.TrimPrefix(base, "http")+"/api/events", nil)
@@ -370,7 +389,7 @@ func TestDelegatedSalesReport(t *testing.T) {
 	check(t, ws.SetReadDeadline(time.Now().Add(15*time.Second)))
 	var start struct{ Turn contract.ProjectedResponse }
 	var projection bytes.Buffer
-	projection.Write(friend.json("POST", path+"/turns", fmt.Sprintf(`{"prompt":"Generate sales and delegate verification","attachment_ids":[%q]}`, id), 202, &start))
+	projection.Write(friend.json("POST", path+"/turns", fmt.Sprintf(`{"prompt":"Generate sales and delegate verification","attachment_ids":[%q]%s}`, id, selection), 202, &start))
 	root := start.Turn.TurnID
 	if root == "" {
 		t.Fatal("missing root ID")
@@ -415,7 +434,7 @@ func TestDelegatedSalesReport(t *testing.T) {
 	if privateData(projection.Bytes()) {
 		t.Fatal("credential or account ID in projection")
 	}
-	for _, hidden := range []string{child, childAnswer, "delegate_task", "account_id", `"engine"`, `"model"`} {
+	for _, hidden := range []string{child, childAnswer, "delegate_task", "account_id", `"engine"`, `"model"`, `"effort"`, "claude-sonnet-4-6"} {
 		if strings.Contains(projection.String(), hidden) {
 			t.Fatal("execution details visible to friend")
 		}
@@ -426,6 +445,14 @@ func TestDelegatedSalesReport(t *testing.T) {
 		v, ok := mock.runs.Load(turn)
 		if !ok {
 			t.Fatal("turn missing from shared runner")
+		}
+		args := v.(contract.RunSpec).Args
+		if turn == root && explicit {
+			if !slices.Contains(args, "claude-sonnet-4-6") || !slices.Contains(args, "--effort") || !slices.Contains(args, "high") || rows[0].Effort != "high" {
+				t.Fatal("lost requested effort or model")
+			}
+		} else if slices.Contains(args, "--effort") {
+			t.Fatal("unexpected effort override")
 		}
 		token := v.(contract.RunSpec).Env["ANTHROPIC_API_KEY"]
 		if _, err := gw.VerifyLease(t.Context(), token, contract.ScopeGatewayProxy); err == nil || strings.Contains(projection.String(), token) {

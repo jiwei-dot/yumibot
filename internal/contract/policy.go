@@ -51,6 +51,7 @@ type ProjectedResponse struct {
 	Status TurnStatus       `json:"status,omitempty"`
 	Engine EngineKind       `json:"engine,omitempty"`
 	Model  string           `json:"model,omitempty"`
+	Effort string           `json:"effort,omitempty"`
 	Events []ProjectedEvent `json:"events,omitempty"`
 	Error  *ProjectedError  `json:"error,omitempty"`
 }

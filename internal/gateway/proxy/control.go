@@ -158,6 +158,10 @@ func (s *Server) Control(secret string) http.Handler {
 }
 
 func (s *Server) admin(mux *http.ServeMux) {
+	mux.HandleFunc("GET /control/availability", func(w http.ResponseWriter, r *http.Request) {
+		engines, err := s.pool.AvailableEngines()
+		reply(w, map[string]any{"engines": engines}, err)
+	})
 	mux.HandleFunc("GET /control/network", s.network)
 	mux.HandleFunc("PUT /control/network", s.network)
 	mux.HandleFunc("POST /control/accounts/{id}/test", s.testAccount)

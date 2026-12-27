@@ -4,6 +4,7 @@ package pool
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,29 @@ type Scheduler struct {
 
 func New(db *store.Store) *Scheduler { return &Scheduler{db: db, next: make(map[group]uint64)} }
 
+// Eligible is the shared HTTP inference check for routing and discovery.
+// Antigravity ACP login slots have no bearer token for HTTP inference.
+func Eligible(a store.Account, now time.Time) bool {
+	return a.Status == store.Healthy && !a.CooldownUntil.After(now) &&
+		(a.Auth == contract.AuthAPIKey || (a.Auth == contract.AuthOAuthSubscription && a.Engine != contract.EngineAntigravity))
+}
+
+func (p *Scheduler) AvailableEngines() ([]contract.EngineKind, error) {
+	accounts, err := p.db.Accounts("")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	engines := []contract.EngineKind{}
+	for _, a := range accounts {
+		if Eligible(a, now) && !slices.Contains(engines, a.Engine) {
+			engines = append(engines, a.Engine)
+		}
+	}
+	slices.Sort(engines)
+	return engines, nil
+}
+
 // Next rotates within the highest eligible priority tier. A per-request
 // exclusion set also bounds retries if cooldown expires during a long request.
 func (p *Scheduler) Next(engine contract.EngineKind, exclude map[string]bool) (store.Account, error) {
@@ -38,13 +62,9 @@ func (p *Scheduler) Next(engine contract.EngineKind, exclude map[string]bool) (s
 	}
 	now := time.Now()
 	for _, kind := range []contract.AuthKind{contract.AuthOAuthSubscription, contract.AuthAPIKey} {
-		// ACP login slots have no bearer token for HTTP inference.
-		if engine == contract.EngineAntigravity && kind != contract.AuthAPIKey {
-			continue
-		}
 		var tier []store.Account
 		for _, a := range accounts {
-			if a.Auth != kind || exclude[a.ID] || a.Status != store.Healthy || a.CooldownUntil.After(now) {
+			if a.Auth != kind || exclude[a.ID] || !Eligible(a, now) {
 				continue
 			}
 			if len(tier) > 0 && a.Priority != tier[0].Priority {

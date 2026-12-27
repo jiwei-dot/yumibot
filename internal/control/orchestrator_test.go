@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 	"github.com/jiwei/agent-sandbox/internal/policy"
 )
 
@@ -191,7 +192,7 @@ type fixture struct {
 func setup(multi bool) *fixture {
 	f := &fixture{s: &memoryStore{turns: map[string]contract.Turn{}, events: map[string][]contract.TurnEvent{}, prompts: map[string]string{}}, g: &fakeGateway{}, r: &fakeRunner{started: make(chan *run, 16)}, released: make(chan bool, 8)}
 	f.multi.Store(multi)
-	f.o = NewOrchestrator(Config{Store: f.s, Gateway: f.g, Policy: func() contract.ProductPolicy { return contract.ProductPolicy{AllowMultiAgent: f.multi.Load()} }, AllowedModels: []string{"manual"}, GatewayURL: "proxy", DelegateURL: "mcp", Emit: f.s.emit,
+	f.o = NewOrchestrator(Config{Store: f.s, Gateway: f.g, Policy: func() contract.ProductPolicy { return contract.ProductPolicy{AllowMultiAgent: f.multi.Load()} }, GatewayURL: "proxy", DelegateURL: "mcp", Emit: f.s.emit,
 		Acquire: func(_ context.Context, user, sandbox string) (contract.TurnRunnerClient, func(), error) {
 			if user != "owner" || sandbox != "box" {
 				return nil, nil, errors.New("unknown sandbox")
@@ -666,4 +667,25 @@ func TestShutdownDrainsAllTrees(t *testing.T) {
 			t.Fatal("shutdown returned before terminal status was persisted")
 		}
 	}
+}
+
+func TestSelectionRecheckedAfterAcquire(t *testing.T) {
+	f := setup(false)
+	f.o.cfg.Policy = func() contract.ProductPolicy { return contract.ProductPolicy{AllowModelSelection: true} }
+	f.o.cfg.ModelCatalog = func(context.Context) ([]modelcatalog.ProviderCatalog, error) {
+		p, err := modelcatalog.Compose(contract.EngineCodex, modelcatalog.ProviderModelSettings{})
+		p.Available = f.acquired.Load() == 0
+		return []modelcatalog.ProviderCatalog{p}, err
+	}
+	req := rootRequest()
+	req.Model = "codex:gpt-5.4"
+	req.Effort = "invalid"
+	if _, err := f.o.StartRootTurn(t.Context(), req); !errors.Is(err, policy.ErrModelNotAllowed) || f.acquired.Load() != 0 {
+		t.Fatal(err)
+	}
+	req.Effort = "xhigh"
+	if _, err := f.o.StartRootTurn(t.Context(), req); !errors.Is(err, policy.ErrModelNotAllowed) || f.acquired.Load() != 1 || len(f.s.turns) != 0 {
+		t.Fatal(err)
+	}
+	receive(t, f.released)
 }

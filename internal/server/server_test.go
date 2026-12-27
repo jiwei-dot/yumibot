@@ -146,7 +146,7 @@ func setup(t *testing.T) *fixture {
 	t.Cleanup(func() { db.Close() })
 	rt := &runtimeStub{dir: t.TempDir(), runs: make(chan contract.RunSpec, 10), released: make(chan struct{})}
 	gw := &gateway{}
-	srv := New(Config{Store: db, Sandbox: rt, Control: control.Config{Gateway: gw, AllowedModels: []string{"manual", "excluded"},
+	srv := New(Config{Store: db, Sandbox: rt, Control: control.Config{Gateway: gw,
 		Acquire: func(ctx context.Context, user, box string) (contract.TurnRunnerClient, func(), error) {
 			if box != "box-"+user {
 				return nil, nil, errors.New("wrong sandbox")
@@ -414,6 +414,8 @@ func TestUploadLimitsAndSymlink(t *testing.T) {
 
 func TestPolicyMatrixRESTAndWS(t *testing.T) {
 	f := setup(t)
+	f.availability(t, "codex")
+	f.restrictions = []string{"codex:gpt-5.4"}
 	a, b := f.register(t, "admin"), f.register(t, "friend")
 	th := f.create(t, b)
 	root := contract.Turn{ID: "main", RootTurnID: "main", UserID: b.ID, ThreadID: th, SandboxID: "box", Engine: contract.EngineCodex, Model: "private-model", Status: contract.TurnRunning}
@@ -434,13 +436,13 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 	for i := range 8 {
 		t.Run(fmt.Sprintf("%03b", i), func(t *testing.T) {
 			p := contract.ProductPolicy{AllowModelSelection: i&1 != 0, ShowExecutionDetails: i&2 != 0, AllowMultiAgent: i&4 != 0}
-			settings := store.Settings{Policy: p, AllowedModels: []string{"manual"}}
+			settings := store.Settings{Policy: p, AllowedModels: []string{"codex:gpt-5.4"}}
 			data, err := json.Marshal(settings)
 			check(t, err)
 			f.call(t, a, "PUT", "/api/admin/policy", string(data), 200)
-			contains(t, f.call(t, a, "GET", "/api/admin/policy", "", 200), true, `"allowed_models":["manual"]`)
+			contains(t, f.call(t, a, "GET", "/api/admin/policy", "", 200), true, `"allowed_models":["codex:gpt-5.4"]`)
 			bootstrap := f.call(t, b, "GET", "/api/bootstrap", "", 200)
-			contains(t, bootstrap, p.AllowModelSelection, `"allowed_models":["manual"]`)
+			contains(t, bootstrap, p.AllowModelSelection, `"allowed_models":["codex:gpt-5.4"]`)
 			contains(t, bootstrap, !p.AllowModelSelection, `"allowed_models":[]`)
 			endpoint := "/api/threads/" + th
 			history := f.call(t, b, "GET", endpoint, "", 200)
@@ -475,9 +477,9 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 				contains(t, out, p.ShowExecutionDetails, "codex", "private-model", "detail-log", "child-output", "shell-progress")
 				contains(t, out, !p.ShowExecutionDetails, "Working…")
 			}
-			f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"excluded"}`, 400)
+			f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"codex:gpt-5.3-codex"}`, 400)
 			if !p.AllowModelSelection {
-				f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"manual"}`, 400)
+				f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"codex:gpt-5.4"}`, 400)
 			}
 			status := 403
 			if p.AllowMultiAgent {
@@ -491,15 +493,16 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 
 func TestOrchestratorEmitAndDelegation(t *testing.T) {
 	f := setup(t)
+	f.availability(t, "codex")
 	a := f.register(t, "a")
 	th := f.create(t, a)
-	p := `{"policy":{"show_execution_details":true,"allow_model_selection":true,"allow_multi_agent":true},"allowed_models":["manual"]}`
+	p := `{"policy":{"show_execution_details":true,"allow_model_selection":true,"allow_multi_agent":true},"allowed_models":["codex:gpt-5.4"]}`
 	f.call(t, a, "PUT", "/api/admin/policy", p, 200)
 	c := f.dial(t, a, "/api/events")
-	response := f.call(t, a, "POST", "/api/threads/"+th+"/turns", `{"prompt":"run","model":"manual"}`, 202)
+	response := f.call(t, a, "POST", "/api/threads/"+th+"/turns", `{"prompt":"run","model":"codex:gpt-5.4"}`, 202)
 	root := <-f.rt.runs
 	t.Cleanup(func() { _ = f.turns.CancelTurn(a.ID, root.TurnID) })
-	contains(t, response, true, root.TurnID, "manual")
+	contains(t, response, true, root.TurnID, "codex:gpt-5.4")
 	contains(t, readEvent(t, c), true, root.TurnID, "running")
 	contains(t, readEvent(t, c), true, "live detail")
 	delegate := func(want int) {
@@ -525,7 +528,7 @@ func TestOrchestratorEmitAndDelegation(t *testing.T) {
 	f.call(t, a, "POST", "/api/turns/"+root.TurnID+"/cancel", "", 200)
 	history := f.call(t, a, "GET", "/api/threads/"+th, "", 200)
 	contains(t, history, true, "canceled")
-	contains(t, history, false, "live detail", "manual", child.TurnID)
+	contains(t, history, false, "live detail", "codex:gpt-5.4", child.TurnID)
 }
 
 func TestVNCBinaryAndRelease(t *testing.T) {
@@ -691,40 +694,37 @@ func TestAdminRuntime(t *testing.T) {
 
 func TestAutoConnectedAccounts(t *testing.T) {
 	f := setup(t)
-	claude := accountView{Engine: contract.EngineClaude, Status: "healthy"}
-	codex := accountView{Engine: contract.EngineCodex, Status: "healthy"}
-	cooling, expired, unhealthy, disabled := claude, codex, claude, claude
-	cooling.CooldownUntil = time.Now().Add(time.Hour)
-	expired.CooldownUntil = time.Now().Add(-time.Hour)
-	unhealthy.Status, disabled.Status = "unhealthy", "disabled"
 	for _, tc := range []struct {
-		name     string
-		accounts []accountView
-		want     contract.EngineKind
+		name    string
+		engines []string
+		want    contract.EngineKind
 	}{
-		{"only Codex connected", []accountView{codex}, contract.EngineCodex},
-		{"both connected", []accountView{codex, claude}, contract.EngineClaude},
-		{"cooldown", []accountView{cooling, expired}, contract.EngineCodex},
-		{"unhealthy and disabled", []accountView{unhealthy, disabled, codex}, contract.EngineCodex},
-		{"one healthy Claude", []accountView{cooling, claude, unhealthy, codex}, contract.EngineClaude},
-		{"none eligible", []accountView{unhealthy, cooling}, contract.EngineClaude},
+		{"only Codex connected", []string{"codex"}, contract.EngineCodex},
+		{"both connected", []string{"codex", "claude"}, contract.EngineClaude},
+		{"none eligible", []string{}, ""},
 		{"gateway error", nil, contract.EngineClaude},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != "GET" || r.URL.RequestURI() != "/control/accounts" || r.Header.Get("Authorization") != "Bearer control-key" {
+				if r.Method != "GET" || r.URL.RequestURI() != "/control/availability" || r.Header.Get("Authorization") != "Bearer control-key" {
 					t.Errorf("unexpected gateway request %s %s", r.Method, r.URL)
 				}
-				if tc.accounts == nil {
+				if tc.engines == nil {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
-				reply(w, 200, tc.accounts)
+				reply(w, 200, object{"engines": tc.engines})
 			}))
 			defer upstream.Close()
 			f.admin = newAdminClient(upstream.URL, "control-key")
 			resolve := f.withAutoOrder(runners.NewRegistry().Resolve)
 			got, _, err := resolve("", "auto")
+			if tc.want == "" {
+				if err == nil || got != nil {
+					t.Fatal("selected unavailable engine")
+				}
+				return
+			}
 			check(t, err)
 			if got.Kind() != tc.want {
 				t.Fatalf("got %s, want %s", got.Kind(), tc.want)
@@ -736,7 +736,7 @@ func TestAutoConnectedAccounts(t *testing.T) {
 func TestAutoOrderChangesImmediately(t *testing.T) {
 	f := setup(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `[{"engine_family":"claude","status":"healthy"},{"engine_family":"codex","status":"healthy","cooldown_until":""}]`)
+		fmt.Fprint(w, `{"engines":["claude","codex"]}`)
 	}))
 	defer upstream.Close()
 	f.admin = newAdminClient(upstream.URL, "control-key")

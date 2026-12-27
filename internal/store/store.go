@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE INDEX IF NOT EXISTS thread_activity ON threads(user_id,updated_at);
 CREATE TABLE IF NOT EXISTS turns (
  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, user_id TEXT NOT NULL, sandbox_id TEXT NOT NULL,
- parent_turn_id TEXT, root_turn_id TEXT NOT NULL, engine TEXT NOT NULL, model TEXT NOT NULL,
+ parent_turn_id TEXT, root_turn_id TEXT NOT NULL, engine TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT '',
  requested_mode TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL,
  created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
  FOREIGN KEY(user_id,thread_id) REFERENCES threads(user_id,id) ON DELETE CASCADE,
@@ -96,7 +96,20 @@ func Open(filename string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db}, nil
+	s := &Store{db}
+	// Older databases predate per-turn effort. Serialize upgrades with writes.
+	if err := s.write(context.Background(), func(tx *sql.Tx) error {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='effort')`).Scan(&exists); err != nil || exists {
+			return err
+		}
+		_, err := tx.Exec("ALTER TABLE turns ADD COLUMN effort TEXT NOT NULL DEFAULT ''")
+		return err
+	}); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }

@@ -61,6 +61,7 @@ type Turn struct {
 	RootTurnID    string     `json:"root_turn_id"`
 	Engine        EngineKind `json:"engine"`
 	Model         string     `json:"model"`
+	Effort        string     `json:"effort,omitempty"`
 	RequestedMode string     `json:"requested_mode"`
 	Status        TurnStatus `json:"status"`
 }

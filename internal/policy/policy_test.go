@@ -9,10 +9,11 @@ import (
 	"testing"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 )
 
 func TestPolicyEnforcement(t *testing.T) {
-	turn := contract.Turn{ID: "main", RootTurnID: "main", ThreadID: "thread", UserID: "owner", Engine: contract.EngineCodex, Model: "chosen", Status: contract.TurnRunning}
+	turn := contract.Turn{ID: "main", RootTurnID: "main", ThreadID: "thread", UserID: "owner", Engine: contract.EngineCodex, Model: "chosen", Effort: "high", Status: contract.TurnRunning}
 	secret := "account-45 upstream /srv/private stack trace Bearer TOPSECRET"
 	events := []contract.TurnEvent{
 		{Kind: contract.EventStatus, Status: turn.Status, Text: secret},
@@ -31,11 +32,12 @@ func TestPolicyEnforcement(t *testing.T) {
 	for mask := range 8 {
 		p := contract.ProductPolicy{AllowModelSelection: mask&1 != 0, ShowExecutionDetails: mask&2 != 0, AllowMultiAgent: mask&4 != 0}
 		t.Run(fmt.Sprintf("model=%t/details=%t/multi=%t", p.AllowModelSelection, p.ShowExecutionDetails, p.AllowMultiAgent), func(t *testing.T) {
-			for _, requested := range []string{"", "auto", "chosen", "forbidden"} {
-				mode, err := ValidateModelSelection(p, []string{"chosen"}, requested)
-				allowed := requested == "" || requested == "auto" || (requested == "chosen" && p.AllowModelSelection)
+			catalog := []modelcatalog.ProviderCatalog{{Engine: contract.EngineCodex, Available: true, Models: []modelcatalog.ModelOption{{ID: "chosen"}}}}
+			for _, requested := range []string{"", "auto", "codex:chosen", "forbidden"} {
+				mode, err := ValidateModelSelection(p, catalog, requested, "")
+				allowed := requested == "" || requested == "auto" || (requested == "codex:chosen" && p.AllowModelSelection)
 				want := "auto"
-				if allowed && requested == "chosen" {
+				if allowed && requested == "codex:chosen" {
 					want = requested
 				}
 				if (err == nil) != allowed || mode != want {
@@ -50,7 +52,7 @@ func TestPolicyEnforcement(t *testing.T) {
 				}
 				forbidden := []string{"account-45", "upstream", "/srv", "stack trace", "TOPSECRET", "provider-id", "/workspace/private", "owner", "thread"}
 				if !p.ShowExecutionDetails {
-					forbidden = append(forbidden, "codex", "chosen", "tool started", "bash", "detail", "engine", "model")
+					forbidden = append(forbidden, "codex", "chosen", "tool started", "bash", "detail", "engine", "model", "effort", "high")
 				}
 				for _, s := range forbidden {
 					if strings.Contains(string(b), s) {
@@ -60,7 +62,7 @@ func TestPolicyEnforcement(t *testing.T) {
 			}
 			rest := Projector{}.Project(p, contract.ProjectionInput{Turn: &turn})
 			check("REST", rest)
-			if rest.TurnID != turn.ID || rest.Status != turn.Status || p.ShowExecutionDetails && (rest.Engine != turn.Engine || rest.Model != turn.Model) {
+			if rest.TurnID != turn.ID || rest.Status != turn.Status || p.ShowExecutionDetails && (rest.Engine != turn.Engine || rest.Model != turn.Model || rest.Effort != turn.Effort) {
 				t.Fatal(rest)
 			}
 			history := Project(p, contract.ProjectionInput{Turn: &turn, Events: events})

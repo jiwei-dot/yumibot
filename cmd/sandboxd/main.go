@@ -18,6 +18,7 @@ import (
 
 	"github.com/jiwei/agent-sandbox/internal/control"
 	"github.com/jiwei/agent-sandbox/internal/engine"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 	"github.com/jiwei/agent-sandbox/internal/sandbox"
 	"github.com/jiwei/agent-sandbox/internal/server"
 	"github.com/jiwei/agent-sandbox/internal/store"
@@ -78,12 +79,14 @@ func run(ctx context.Context) error {
 	})
 	registry := engine.NewRegistry()
 	var catalog []string
-	for mode := range strings.SplitSeq(env("ALLOWED_MODELS", "claude,codex,grok,antigravity"), ",") {
-		mode = strings.TrimSpace(mode)
-		if _, _, err := registry.Resolve("", mode); mode == "" || err != nil {
-			return fmt.Errorf("invalid ALLOWED_MODELS entry %q", mode)
+	if allowed := os.Getenv("ALLOWED_MODELS"); allowed != "" {
+		for mode := range strings.SplitSeq(allowed, ",") {
+			mode = strings.TrimSpace(mode)
+			if !modelcatalog.ValidRestriction(mode) {
+				return fmt.Errorf("invalid ALLOWED_MODELS entry %q", mode)
+			}
+			catalog = append(catalog, mode)
 		}
-		catalog = append(catalog, mode)
 	}
 	var static fs.FS
 	dist := env("STATIC_DIR", "web/dist")

@@ -22,6 +22,9 @@ func (Grok) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 		spec.Env[prefix+"_BASE_URL"] = strings.TrimRight(in.GatewayURL, "/") + "/xai/v1"
 		spec.Env[prefix+"_API_KEY"] = in.Lease.Token
 	}
+	if in.Turn.Effort != "" {
+		spec.Args = append(spec.Args, "--reasoning-effort", in.Turn.Effort)
+	}
 	if in.Turn.Model != "" {
 		spec.Args = append(spec.Args, "-m", in.Turn.Model)
 	}

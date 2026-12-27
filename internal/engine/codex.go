@@ -35,6 +35,9 @@ func (Codex) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 	} else {
 		spec.Args = append(spec.Args, "resume", "--json", "--dangerously-bypass-approvals-and-sandbox")
 	}
+	if in.Turn.Effort != "" {
+		spec.Args = append(spec.Args, "--effort", in.Turn.Effort)
+	}
 	if in.Turn.Model != "" {
 		spec.Args = append(spec.Args, "-m", in.Turn.Model)
 	}

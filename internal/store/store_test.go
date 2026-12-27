@@ -16,6 +16,7 @@ import (
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/control"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 )
 
 func must(t *testing.T, err error) {
@@ -225,7 +226,7 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	a, b := user(t, s, "alice"), user(t, s, "bob")
 	th, err := s.CreateThread(ctx, a.ID, "hi")
 	must(t, err)
-	root := contract.Turn{ID: "r", RootTurnID: "r", UserID: a.ID, ThreadID: th.ID, SandboxID: "box", Engine: contract.EngineCodex, Status: contract.TurnRunning}
+	root := contract.Turn{ID: "r", RootTurnID: "r", UserID: a.ID, ThreadID: th.ID, SandboxID: "box", Engine: contract.EngineCodex, Effort: "xhigh", Status: contract.TurnRunning}
 	must(t, s.CreateTurn(ctx, root, "hello"))
 	child := root
 	child.ID, child.ParentTurnID = "c", "r"
@@ -248,12 +249,12 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	}
 	record, err := s.Turn(ctx, a.ID, th.ID, "r")
 	must(t, err)
-	if record.Status != contract.TurnSucceeded || len(record.Events) != 4 || *record.Events[2].File != *f || record.Events[0].Time.IsZero() {
+	if record.Effort != "xhigh" || record.Status != contract.TurnSucceeded || len(record.Events) != 4 || *record.Events[2].File != *f || record.Events[0].Time.IsZero() {
 		t.Fatal(record)
 	}
 	input, err := s.Event(ctx, a.ID, th.ID, "r", 3)
 	must(t, err)
-	if input.Turn.Status != contract.TurnRunning || *input.Events[0].File != *f {
+	if input.Turn.Effort != "xhigh" || input.Turn.Status != contract.TurnRunning || *input.Events[0].File != *f {
 		t.Fatal(input)
 	}
 	if _, err = s.Event(ctx, b.ID, th.ID, "r", 1); !errors.Is(err, sql.ErrNoRows) {
@@ -347,6 +348,80 @@ func TestRuntimePersistence(t *testing.T) {
 	got, err = s.RuntimeSettings(ctx)
 	must(t, err)
 	if !reflect.DeepEqual(got, want) {
+		t.Fatal(got)
+	}
+}
+
+func TestProviderModelRevisions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.db")
+	first, err := Open(path)
+	must(t, err)
+	defer first.Close()
+	second, err := Open(path)
+	must(t, err)
+	defer second.Close()
+	ctx := t.Context()
+	cfg, err := first.ProviderModels(ctx, contract.EngineCodex)
+	must(t, err)
+	if cfg.Revision != 0 || cfg.CustomModels == nil || cfg.HiddenModels == nil {
+		t.Fatal(cfg)
+	}
+	cfg.Revision = 7
+	if _, err := first.SaveProviderModels(ctx, contract.EngineCodex, cfg); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	cfg.HiddenModels = []string{"gpt-5.4"}
+	cfg.CustomModels = []modelcatalog.CustomModel{{ID: "my-model", Name: "Mine"}}
+	for rev := int64(0); rev < 3; rev++ {
+		cfg.Revision = rev
+		var wg sync.WaitGroup
+		var successes atomic.Int32
+		for _, s := range []*Store{first, second} {
+			wg.Go(func() {
+				got, err := s.SaveProviderModels(ctx, contract.EngineCodex, cfg)
+				if err == nil && got.Revision == rev+1 {
+					successes.Add(1)
+				} else if !errors.Is(err, ErrConflict) {
+					t.Error(got, err)
+				}
+			})
+		}
+		wg.Wait()
+		if successes.Load() != 1 {
+			t.Fatalf("revision %d accepted %d writers", rev, successes.Load())
+		}
+	}
+	cfg.Revision = 3
+	got, err := second.ProviderModels(ctx, contract.EngineCodex)
+	must(t, err)
+	if !reflect.DeepEqual(got, cfg) {
+		t.Fatal(got)
+	}
+	other, err := second.ProviderModels(ctx, contract.EngineClaude)
+	must(t, err)
+	if other.Revision != 0 || len(other.CustomModels) != 0 {
+		t.Fatal(other)
+	}
+}
+
+func TestUpgradeTurnsWithoutEffort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "previous.db")
+	s, err := Open(path)
+	must(t, err)
+	u := user(t, s, "old")
+	th, err := s.CreateThread(t.Context(), u.ID, "before upgrade")
+	must(t, err)
+	turn := contract.Turn{ID: "root", RootTurnID: "root", UserID: u.ID, ThreadID: th.ID, Engine: contract.EngineCodex, Model: "gpt-5.4"}
+	must(t, s.CreateTurn(t.Context(), turn, "hello"))
+	_, err = s.db.Exec("ALTER TABLE turns DROP COLUMN effort")
+	must(t, err)
+	must(t, s.Close())
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	got, err := s.Turn(t.Context(), u.ID, th.ID, turn.ID)
+	must(t, err)
+	if got.Turn != turn || got.Prompt != "hello" {
 		t.Fatal(got)
 	}
 }

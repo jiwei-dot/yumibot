@@ -40,7 +40,7 @@ func under(path, dir string) bool {
 }
 
 func controlPlane(path string) bool {
-	for _, name := range []string{"control", "server", "store", "sandbox", "engine", "auth", "policy", "fsroot"} {
+	for _, name := range []string{"control", "server", "store", "sandbox", "engine", "auth", "policy", "modelcatalog", "fsroot"} {
 		if under(path, module+"internal/"+name) {
 			return true
 		}
@@ -75,7 +75,7 @@ func TestPackageDependencyMatrix(t *testing.T) {
 			case under(path, contract) && !std[dep],
 				(controlPlane(path) || under(path, sandboxd)) && under(dep, gateway),
 				(under(path, gateway) || under(path, gatewayd)) && controlPlane(dep),
-				under(path, runner) && !std[dep] && dep != contract:
+				(under(path, runner) || under(path, module+"internal/modelcatalog")) && !std[dep] && dep != contract:
 				t.Errorf("%s must not import %s", path, dep)
 			}
 		}

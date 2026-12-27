@@ -15,6 +15,7 @@ import (
 	"github.com/jiwei/agent-sandbox/internal/auth"
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/control"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 	"github.com/jiwei/agent-sandbox/internal/policy"
 	"github.com/jiwei/agent-sandbox/internal/sandbox"
 	"github.com/jiwei/agent-sandbox/internal/store"
@@ -35,7 +36,7 @@ type SandboxRuntime interface {
 type Config struct {
 	Store   *store.Store
 	Sandbox SandboxRuntime
-	// Supply Gateway, Acquire, Resolve, the supported model catalog (AllowedModels)
+	// Supply Gateway, Acquire, Resolve, optional operator model restrictions
 	// and internal URLs. New wires storage, policy, history and live delivery.
 	Control                        control.Config
 	GatewayEndpoint, GatewaySecret string
@@ -44,17 +45,17 @@ type Config struct {
 }
 
 type Server struct {
-	db        *store.Store
-	auth      *auth.Service
-	sandbox   SandboxRuntime
-	turns     *control.Orchestrator
-	gateway   contract.GatewayControlClient
-	catalog   []string
-	admin     *adminClient
-	quotaMu   sync.Mutex
-	runtimeMu sync.Mutex
-	live      subscribers
-	static    fs.FS
+	db           *store.Store
+	auth         *auth.Service
+	sandbox      SandboxRuntime
+	turns        *control.Orchestrator
+	gateway      contract.GatewayControlClient
+	restrictions []string
+	admin        *adminClient
+	quotaMu      sync.Mutex
+	runtimeMu    sync.Mutex
+	live         subscribers
+	static       fs.FS
 }
 
 func New(c Config) *Server {
@@ -63,8 +64,9 @@ func New(c Config) *Server {
 		cfg.Gateway = control.NewGatewayClient(c.GatewayEndpoint, c.GatewaySecret)
 	}
 	s := &Server{db: c.Store, auth: auth.New(c.Store, c.SecureCookies), sandbox: c.Sandbox, gateway: cfg.Gateway,
-		catalog: cfg.AllowedModels, admin: newAdminClient(c.GatewayEndpoint, c.GatewaySecret)}
+		restrictions: cfg.AllowedModels, admin: newAdminClient(c.GatewayEndpoint, c.GatewaySecret)}
 	cfg.Store, cfg.History, cfg.Policy, cfg.Emit = c.Store, c.Store.LoadHandoff, s.currentPolicy, s.Emit
+	cfg.ModelCatalog = s.effectiveCatalog
 	cfg.Resolve = s.withAutoOrder(cfg.Resolve)
 	s.turns = control.NewOrchestrator(cfg)
 	s.static = c.Static
@@ -134,6 +136,7 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/admin/users", s.users)
 	for _, method := range []string{"GET", "PUT"} {
 		admin(method+" /api/admin/runtime", s.runtime)
+		admin(method+" /api/admin/providers/{engine}/models", s.providerModels)
 		admin(method+" /api/admin/quotas/default", s.defaultQuota)
 		admin(method+" /api/admin/network", s.network)
 	}
@@ -196,9 +199,9 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 		status = 403
 	case errors.Is(err, sql.ErrNoRows):
 		status = 404
-	case errors.Is(err, store.ErrDuplicateUser):
+	case errors.Is(err, store.ErrDuplicateUser), errors.Is(err, store.ErrConflict):
 		status = 409
-	case errors.Is(err, auth.ErrInvalidRegistration), errors.Is(err, control.ErrInvalidRequest), errors.Is(err, policy.ErrModelNotAllowed):
+	case errors.Is(err, auth.ErrInvalidRegistration), errors.Is(err, control.ErrInvalidRequest), errors.Is(err, policy.ErrModelNotAllowed), errors.Is(err, modelcatalog.ErrInvalid):
 		status = 400
 	case errors.Is(err, errLarge):
 		status = 413
@@ -244,14 +247,18 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request, u store.User)
 	if err != nil {
 		return err
 	}
-	if !cfg.Policy.AllowModelSelection {
-		cfg.AllowedModels = []string{}
+	catalog := []modelcatalog.ProviderCatalog{}
+	if cfg.Policy.AllowModelSelection {
+		catalog, err = s.effectiveCatalog(r.Context())
+		if err != nil {
+			return err
+		}
 	}
 	info, err := s.sandbox.Status(r.Context(), u.ID)
 	if err != nil {
 		return err
 	}
-	reply(w, 200, object{"user": u, "policy": cfg.Policy, "allowed_models": cfg.AllowedModels, "sandbox": info})
+	reply(w, 200, object{"user": u, "policy": cfg.Policy, "model_catalog": catalog, "allowed_models": modelcatalog.Modes(catalog), "sandbox": info})
 	return nil
 }
 

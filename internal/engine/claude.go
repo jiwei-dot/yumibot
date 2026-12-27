@@ -21,6 +21,9 @@ func (Claude) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) 
 	spec.Stdin = in.Prompt
 	spec.Env["ANTHROPIC_BASE_URL"] = strings.TrimRight(in.GatewayURL, "/") + "/anthropic"
 	spec.Env["ANTHROPIC_API_KEY"] = in.Lease.Token
+	if in.Turn.Effort != "" {
+		spec.Args = append(spec.Args, "--effort", in.Turn.Effort)
+	}
 	if in.Turn.Model != "" {
 		spec.Args = append(spec.Args, "--model", in.Turn.Model)
 	}

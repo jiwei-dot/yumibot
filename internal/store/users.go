@@ -124,11 +124,14 @@ func (s *Store) Settings(ctx context.Context) (Settings, error) {
 }
 
 func (s *Store) SaveSettings(ctx context.Context, in Settings) error {
-	if in.AllowedModels == nil {
-		in.AllowedModels = []string{}
-	}
 	p, err := json.Marshal(in.Policy)
 	if err != nil {
+		return err
+	}
+	// Policy-only updates leave the compatibility list untouched.
+	if in.AllowedModels == nil {
+		_, err = s.db.ExecContext(ctx, `INSERT INTO settings(key,value_json) VALUES('policy',?)
+ ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, string(p))
 		return err
 	}
 	m, err := json.Marshal(in.AllowedModels)

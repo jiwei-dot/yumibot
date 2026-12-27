@@ -8,12 +8,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/control"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 	"github.com/jiwei/agent-sandbox/internal/policy"
 	"github.com/jiwei/agent-sandbox/internal/store"
 )
@@ -25,9 +25,10 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request, _ store.User) 
 		if err := decode(w, r, &in); err != nil {
 			return err
 		}
-		// The persisted selection is a subset of the configured engine catalog.
+		// Keep accepting the legacy list for older admin clients. Provider
+		// visibility and operator restrictions now define the picker.
 		for _, model := range in.AllowedModels {
-			if !slices.Contains(s.catalog, model) {
+			if !modelcatalog.ValidRestriction(model) {
 				return policy.ErrModelNotAllowed
 			}
 		}
@@ -166,36 +167,18 @@ type accountView struct {
 	} `json:"metadata"`
 }
 
-// Account discovery is advisory. Auto can still resolve a runner when C1 is down.
-func (c *adminClient) healthyEngines() map[string]bool {
-	if c == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+// A nil result means C1 could not be reached. An empty array means the
+// scheduler positively reported that no engines can run HTTP inference.
+func (c *adminClient) availableEngines(ctx context.Context) []contract.EngineKind {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	var accounts []struct {
-		Engine        string `json:"engine_family"`
-		Status        string `json:"status"`
-		CooldownUntil string `json:"cooldown_until"`
+	var result struct {
+		Engines []contract.EngineKind `json:"engines"`
 	}
-	if err := c.call(ctx, http.MethodGet, "accounts", nil, &accounts); err != nil {
+	if err := c.call(ctx, http.MethodGet, "availability", nil, &result); err != nil {
 		return nil
 	}
-	healthy := make(map[string]bool)
-	now := time.Now()
-	for _, a := range accounts {
-		if a.Status != "healthy" {
-			continue
-		}
-		if a.CooldownUntil != "" {
-			until, err := time.Parse(time.RFC3339, a.CooldownUntil)
-			if err != nil || until.After(now) {
-				continue
-			}
-		}
-		healthy[a.Engine] = true
-	}
-	return healthy
+	return result.Engines
 }
 
 func (s *Server) collection(name string) endpoint {
