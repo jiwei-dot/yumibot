@@ -183,7 +183,23 @@ func (f *fixture) call(t *testing.T, b browser, method, path, body string, statu
 }
 func (f *fixture) register(t *testing.T, name string) browser {
 	t.Helper()
-	w := request(t, f.public, browser{}, "POST", "/api/auth/register", fmt.Sprintf(`{"email":"%s@example.org","username":"%s","password":"test-pass"}`, name, name), 201)
+	ctx := t.Context()
+	initialized, err := f.db.HasUsers(ctx)
+	check(t, err)
+	var code string
+	if initialized {
+		users, err := f.db.Users(ctx)
+		check(t, err)
+		_, code, err = f.db.CreateInvite(ctx, users[0].ID, "", 1, nil)
+		check(t, err)
+	}
+	return f.registerWithInvite(t, name, code)
+}
+
+func (f *fixture) registerWithInvite(t *testing.T, name, code string) browser {
+	t.Helper()
+	body := fmt.Sprintf(`{"email":"%s@example.org","username":%q,"password":"test-pass","invite_code":%q}`, name, name, code)
+	w := request(t, f.public, browser{}, "POST", "/api/auth/register", body, 201)
 	var response struct{ User store.User }
 	check(t, json.Unmarshal(w.Body.Bytes(), &response))
 	return browser{response.User, w.Result().Cookies()[0]}
@@ -220,6 +236,97 @@ func contains(t *testing.T, text string, want bool, values ...string) {
 		if strings.Contains(text, value) != want {
 			t.Fatalf("contains %q = %v wanted in %s", value, want, text)
 		}
+	}
+}
+
+func TestInviteOnlyRegistration(t *testing.T) {
+	f := setup(t)
+	const invites = "/api/admin/invites"
+	const register = "/api/auth/register"
+	status := func(want bool) {
+		t.Helper()
+		got := f.call(t, browser{}, "GET", "/api/auth/status", "", 200)
+		if strings.TrimSpace(got) != fmt.Sprintf(`{"initialized":%t}`, want) {
+			t.Fatal(got)
+		}
+	}
+	status(false)
+	admin := f.register(t, "admin")
+	if admin.Role != "admin" {
+		t.Fatal(admin)
+	}
+	status(true)
+	f.call(t, browser{}, "GET", invites, "", 401)
+	if got := f.call(t, admin, "GET", invites, "", 200); strings.TrimSpace(got) != `{"invites":[]}` {
+		t.Fatal(got)
+	}
+	for _, body := range []string{"null", `{"max_uses":-1}`, `{"max_uses":1001}`, `{"expires_hours":-1}`, `{"expires_hours":8761}`, `{"label":"x\ny"}`} {
+		f.call(t, admin, "POST", invites, body, 400)
+	}
+	f.call(t, admin, "DELETE", invites+"/invalid", "", 400)
+	f.call(t, admin, "DELETE", invites+"/"+admin.ID, "", 404)
+
+	rejected := func(code string) {
+		t.Helper()
+		body := `{"email":"guest@example.org","username":"guest","password":"test-pass"`
+		if code != "" {
+			body += fmt.Sprintf(`,"invite_code":%q`, code)
+		}
+		w := request(t, f.public, browser{}, "POST", register, body+"}", 403)
+		if strings.TrimSpace(w.Body.String()) != `{"error":{"code":"invite_required","message":"Valid invite code required."}}` || len(w.Result().Cookies()) != 0 {
+			t.Fatalf("unexpected rejection: %s", w.Body.String())
+		}
+	}
+	rejected("")
+	rejected("wrong")
+	past := time.Now().Add(-time.Hour)
+	_, expired, err := f.db.CreateInvite(t.Context(), admin.ID, "", 1, &past)
+	check(t, err)
+	rejected(expired)
+
+	mint := func(body string) (store.Invite, string) {
+		t.Helper()
+		var reply struct {
+			Invite store.Invite
+			Code   string
+		}
+		got := f.call(t, admin, "POST", invites, body, 201)
+		check(t, json.Unmarshal([]byte(got), &reply))
+		if !reply.Invite.Active || reply.Invite.ID == "" || len(reply.Code) != 27 || reply.Invite.CodePrefix != reply.Code[:7] || strings.Count(got, reply.Code) != 1 {
+			t.Fatal("missing invite metadata or incorrect code disclosure")
+		}
+		return reply.Invite, reply.Code
+	}
+	single, revoked := mint("{}")
+	if single.MaxUses != 1 || single.ExpiresAt != nil {
+		t.Fatal(single)
+	}
+	f.call(t, admin, "DELETE", invites+"/"+single.ID, "", 204)
+	f.call(t, admin, "DELETE", invites+"/"+single.ID, "", 204)
+	rejected(revoked)
+
+	team, code := mint(`{"label":"team","max_uses":2,"expires_hours":24}`)
+	if team.MaxUses != 2 || team.Label != "team" || team.ExpiresAt == nil || time.Until(*team.ExpiresAt) < 23*time.Hour {
+		t.Fatal(team)
+	}
+	f.call(t, browser{}, "POST", register, fmt.Sprintf(`{"email":"admin@example.org","username":"other","password":"test-pass","invite_code":%q}`, code), 409)
+	alice := f.registerWithInvite(t, "alice", code)
+	f.call(t, alice, "GET", invites, "", 403)
+	f.call(t, alice, "POST", invites, "{}", 403)
+	f.call(t, alice, "DELETE", invites+"/"+team.ID, "", 403)
+	bob := f.registerWithInvite(t, "bob", code)
+	if alice.Role != "user" || bob.Role != "user" {
+		t.Fatal(alice.Role, bob.Role)
+	}
+	rejected(code)
+	got := f.call(t, admin, "GET", invites, "", 200)
+	contains(t, got, false, code, expired, revoked, "code_hash", `"code":`)
+	var list struct{ Invites []store.Invite }
+	check(t, json.Unmarshal([]byte(got), &list))
+	items := list.Invites
+	if len(items) != 3 || items[0].ID != team.ID || items[0].UsedCount != 2 || items[0].Active ||
+		items[1].ID != single.ID || items[1].RevokedAt == nil || items[1].Active || items[2].Active {
+		t.Fatal(items)
 	}
 }
 

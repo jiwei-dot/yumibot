@@ -2,6 +2,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"errors"
@@ -21,6 +22,7 @@ const (
 )
 
 var (
+	ErrInvalidInvite       = store.ErrInvalidInvite
 	ErrInvalidRegistration = errors.New("invalid registration")
 	ErrUnauthorized        = errors.New("invalid credentials or session")
 )
@@ -35,7 +37,11 @@ func New(db *store.Store, secureCookies bool) *Service {
 	return &Service{db: db, secure: secureCookies}
 }
 
-func (s *Service) Register(w http.ResponseWriter, r *http.Request, email, username, password string) (store.User, error) {
+func (s *Service) HasUsers(ctx context.Context) (bool, error) {
+	return s.db.HasUsers(ctx)
+}
+
+func (s *Service) Register(w http.ResponseWriter, r *http.Request, email, username, password, inviteCode string) (store.User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	username = strings.TrimSpace(username)
 	addr, err := mail.ParseAddress(email)
@@ -46,7 +52,7 @@ func (s *Service) Register(w http.ResponseWriter, r *http.Request, email, userna
 	if err != nil {
 		return store.User{}, err
 	}
-	u, err := s.db.CreateUser(r.Context(), email, username, hash)
+	u, err := s.db.CreateUserWithInvite(r.Context(), email, username, hash, inviteCode)
 	if err != nil {
 		return store.User{}, err
 	}

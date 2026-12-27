@@ -419,13 +419,13 @@ func (b browser) json(method, path, body string, status int, result any) []byte 
 	return data
 }
 
-func register(t *testing.T, base, name, role string) browser {
+func register(t *testing.T, base, name, role, inviteCode string) browser {
 	t.Helper()
 	jar, err := cookiejar.New(nil)
 	check(t, err)
 	b := browser{Client: &http.Client{Jar: jar, Timeout: 10 * time.Second}, base: base, t: t}
 	var reply struct{ User store.User }
-	b.json("POST", "/api/auth/register", fmt.Sprintf(`{"email":"%s@example.com","username":%q,"password":"test-only-password"}`, name, name), 201, &reply)
+	b.json("POST", "/api/auth/register", fmt.Sprintf(`{"email":"%s@example.com","username":%q,"password":"test-only-password","invite_code":%q}`, name, name, inviteCode), 201, &reply)
 	b.user = reply.User
 	if b.user.Role != role || b.user.ID == "" {
 		t.Fatal("unexpected user or role")
@@ -484,8 +484,10 @@ func salesReport(t *testing.T, explicit bool) {
 	c4.Start()
 	t.Cleanup(c4.Close)
 	base := listen(t, srv.Handler())
-	admin := register(t, base, "admin", "admin")
-	friend := register(t, base, "friend", "user")
+	admin := register(t, base, "admin", "admin", "")
+	var invite struct{ Code string }
+	admin.json("POST", "/api/admin/invites", `{"label":"friend"}`, 201, &invite)
+	friend := register(t, base, "friend", "user", invite.Code)
 	admin.json("PUT", "/api/admin/policy", `{"policy":{"allow_multi_agent":true,"show_execution_details":false}}`, 200, nil)
 	admin.json("PUT", "/api/admin/quotas/"+friend.user.ID, `{"daily_api_micros":500,"root_turn_api_micros":200,"requests_per_minute":10}`, 200, nil)
 	// Auto must skip the ACP-only engine and the disconnected engine.
