@@ -1,18 +1,15 @@
-import { ArrowDown, ArrowUp, Plus, X } from "lucide-react"
+import { ArrowDown, ArrowUp } from "lucide-react"
+import type { Engine } from "@/api/types"
 import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { cn } from "@/lib/utils"
 import { providerIcons } from "./ProviderIcons"
-import { providers } from "./providers"
+import type { Provider } from "./providers"
 
-// Only engines registered by the runtime are eligible for Auto.
-const supported = providers.filter(provider => provider.engine !== "antigravity")
-
-export function ProviderOrder({ order, change }: {
-  order: string[]
-  change: (order: string[]) => void
+export function ProviderOrder({ order, connected, change }: {
+  order: Provider[]
+  connected: Set<Engine>
+  change: (order: Provider[]) => void
 }) {
-  const available = supported.filter(p => !order.includes(p.engine))
-
   function move(index: number, offset: number) {
     const next = [...order]
     next.splice(index + offset, 0, ...next.splice(index, 1))
@@ -20,40 +17,26 @@ export function ProviderOrder({ order, change }: {
   }
 
   return (
-    <div className="w-72 max-w-full">
-      <ol aria-label="Auto provider order" className="space-y-1">
-        {order.map((id, index) => {
-          const provider = supported.find(p => p.engine === id)
-          const Icon = provider && providerIcons[provider.engine]
-          const name = provider?.name ?? "Unsupported provider"
-          return (
-            <li key={id} className="flex items-center gap-1">
-              <span className="me-auto flex items-center gap-2 text-sm">
-                <span className="text-xs text-muted-foreground tabular-nums">{index + 1}</span>
-                {Icon && <Icon className="size-4" />}{name}
-              </span>
-              <Button type="button" variant="ghost" size="icon-sm" aria-label={`Move ${name} up`}
-                disabled={index === 0} onClick={() => move(index, -1)}><ArrowUp /></Button>
-              <Button type="button" variant="ghost" size="icon-sm" aria-label={`Move ${name} down`}
-                disabled={index === order.length - 1} onClick={() => move(index, 1)}><ArrowDown /></Button>
-              <Button type="button" variant="ghost" size="icon-sm" aria-label={`Remove ${name}`}
-                disabled={order.length === 1} onClick={() => change(order.filter(engine => engine !== id))}><X /></Button>
-            </li>
-          )
-        })}
-      </ol>
-      {!!available.length && <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button type="button" variant="ghost" className="mt-1 text-muted-foreground">
-            <Plus /> Add provider
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start">
-          {available.map(p => <DropdownMenuItem key={p.engine} onSelect={() => change([...order, p.engine])}>
-            {p.name}
-          </DropdownMenuItem>)}
-        </DropdownMenuContent>
-      </DropdownMenu>}
-    </div>
+    <ol aria-label="Auto provider order" className="divide-y divide-border/50">
+      {order.map(({ engine, name }, index) => {
+        const Icon = providerIcons[engine]
+        const available = connected.has(engine)
+        const status = available ? "Connected" : "Not connected"
+        return (
+          <li key={engine} className="flex items-center gap-1 px-3 py-2 sm:px-4">
+            <span className="me-auto flex items-center gap-2 text-sm">
+              <span className="w-4 text-xs text-muted-foreground tabular-nums">{index + 1}</span>
+              <Icon className="size-4" />{name}
+              <span role="img" aria-label={status} title={status}
+                className={cn("size-1.5 rounded-full", available ? "bg-emerald-500" : "bg-muted-foreground/40")} />
+            </span>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label={`Move ${name} up`}
+              disabled={index === 0} onClick={() => move(index, -1)}><ArrowUp /></Button>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label={`Move ${name} down`}
+              disabled={index === order.length - 1} onClick={() => move(index, 1)}><ArrowDown /></Button>
+          </li>
+        )
+      })}
+    </ol>
   )
 }

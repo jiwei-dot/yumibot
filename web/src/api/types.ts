@@ -82,7 +82,7 @@ export interface Pool {
   name: string
 }
 
-export type Engine = "claude" | "codex" | "grok" | "antigravity" | "gemini"
+export type Engine = "claude" | "codex" | "grok" | "antigravity"
 
 export interface Account {
   id: string

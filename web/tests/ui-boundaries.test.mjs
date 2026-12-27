@@ -52,7 +52,7 @@ test("ui-boundaries: business components stay within 250 lines", () => {
 
 test("ui-boundaries: settings and admin use theme tokens and shared page primitives", () => {
   const pages = new Set(["PolicySwitches", "UserQuotas", "RuntimeSettings", "NetworkSettings", "UsageOverview",
-    "ProviderHub", "ProviderDetail", "GeneralSettings"])
+    "ProviderHub", "ProviderDetail", "AutoRoutingSection", "GeneralSettings"])
   for (const file of components.filter(path => /^src\/components\/(settings|admin)\//.test(path))) {
     const source = read(file)
     assert.doesNotMatch(source, /#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})\b|oklch\s*\(/i, file)

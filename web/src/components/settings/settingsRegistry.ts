@@ -6,10 +6,11 @@ export const tabs = [
     ["theme", "Theme", "appearance light dark system"],
   ] },
   { label: "Providers", icon: PanelsTopLeft, group: "Workspace", rows: [
-    ...providers.map(p => [p.engine, p.name, [p.subtitle, p.login?.label, "connected accounts"].join(" ")]),
-    ...providers.filter(p => p.apiUrl).flatMap(p => [
-      [`${p.engine}:key`, `${p.engine === "gemini" ? "Gemini" : p.name} API key`, "credentials"],
-      [`${p.engine}:advanced`, `${p.name} connection options`, "advanced base URL priority request reserve"],
+    ...providers.map(p => [p.engine, p.name, [p.subtitle, p.login.label, "connected accounts"].join(" ")]),
+    ["order", "Auto routing", "auto provider order default fallback priority engines"],
+    ...providers.flatMap(p => [
+      [`${p.engine}:key`, `${p.name} API key`, p.subtitle ? `${p.subtitle} API key credentials` : "credentials"],
+      [`${p.engine}:advanced`, `${p.name} connection options`, "advanced base URL request reserve"],
     ]),
     ["pools", "Account pools", "advanced add pool"],
   ] },
@@ -36,8 +37,7 @@ export const tabs = [
     ["cpus", "CPU limit", "cloud computers processors"],
     ["pause", "Pause when idle", "cloud computers minutes"],
     ["stop", "Stop when idle", "cloud computers minutes"],
-    ["order", "Auto provider order", "agent defaults engines"],
-    ["skills", "Skills folder", "advanced agent defaults directory"],
+    ["skills", "Skills folder", "advanced directory"],
   ] },
   { label: "Network", icon: Network, group: "Infrastructure", rows: [
     ["proxy", "Outbound proxy", "provider connections"],

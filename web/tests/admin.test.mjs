@@ -127,8 +127,11 @@ test("mounted settings", async t => {
   })
   const tick = (t, ms) => act(async () => t.mock.timers.tick(ms))
 
+  const runtime = { memory_mb: 2048, cpus: 2, idle_pause_minutes: 10, idle_stop_minutes: 30,
+    skills_dir: "/shared", auto_engine_order: ["claude", "codex", "grok", "antigravity"] }
+
   async function mount(t, ...responses) {
-    const sent = mockRequests(t, [{ pools: [] }, { accounts: [] }, null, ...responses])
+    const sent = mockRequests(t, [{ pools: [] }, { accounts: [] }, runtime, null, ...responses])
     const app = createRoot(container)
     t.after(async () => { await act(async () => app.unmount()) })
     await act(async () => app.render(createElement(ProviderHub)))
@@ -147,27 +150,28 @@ test("mounted settings", async t => {
       t.mock.timers.enable({ apis: ["setTimeout"] })
       await click(name)
       await click(label)
-      const pool = sent[2][2]
+      const pool = sent[3][2]
       assert.equal(pool.name, "Default")
-      assert.deepEqual(sent[2], ["POST", "/api/admin/pools", pool])
-      assert.deepEqual(sent[3], ["POST", "/api/admin/oauth/start", { pool_id: pool.id, engine_family: engine, mode: "device" }])
+      assert.deepEqual(sent[3], ["POST", "/api/admin/pools", pool])
+      assert.deepEqual(sent[4], ["POST", "/api/admin/oauth/start", { pool_id: pool.id, engine_family: engine, mode: "device" }])
       assert.equal(container.querySelector("code").textContent, device.user_code)
       assert.equal(container.querySelector("a").href, device.verification_uri)
       await tick(t, 2999)
-      assert.equal(sent.length, 4)
+      assert.equal(sent.length, 5)
       await tick(t, 1)
       assert.match(container.textContent, /Waiting for browser confirmation/)
       assert.equal(container.querySelector("[role=alert]"), null)
       await tick(t, 6999)
-      assert.equal(sent.length, 5)
+      assert.equal(sent.length, 6)
       await tick(t, 1)
       const poll = ["POST", "/api/admin/oauth/complete", { flow_id: "flow" }]
-      assert.deepEqual(sent.slice(4, 6), [poll, poll])
+      assert.deepEqual(sent.slice(5, 7), [poll, poll])
       assert.ok(container.querySelector('[aria-label="Account actions"]'))
       assert.doesNotMatch(container.textContent, /Priority |Default|OAuth|PKCE/)
       assert.ok(button(label))
+      assert.ok(container.textContent.includes(`Auto currently routes to ${name}`))
       await tick(t, 30000)
-      assert.equal(sent.length, 8)
+      assert.equal(sent.length, 9)
     })
   }
 
@@ -178,19 +182,19 @@ test("mounted settings", async t => {
       const sent = await mount(t, flow, invalid, { status: "healthy", account_id: "saved" }, { pools: [] }, { accounts: [] })
       if (engine === "antigravity") await click("Antigravity")
       await click(label)
-      assert.deepEqual(sent[3], ["POST", "/api/admin/oauth/start", { pool_id: sent[2][2].id, engine_family: engine, mode }])
+      assert.deepEqual(sent[4], ["POST", "/api/admin/oauth/start", { pool_id: sent[3][2].id, engine_family: engine, mode }])
       assert.doesNotMatch(container.textContent, /ERR_CONNECTION_REFUSED|Client ID|Client Secret/)
       assert.equal(container.querySelector("a").href, flow.authorize_url)
       const field = container.querySelector('input[placeholder="Paste the code shown after signing in"]')
       field.value = "  fixture-code#state "
       await click("Connect")
-      assert.deepEqual(sent[4], ["POST", "/api/admin/oauth/complete",
+      assert.deepEqual(sent[5], ["POST", "/api/admin/oauth/complete",
         { flow_id: "flow", code: "fixture-code#state", state: "original" }])
       assert.equal(container.querySelector("[role=alert]").textContent, "Check the code.")
       const callback_url = "https://example.org/callback?state=returned&code=a%2Bb"
       field.value = callback_url
       await click("Connect")
-      assert.deepEqual(sent[5], ["POST", "/api/admin/oauth/complete", { flow_id: "flow", callback_url }])
+      assert.deepEqual(sent[6], ["POST", "/api/admin/oauth/complete", { flow_id: "flow", callback_url }])
     })
   }
 
@@ -202,17 +206,17 @@ test("mounted settings", async t => {
     await click("Continue with ChatGPT")
     await click("Cancel")
     await tick(t, 10000)
-    assert.equal(sent.length, 4)
+    assert.equal(sent.length, 5)
     await click("Continue with ChatGPT")
     await click("Grok")
     await tick(t, 10000)
-    assert.equal(sent.length, 5)
+    assert.equal(sent.length, 6)
     await click("Sign in with Grok")
     await tick(t, 3000)
     assert.equal(container.querySelector("[role=alert]").textContent, error.message)
     assert.doesNotMatch(container.textContent, /Waiting for browser/)
     await tick(t, 30000)
-    assert.equal(sent.length, 7)
+    assert.equal(sent.length, 8)
   })
 
   await t.test("switching to API Key aborts an in-flight device request and ignores its late result", async t => {
@@ -225,26 +229,40 @@ test("mounted settings", async t => {
     const { signal } = fetch.mock.calls.at(-1).arguments[1]
     assert.equal(signal.aborted, false)
     await tick(t, 30000)
-    assert.equal(sent.length, 5)
+    assert.equal(sent.length, 6)
     await act(async () => button("API key").dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true })))
     assert.equal(signal.aborted, true)
     await act(async () => response.resolve(Response.json({ status: "healthy", account_id: "late" })))
     await tick(t, 30000)
-    assert.equal(sent.length, 5)
+    assert.equal(sent.length, 6)
     assert.ok(button("Save key"))
   })
 
-  await t.test("Gemini saves an API key with the collapsed reserve and suppresses unsafe responses", async t => {
+  await t.test("Antigravity offers Google sign-in and saves a Gemini key with the collapsed reserve", async t => {
     const sent = await mount(t, Response.json({ error: { message: "sensitive" } }, { status: 400 }))
-    await click("Gemini API")
+    const nav = container.querySelector('nav[aria-label="Providers"]')
+    const choices = nav.querySelectorAll("button")
+    assert.equal(choices.length, 4)
+    for (const [index, name] of ["Claude Code", "Codex", "Grok", "Antigravity"].entries()) {
+      assert.ok(choices[index].textContent.startsWith(name))
+    }
+    assert.doesNotMatch(nav.textContent, /Gemini API/)
+    await click("Antigravity")
+    assert.deepEqual([...container.querySelectorAll("[role=tab]")].map(tab => tab.textContent), ["Subscription", "API key"])
+    assert.ok(button("Sign in with Google"))
+    await act(async () => button("API key").dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true })))
     assert.equal(container.querySelectorAll("input[type=password]").length, 1)
     assert.equal(button("Advanced").getAttribute("aria-expanded"), "false")
     assert.ok(button("Save key").disabled)
     await input(container.querySelector("input[type=password]"), "test-key")
     await click("Save key")
-    assert.equal(sent[3][2].metadata.reserve_micros, 500000)
-    assert.equal(sent[3][2].credential.api_key, "test-key")
-    assert.equal(sent[3][2].engine_family, "gemini")
+    const [method, url, account] = sent.at(-1)
+    assert.deepEqual([method, url], ["POST", "/api/admin/accounts"])
+    assert.equal(account.metadata.reserve_micros, 500000)
+    assert.equal(account.credential.api_key, "test-key")
+    assert.equal(account.engine_family, "antigravity")
+    assert.equal(account.auth_kind, "api_key")
+    assert.equal(account.base_url, "https://generativelanguage.googleapis.com")
     assert.doesNotMatch(container.querySelector("[role=alert]").textContent, /sensitive|test-key/)
   })
   await t.test("Antigravity projects its unavailable diagnostic", async t => {
@@ -269,8 +287,6 @@ test("mounted settings", async t => {
     await input(field, query)
     await key(field, "Enter")
   }
-  const runtime = { memory_mb: 2048, cpus: 2, idle_pause_minutes: 10, idle_stop_minutes: 30,
-    skills_dir: "", auto_engine_order: ["claude", "codex", "grok"] }
   const quota = { daily_api_micros: 20e6, root_turn_api_micros: 5e6, requests_per_minute: 60 }
   const network = { outbound_proxy: "", allowed_hosts: [], default_hosts: ["api.example.com"] }
 
@@ -311,7 +327,7 @@ test("mounted settings", async t => {
   })
 
   await t.test("search focuses rows after async load and expands advanced settings", async t => {
-    const { sent } = await shell(t, network, runtime, quota, { users: [] }, { pools: [] }, { accounts: [] })
+    const { sent } = await shell(t, network, runtime, quota, { users: [] }, { pools: [] }, { accounts: [] }, runtime)
     for (const [term, label] of [["proxy", "Outbound proxy"], ["skills", "Skills folder"], ["budget", "Daily API budget"], ["pools", "Account pools"]]) {
       await search(term)
       assert.ok(document.activeElement.textContent.includes(label), label)
@@ -319,7 +335,7 @@ test("mounted settings", async t => {
       assert.equal(byName("Search settings").value, "")
     }
     assert.ok(action("Add pool"))
-    await search("priority")
+    await search("base URL")
     assert.equal(action("Advanced").getAttribute("aria-expanded"), "true")
     assert.ok(document.activeElement.querySelector('input[name="priority"]'))
     await search("Gemini API key")
@@ -328,22 +344,104 @@ test("mounted settings", async t => {
     assert.ok(sent.every(([method]) => method === "GET"))
   })
 
-  await t.test("runtime reorders, removes and adds supported providers in one transaction", async t => {
-    const { sent } = await shell(t, runtime)
-    await press(byName("Runtime"))
+  await t.test("Gemini and routing searches navigate to the matching Providers controls", async t => {
+    const inventory = [{ pools: [] }, { accounts: [] }, runtime]
+    await shell(t, ...inventory, ...inventory)
+    await search("gemini")
+    assert.equal(byName("Providers").getAttribute("aria-current"), "page")
+    assert.match(document.activeElement.textContent, /^Antigravity/)
+    assert.ok(action("Sign in with Google"))
+    await press(byName("General"))
+    for (const term of ["default", "auto", "order", "routing", "fallback", "priority"]) {
+      await search(term)
+      assert.equal(byName("Providers").getAttribute("aria-current"), "page")
+      assert.equal(document.activeElement.querySelector("h2").textContent, "Auto routing")
+    }
+    assert.match(document.activeElement.textContent, /Connect at least one provider above to enable Auto routing/)
+  })
+
+  const orderRows = () => [...byName("Auto provider order").querySelectorAll("li")]
+  const routing = () => byName("Auto provider order").closest("section").textContent
+
+  await t.test("Providers skips unhealthy accounts and saves only the reordered engines", async t => {
+    const accounts = [
+      { id: "a", engine_family: "claude", status: "unhealthy" },
+      { id: "b", engine_family: "claude", status: "disabled" },
+      { id: "c", engine_family: "codex", status: "healthy" },
+    ]
+    const { sent } = await shell(t, { pools: [] }, { accounts }, runtime)
+    await press(byName("Providers"))
+    assert.equal(action("Account pools").getAttribute("aria-expanded"), "false")
+    assert.match(routing(), /Auto currently routes to Codex/)
+    assert.deepEqual(orderRows().map(row => row.textContent), ["1Claude Code", "2Codex", "3Grok", "4Antigravity"])
+    assert.deepEqual(orderRows().map(row => row.querySelector('[role="img"]').getAttribute("aria-label")),
+      ["Not connected", "Connected", "Not connected", "Not connected"])
+    assert.ok(byName("Move Claude Code up").disabled)
+    assert.ok(byName("Move Antigravity down").disabled)
+    assert.equal(action("Apply changes"), undefined)
+    assert.equal(action("Reset"), undefined)
+    await press(byName("Move Claude Code down"))
+    assert.equal(orderRows()[0].textContent, "1Codex")
+    await press(action("Reset"))
+    assert.equal(orderRows()[0].textContent, "1Claude Code")
+    assert.equal(action("Apply changes"), undefined)
+    assert.ok(sent.every(([method]) => method === "GET"))
+    await press(byName("Move Codex up"))
+    await press(byName("Move Antigravity up"))
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
+      ...runtime, auto_engine_order: ["codex", "claude", "antigravity", "grok"],
+    }])
+    assert.equal(action("Apply changes"), undefined)
+    assert.equal(action("Reset"), undefined)
+  })
+
+  await t.test("a connected provider omitted from a legacy order becomes eligible on save", async t => {
+    const accounts = [{ id: "a", engine_family: "codex", status: "healthy" }]
+    await shell(t, { pools: [] }, { accounts }, { ...runtime, auto_engine_order: ["claude"] })
+    await press(byName("Providers"))
+    assert.match(routing(), /No connected provider is in the saved order/)
     assert.equal(action("Apply changes"), undefined)
     await press(byName("Move Codex up"))
-    await press(byName("Remove Grok"))
-    await key(action("Add provider"), "Enter")
-    assert.doesNotMatch(find("[role=menu]").textContent, /Antigravity|Claude Code|Codex/)
-    await press([...document.querySelectorAll("[role=menuitem]")].find(item => item.textContent === "Gemini API"))
+    await press(action("Apply changes"))
+    assert.match(routing(), /Auto currently routes to Codex/)
+  })
+
+  await t.test("legacy Gemini entries merge and the active route changes only after a successful save", async t => {
+    const accounts = [
+      { id: "a", engine_family: "gemini", status: "healthy", auth_kind: "api_key" },
+      { id: "b", engine_family: "codex", status: "healthy" },
+    ]
+    const legacy = { ...runtime, auto_engine_order: ["gemini", "codex", "antigravity"] }
+    const { sent } = await shell(t, { pools: [] }, { accounts }, legacy, Response.json({}, { status: 400 }))
+    await press(byName("Providers"))
+    assert.deepEqual(orderRows().map(row => row.textContent), ["1Antigravity", "2Codex", "3Claude Code", "4Grok"])
+    assert.match(routing(), /Auto currently routes to Antigravity/)
+    await press(byName("Move Codex up"))
+    assert.match(routing(), /Auto currently routes to Antigravity/)
+    await press(action("Apply changes"))
+    assert.match(find('[data-slot="settings-page"]').textContent, /Not saved/)
+    assert.match(routing(), /Auto currently routes to Antigravity/)
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
+      ...runtime, auto_engine_order: ["codex", "antigravity", "claude", "grok"],
+    }])
+    assert.match(routing(), /Auto currently routes to Codex/)
+  })
+
+  await t.test("Runtime edits cloud limits and collapsed skills without changing the saved order", async t => {
+    const custom = { ...runtime, auto_engine_order: ["grok", "codex"] }
+    const { sent } = await shell(t, custom)
+    await press(byName("Runtime"))
+    assert.equal(byName("Auto provider order"), null)
+    assert.equal(action("Apply changes"), undefined)
+    assert.equal(action("Advanced").getAttribute("aria-expanded"), "false")
+    await input(find("#memory"), "4")
     await press(action("Advanced"))
     await input(find("#skills"), "/skills")
     await press(action("Advanced"))
     await press(action("Apply changes"))
-    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
-      ...runtime, skills_dir: "/skills", auto_engine_order: ["codex", "claude", "gemini"],
-    }])
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", { ...custom, memory_mb: 4096, skills_dir: "/skills" }])
     assert.equal(action("Apply changes"), undefined)
   })
 
@@ -443,7 +541,7 @@ test("mounted settings", async t => {
   await t.test("account menu probes inline and nested edit or delete can be dismissed independently", async t => {
     const account = { id: "12345678-secret", pool_id: "p", status: "healthy", priority: 0, engine_family: "claude",
       auth_kind: "oauth_subscription", metadata: { label: "Team" }, base_url: "https://example.org" }
-    const { sent, close } = await shell(t, { pools: [{ id: "p", name: "Default" }] }, { accounts: [account] },
+    const { sent, close } = await shell(t, { pools: [{ id: "p", name: "Default" }] }, { accounts: [account] }, runtime,
       { ok: true, latency_ms: 142 }, null, { pools: [] }, { accounts: [] })
     await press(byName("Providers"))
     const page = find('[data-slot="settings-page"]')
@@ -472,15 +570,16 @@ test("mounted settings", async t => {
     assert.equal(document.querySelectorAll('[role="dialog"]').length, 1)
     assert.equal(close.mock.callCount(), 0)
     await menu("Delete account")
-    assert.equal(sent.length, 3)
+    assert.equal(sent.length, 4)
     await press(action("Delete"))
-    assert.deepEqual(sent[3], ["DELETE", "/api/admin/accounts?id=12345678-secret", undefined])
+    assert.match(routing(), /Connect at least one provider/)
+    assert.deepEqual(sent[4], ["DELETE", "/api/admin/accounts?id=12345678-secret", undefined])
     assert.equal(byName("Account actions"), null)
   })
 
   await t.test("leaving Providers aborts an in-flight sign-in and ignores any late response", async t => {
     const pending = Promise.withResolvers()
-    const { sent } = await shell(t, { pools: [{ id: "p" }] }, { accounts: [] }, pending.promise)
+    const { sent } = await shell(t, { pools: [{ id: "p" }] }, { accounts: [] }, runtime, pending.promise)
     await search("codex")
     await press(action("Continue with ChatGPT"))
     const { signal } = fetch.mock.calls.at(-1).arguments[1]
@@ -488,7 +587,7 @@ test("mounted settings", async t => {
     await press(byName("General"))
     assert.equal(signal.aborted, true)
     await act(async () => pending.resolve(Response.json(device)))
-    assert.equal(sent.length, 3)
+    assert.equal(sent.length, 4)
     assert.equal(find("code"), null)
   })
 

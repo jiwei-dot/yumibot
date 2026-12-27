@@ -35,7 +35,7 @@ function Subscription({ provider, ensurePool, saved }: ConnectionProps) {
       if (!flow) {
         const pool_id = await ensurePool()
         if (signal.aborted) return
-        const next = await admin.startOAuth({ pool_id, engine_family: provider.engine, mode: provider.login?.mode }, signal)
+        const next = await admin.startOAuth({ pool_id, engine_family: provider.engine, mode: provider.login.mode }, signal)
         if (signal.aborted) return
         const device = next?.mode === "device"
         const page = device ? next.verification_uri : next?.authorize_url
@@ -71,7 +71,7 @@ function Subscription({ provider, ensurePool, saved }: ConnectionProps) {
     <form onSubmit={submit} className="grid gap-3">
       {flow ? <OAuthStep flow={flow} busy={busy} cancel={cancel} />
         : <Button type="submit" className="max-w-full justify-self-start whitespace-normal" disabled={busy}>
-          {busy ? "Starting sign-in…" : provider.login?.label}
+          {busy ? "Starting sign-in…" : provider.login.label}
         </Button>}
       {busy && !flow && <Button type="button" variant="ghost" className="justify-self-start" onClick={cancel}>Cancel</Button>}
       {error && <p role="alert" className="text-destructive wrap-anywhere">{error}</p>}
@@ -80,7 +80,7 @@ function Subscription({ provider, ensurePool, saved }: ConnectionProps) {
 }
 
 export function ProviderAuthCard(props: ConnectionProps) {
-  const { login, apiUrl, engine } = props.provider
+  const { engine } = props.provider
   const destination = useContext(SearchDestination)
   const [method, setMethod] = useState("subscription")
   useEffect(() => {
@@ -89,16 +89,14 @@ export function ProviderAuthCard(props: ConnectionProps) {
   }, [destination, engine])
   return (
     <div className="min-w-0 py-4">
-      {login && apiUrl ? (
-        <Tabs value={method} onValueChange={setMethod} className="gap-4">
-          <TabsList aria-label="Account type" className="group-data-[orientation=horizontal]/tabs:h-8">
-            <TabsTrigger value="subscription">Subscription</TabsTrigger>
-            <TabsTrigger value="api">API key</TabsTrigger>
-          </TabsList>
-          <TabsContent value="subscription"><Subscription {...props} /></TabsContent>
-          <TabsContent value="api"><AccountForm {...props} /></TabsContent>
-        </Tabs>
-      ) : login ? <Subscription {...props} /> : <AccountForm {...props} />}
+      <Tabs value={method} onValueChange={setMethod} className="gap-4">
+        <TabsList aria-label="Account type" className="group-data-[orientation=horizontal]/tabs:h-8">
+          <TabsTrigger value="subscription">Subscription</TabsTrigger>
+          <TabsTrigger value="api">API key</TabsTrigger>
+        </TabsList>
+        <TabsContent value="subscription"><Subscription {...props} /></TabsContent>
+        <TabsContent value="api"><AccountForm {...props} /></TabsContent>
+      </Tabs>
     </div>
   )
 }

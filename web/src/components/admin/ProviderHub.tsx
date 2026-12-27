@@ -5,14 +5,20 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { SearchDestination, SettingsGroup, SettingsSection, useSearchTarget } from "@/components/settings/SettingsLayout"
 import { AccountPools } from "./AccountPools"
+import { AutoRoutingSection } from "./AutoRoutingSection"
 import { ProviderDetail } from "./ProviderDetail"
 import { providerIcons } from "./ProviderIcons"
-import { providers, type Provider } from "./providers"
+import { providerFor, providers, type Provider } from "./providers"
 import { useSettings } from "./useSettings"
 
 async function inventory() {
   const [pools, accounts] = await Promise.all([admin.pools(), admin.accounts()])
-  return { pools: pools ?? [], accounts: accounts ?? [] }
+  return {
+    pools: pools ?? [],
+    accounts: (accounts ?? []).map(account => ({
+      ...account, engine_family: providerFor(account.engine_family)?.engine ?? account.engine_family,
+    })),
+  }
 }
 
 function ProviderButton({ provider, accounts, active, select }: {
@@ -72,17 +78,20 @@ export function ProviderHub() {
   }
 
   return (
-    <SettingsSection title="Providers" description="Yumi uses available subscriptions first, then API keys.">
-      <SettingsGroup className="@container/providers">
-        <div className="@min-[48rem]/providers:grid @min-[48rem]/providers:grid-cols-[15rem_minmax(0,1fr)]">
-          <nav aria-label="Providers" className="flex gap-1 overflow-x-auto border-b border-border/60 p-2 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0">
-            {providers.map(provider => <ProviderButton key={provider.engine} provider={provider} accounts={data.accounts}
-              active={selected === provider} select={() => setSelected(provider)} />)}
-          </nav>
-          <ProviderDetail key={selected.engine} provider={selected} {...data} ensurePool={ensurePool} refresh={refresh} />
-        </div>
-      </SettingsGroup>
+    <>
+      <SettingsSection title="Providers" description="Yumi uses available subscriptions first, then API keys.">
+        <SettingsGroup className="@container/providers">
+          <div className="@min-[48rem]/providers:grid @min-[48rem]/providers:grid-cols-[15rem_minmax(0,1fr)]">
+            <nav aria-label="Providers" className="flex gap-1 overflow-x-auto border-b border-border/60 p-2 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0">
+              {providers.map(provider => <ProviderButton key={provider.engine} provider={provider} accounts={data.accounts}
+                active={selected === provider} select={() => setSelected(provider)} />)}
+            </nav>
+            <ProviderDetail key={selected.engine} provider={selected} {...data} ensurePool={ensurePool} refresh={refresh} />
+          </div>
+        </SettingsGroup>
+      </SettingsSection>
+      <AutoRoutingSection accounts={data.accounts} />
       <AccountPools {...data} refresh={refresh} />
-    </SettingsSection>
+    </>
   )
 }

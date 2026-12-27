@@ -3,7 +3,7 @@ import { RefreshCw } from "lucide-react"
 import { admin } from "@/api/client"
 import { Button } from "@/components/ui/button"
 import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
-import { providers } from "./providers"
+import { providerFor } from "./providers"
 import { useSettings } from "./useSettings"
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 })
@@ -48,7 +48,7 @@ export function UsageOverview() {
                 <tbody>
                   {recent.map(row => (
                     <tr key={row.id} className="border-t border-border/50 [&>td]:px-4 [&>td]:py-2.5">
-                      <td className="text-left">{providers.find(p => p.engine === row.engine)?.name ?? row.engine}</td>
+                      <td className="text-left">{providerFor(row.engine)?.name ?? row.engine}</td>
                       <td className="text-muted-foreground">{row.status}</td>
                       <td>{row.input_tokens.toLocaleString()}</td><td>{row.output_tokens.toLocaleString()}</td>
                       <td>{dollars.format(row.cost_micros / 1e6)}</td>
