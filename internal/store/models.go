@@ -28,7 +28,7 @@ func (s *Store) ProviderModels(ctx context.Context, engine contract.EngineKind) 
 // SaveProviderModels compares and swaps in one SQLite statement. Only a
 // revision-zero request can create the row, even across database connections.
 func (s *Store) SaveProviderModels(ctx context.Context, engine contract.EngineKind, cfg modelcatalog.ProviderModelSettings) (modelcatalog.ProviderCatalog, error) {
-	p, err := modelcatalog.Compose(engine, cfg)
+	p, err := modelcatalog.Compose(engine, nil, cfg)
 	if err != nil {
 		return p, err
 	}

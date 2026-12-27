@@ -216,6 +216,13 @@ func TestAntigravityControlAndProbe(t *testing.T) {
 	h := s.Control("admin")
 	bin := filepath.Join(t.TempDir(), "antigravity")
 	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+if test "$2" = "--gemini-dir"; then
+  read -r init || exit 1
+  echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+  read -r session || exit 1
+  echo '{"jsonrpc":"2.0","id":2,"result":{"models":{"currentModelId":"slot-live","availableModels":[{"modelId":"slot-live","name":"ACP Live"},{"modelId":"--flag"},{"modelId":"bad/name"}]},"configOptions":[{"category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low"},{"value":"high"},{"value":"--flag"}]}]}}'
+  exit 0
+fi
 printf 'https://accounts.google.com/authorize\n'
 read -r value || exit 1
 : > "$4/initialized"
@@ -223,6 +230,9 @@ read -r value || exit 1
 		t.Fatal(err)
 	}
 	t.Setenv("GATEWAY_ANTIGRAVITY_BIN", bin)
+	if got := getModels(t, h, "antigravity"); len(got) != 0 {
+		t.Fatal(got)
+	}
 	w := send(h, "POST", "/control/oauth/start", "admin", `{"pool_id":"p","engine_family":"antigravity"}`)
 	var start oauth.Started
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &start) != nil || start.CallbackKind != "code" || start.Mode != "code" {
@@ -242,6 +252,25 @@ read -r value || exit 1
 		}
 	}
 	probe(true)
+	if got := getModels(t, h, "antigravity"); len(got) != 1 || got[0].ID != "slot-live" || got[0].DefaultEffort != "high" || len(got[0].Efforts) != 2 {
+		t.Fatal("OAuth completion did not invalidate discovery", got)
+	}
+	add(t, s, "key", contract.EngineAntigravity, contract.AuthAPIKey, 1)
+	s.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+		return response(200, `{"models":[{"name":"models/slot-live","supportedGenerationMethods":["generateContent"]},{"name":"models/key-live","supportedGenerationMethods":["generateContent"]}]}`), nil
+	})
+	if got := getModels(t, h, "antigravity?refresh=1"); len(got) != 2 || got[0].Name != "ACP Live" || got[1].ID != "key-live" {
+		t.Fatal(got)
+	}
+	t.Setenv("GATEWAY_ANTIGRAVITY_BIN", bin+".missing")
+	if got := getModels(t, h, "antigravity?refresh=1"); len(got) != 2 || got[0].DefaultEffort != "" || got[1].ID != "key-live" {
+		t.Fatal(got)
+	}
+	t.Setenv("GATEWAY_ANTIGRAVITY_BIN", bin)
+	s.client.Transport = transport(func(*http.Request) (*http.Response, error) { return response(503, ""), nil })
+	if got := getModels(t, h, "antigravity?refresh=1"); len(got) != 1 || got[0].Name != "ACP Live" {
+		t.Fatal(got)
+	}
 	dir := filepath.Join(s.db.Dir(), "antigravity", done.AccountID)
 	if err := os.Remove(filepath.Join(dir, "initialized")); err != nil {
 		t.Fatal(err)

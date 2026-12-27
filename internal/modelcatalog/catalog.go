@@ -1,4 +1,4 @@
-// Package modelcatalog composes provider settings with server-owned capabilities.
+// Package modelcatalog composes provider settings with gateway-discovered capabilities.
 package modelcatalog
 
 import (
@@ -47,50 +47,18 @@ func Engines() []contract.EngineKind {
 	return []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineAntigravity}
 }
 
-func defaults(engine contract.EngineKind) ProviderCatalog {
-	p := ProviderCatalog{Engine: engine}
-	standard := func() []string { return []string{"low", "medium", "high"} }
-	extended := func() []string { return append(standard(), "xhigh") }
+func providerName(engine contract.EngineKind) string {
 	switch engine {
 	case contract.EngineClaude:
-		p.Name = "Claude Code"
-		p.Models = []ModelOption{
-			{ID: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5", Efforts: extended(), DefaultEffort: "high"},
-			{ID: "claude-opus-5-5", Name: "Claude Opus 5.5", Efforts: extended(), DefaultEffort: "high"},
-			{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Efforts: standard(), DefaultEffort: "high"},
-			{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Efforts: standard(), DefaultEffort: "high"},
-			{ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5", FastMode: true},
-			{ID: "claude-sonnet-4-5", Name: "Claude Sonnet 4.5", Legacy: true},
-			{ID: "claude-opus-4-5", Name: "Claude Opus 4.5", Legacy: true, Efforts: standard(), DefaultEffort: "high"},
-		}
+		return "Claude Code"
 	case contract.EngineCodex:
-		p.Name = "Codex"
-		p.Models = []ModelOption{
-			{ID: "gpt-6.3-astra", Name: "GPT-6.3 Astra", FastMode: true, Efforts: extended(), DefaultEffort: "medium"},
-			{ID: "gpt-5.4", Name: "GPT-5.4", FastMode: true, Efforts: extended(), DefaultEffort: "medium"},
-			{ID: "gpt-5.3-codex", Name: "GPT-5.3 Codex", Efforts: extended(), DefaultEffort: "medium"},
-			{ID: "gpt-5.2-codex", Name: "GPT-5.2 Codex", Efforts: extended(), DefaultEffort: "medium"},
-			{ID: "gpt-5.1-codex-max", Name: "GPT-5.1 Codex Max", Legacy: true, Efforts: extended(), DefaultEffort: "medium"},
-			{ID: "gpt-5.1-codex-mini", Name: "GPT-5.1 Codex Mini", Legacy: true, FastMode: true, Efforts: []string{"medium", "high"}, DefaultEffort: "medium"},
-			{ID: "o3", Name: "o3", Legacy: true, Efforts: standard(), DefaultEffort: "medium"},
-		}
+		return "Codex"
 	case contract.EngineGrok:
-		p.Name = "Grok"
-		p.Models = []ModelOption{
-			{ID: "grok-4.6", Name: "Grok 4.6", Efforts: standard(), DefaultEffort: "medium"},
-			{ID: "grok-4.5", Name: "Grok 4.5", Efforts: standard(), DefaultEffort: "medium"},
-			{ID: "grok-4", Name: "Grok 4", Legacy: true},
-			{ID: "grok-3-mini", Name: "Grok 3 Mini", Legacy: true, Efforts: []string{"low", "high"}, DefaultEffort: "low"},
-		}
+		return "Grok"
 	case contract.EngineAntigravity:
-		p.Name = "Antigravity"
-		p.Models = []ModelOption{
-			{ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro"},
-			{ID: "gemini-2.5-flash", Name: "Gemini 2.5 Flash", FastMode: true},
-			{ID: "gemini-2.5-flash-lite", Name: "Gemini 2.5 Flash Lite", FastMode: true, Legacy: true},
-		}
+		return "Antigravity"
 	}
-	return p
+	return ""
 }
 
 var (
@@ -100,7 +68,7 @@ var (
 
 func validID(engine contract.EngineKind, id string) bool {
 	return id != "" && utf8.ValidString(id) && utf8.RuneCountInString(id) <= 128 &&
-		!strings.HasPrefix(id, "-") && !strings.Contains(id, ":") &&
+		!strings.ContainsRune(id, unicode.ReplacementChar) && !strings.HasPrefix(id, "-") && !strings.Contains(id, ":") &&
 		!strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) &&
 		(engine != contract.EngineAntigravity || geminiID.MatchString(id))
 }
@@ -113,28 +81,58 @@ func ValidRestriction(mode string) bool {
 	return slices.Contains(Engines(), engine) && (!qualified || validID(engine, id))
 }
 
-// Compose validates a complete replacement, including hidden custom models.
-// Only built-ins can advertise CLI capabilities.
-func Compose(engine contract.EngineKind, cfg ProviderModelSettings) (ProviderCatalog, error) {
-	p := defaults(engine)
+// Compose preserves gateway order and capabilities. A formerly custom model
+// may now be published by the provider, in which case its live entry wins.
+func Compose(engine contract.EngineKind, discovered []ModelOption, cfg ProviderModelSettings) (ProviderCatalog, error) {
+	return compose(engine, discovered, cfg, false)
+}
+
+// ComposeReplacement rejects attempts to redefine a live model on write.
+func ComposeReplacement(engine contract.EngineKind, discovered []ModelOption, cfg ProviderModelSettings) (ProviderCatalog, error) {
+	return compose(engine, discovered, cfg, true)
+}
+
+func compose(engine contract.EngineKind, discovered []ModelOption, cfg ProviderModelSettings, writing bool) (ProviderCatalog, error) {
+	p := ProviderCatalog{Engine: engine, Name: providerName(engine), Revision: cfg.Revision, Models: []ModelOption{}}
 	if p.Name == "" || cfg.Revision < 0 {
 		return ProviderCatalog{}, ErrInvalid
 	}
-	p.Revision = cfg.Revision
-	index := make(map[string]int, len(p.Models)+len(cfg.CustomModels))
-	for i, m := range p.Models {
-		index[m.ID] = i
-	}
-	for _, m := range cfg.CustomModels {
+	index := make(map[string]int, len(discovered)+len(cfg.CustomModels))
+	for _, m := range discovered {
 		if _, exists := index[m.ID]; exists || !validID(engine, m.ID) {
+			continue
+		}
+		m.Custom, m.Hidden = false, false
+		m.Name = cmp.Or(strings.TrimSpace(m.Name), m.ID)
+		index[m.ID] = len(p.Models)
+		p.Models = append(p.Models, m)
+	}
+	custom := make(map[string]bool, len(cfg.CustomModels))
+	for _, m := range cfg.CustomModels {
+		if custom[m.ID] || !validID(engine, m.ID) {
 			return ProviderCatalog{}, ErrInvalid
+		}
+		custom[m.ID] = true
+		if _, exists := index[m.ID]; exists {
+			if writing {
+				return ProviderCatalog{}, ErrInvalid
+			}
+			continue
 		}
 		index[m.ID] = len(p.Models)
 		p.Models = append(p.Models, ModelOption{ID: m.ID, Name: cmp.Or(strings.TrimSpace(m.Name), m.ID), Custom: true})
 	}
+	hidden := make(map[string]bool, len(cfg.HiddenModels))
 	for _, id := range cfg.HiddenModels {
+		if writing && (hidden[id] || !validID(engine, id)) {
+			return ProviderCatalog{}, ErrInvalid
+		}
+		hidden[id] = true
 		i, ok := index[id]
-		if !ok || p.Models[i].Hidden {
+		if !ok {
+			continue // Retired or temporarily unavailable.
+		}
+		if p.Models[i].Hidden {
 			return ProviderCatalog{}, ErrInvalid
 		}
 		p.Models[i].Hidden = true

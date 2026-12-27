@@ -673,7 +673,7 @@ func TestSelectionRecheckedAfterAcquire(t *testing.T) {
 	f := setup(false)
 	f.o.cfg.Policy = func() contract.ProductPolicy { return contract.ProductPolicy{AllowModelSelection: true} }
 	f.o.cfg.ModelCatalog = func(context.Context) ([]modelcatalog.ProviderCatalog, error) {
-		p, err := modelcatalog.Compose(contract.EngineCodex, modelcatalog.ProviderModelSettings{})
+		p, err := modelcatalog.Compose(contract.EngineCodex, []modelcatalog.ModelOption{{ID: "gpt-5.4", Efforts: []string{"xhigh"}}}, modelcatalog.ProviderModelSettings{})
 		p.Available = f.acquired.Load() == 0
 		return []modelcatalog.ProviderCatalog{p}, err
 	}

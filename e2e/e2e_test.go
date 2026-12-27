@@ -72,13 +72,18 @@ func (p testProvider) Client() *http.Client { return p.client }
 
 func gateway(t *testing.T) (c1, c3 string) {
 	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, api := r.Header.Get("Authorization"), r.Header.Get("X-Api-Key")
+		if r.Method == "GET" && r.URL.Path == "/v1/models" && auth == "Bearer "+access && api == "" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"claude-sonnet-4-6"},{"id":"claude-opus-4-6"}]}`)
+			return
+		}
 		var in struct{ Task string }
 		if r.URL.Path != "/v1/messages" || json.NewDecoder(r.Body).Decode(&in) != nil {
 			t.Error("unexpected upstream request")
 			w.WriteHeader(400)
 			return
 		}
-		auth, api := r.Header.Get("Authorization"), r.Header.Get("X-Api-Key")
 		switch {
 		case auth == "Bearer "+access && api == "" && in.Task == "root":
 			// Echo secrets deliberately to exercise gateway response scrubbing.

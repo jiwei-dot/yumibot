@@ -158,9 +158,15 @@ func (s *Server) Control(secret string) http.Handler {
 }
 
 func (s *Server) admin(mux *http.ServeMux) {
+	models := &modelCache{server: s}
+	mux.HandleFunc("GET /control/models/{engine}", models.serve)
 	mux.HandleFunc("GET /control/availability", func(w http.ResponseWriter, r *http.Request) {
 		engines, err := s.pool.AvailableEngines()
-		reply(w, map[string]any{"engines": engines}, err)
+		result := map[string]any{"engines": engines}
+		if r.Header.Get("X-Include-Cached-Models") == "1" {
+			result["cached_models"] = models.snapshot(engines)
+		}
+		reply(w, result, err)
 	})
 	mux.HandleFunc("GET /control/network", s.network)
 	mux.HandleFunc("PUT /control/network", s.network)
@@ -181,6 +187,9 @@ func (s *Server) admin(mux *http.ServeMux) {
 			return
 		}
 		v, err := s.flows.Complete(r.Context(), req)
+		if err == nil {
+			models.invalidate()
+		}
 		oauthReply(w, v, err)
 	})
 	putPool := func(w http.ResponseWriter, r *http.Request) {
@@ -218,7 +227,11 @@ func (s *Server) admin(mux *http.ServeMux) {
 			reply(w, nil, netguard.ErrDestination)
 			return
 		}
-		reply(w, nil, s.db.PutAccount(v.Account, v.Credential))
+		err := s.db.PutAccount(v.Account, v.Credential)
+		if err == nil {
+			models.invalidate()
+		}
+		reply(w, nil, err)
 	}
 	mux.HandleFunc("POST /control/accounts", putAccount)
 	mux.HandleFunc("PUT /control/accounts/{id}", putAccount)
@@ -227,7 +240,11 @@ func (s *Server) admin(mux *http.ServeMux) {
 		reply(w, accounts, err)
 	})
 	mux.HandleFunc("DELETE /control/accounts/{id}", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, nil, s.db.DeleteAccount(r.PathValue("id")))
+		err := s.db.DeleteAccount(r.PathValue("id"))
+		if err == nil {
+			models.invalidate()
+		}
+		reply(w, nil, err)
 	})
 }
 

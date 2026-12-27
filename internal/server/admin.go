@@ -170,15 +170,40 @@ type accountView struct {
 // A nil result means C1 could not be reached. An empty array means the
 // scheduler positively reported that no engines can run HTTP inference.
 func (c *adminClient) availableEngines(ctx context.Context) []contract.EngineKind {
+	return c.availability(ctx, false).Engines
+}
+
+type catalogSnapshot struct {
+	Engines []contract.EngineKind                              `json:"engines"`
+	Cached  map[contract.EngineKind][]modelcatalog.ModelOption `json:"cached_models"`
+}
+
+func (c *adminClient) availability(ctx context.Context, includeModels bool) catalogSnapshot {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	var result struct {
-		Engines []contract.EngineKind `json:"engines"`
+	var snapshot catalogSnapshot
+	var headers http.Header
+	if includeModels {
+		headers = http.Header{"X-Include-Cached-Models": {"1"}}
 	}
-	if err := c.call(ctx, http.MethodGet, "availability", nil, &result); err != nil {
+	if err := c.callWithHeaders(ctx, http.MethodGet, "availability", nil, &snapshot, headers); err != nil {
+		return catalogSnapshot{}
+	}
+	return snapshot
+}
+
+func (c *adminClient) models(ctx context.Context, engine contract.EngineKind, refresh bool) []modelcatalog.ModelOption {
+	path := "models/" + url.PathEscape(string(engine))
+	if refresh {
+		path += "?refresh=1"
+	}
+	var result struct {
+		Models []modelcatalog.ModelOption `json:"models"`
+	}
+	if err := c.call(ctx, http.MethodGet, path, nil, &result); err != nil {
 		return nil
 	}
-	return result.Engines
+	return result.Models
 }
 
 func (s *Server) collection(name string) endpoint {
@@ -252,12 +277,19 @@ func validAdminID(id string) bool {
 }
 
 func (c *adminClient) call(ctx context.Context, method, path string, body []byte, out any) error {
-	if c.endpoint == "" || c.secret == "" {
+	return c.callWithHeaders(ctx, method, path, body, out, nil)
+}
+
+func (c *adminClient) callWithHeaders(ctx context.Context, method, path string, body []byte, out any, headers http.Header) error {
+	if c == nil || c.endpoint == "" || c.secret == "" {
 		return errGateway
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+"/control/"+path, bytes.NewReader(body))
 	if err != nil {
 		return errGateway
+	}
+	if headers != nil {
+		req.Header = headers.Clone()
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secret)
 	req.Header.Set("Content-Type", "application/json")

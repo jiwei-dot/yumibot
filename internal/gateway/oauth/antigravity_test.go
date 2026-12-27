@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,5 +162,78 @@ func TestAntigravityFailureCleanup(t *testing.T) {
 	}
 	if rows, err := db.Accounts(contract.EngineAntigravity); err != nil || len(rows) != 0 {
 		t.Fatal("failed login persisted")
+	}
+}
+
+func TestDiscoverModelsACP(t *testing.T) {
+	db := flowDB(t)
+	m := NewFlowManager(db, netguard.New())
+	t.Cleanup(m.Close)
+	a := store.Account{ID: "297bfc73-9f6f-4b15-a1ad-68320e80e517", PoolID: "p", Auth: contract.AuthOAuthSubscription, Engine: contract.EngineAntigravity, BaseURL: CodeAssistURL}
+	if err := db.PutAccount(a, &store.Credential{AntigravitySlot: a.ID}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(db.Dir(), "antigravity", a.ID)
+	if err := os.MkdirAll(filepath.Join(dir, "initialized"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutNetwork(store.NetworkSettings{OutboundProxy: "http://127.0.0.1:3128"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEWAY_CONTROL_SECRET", "private")
+	t.Setenv("ALL_PROXY", "private")
+	var child *exec.Cmd
+	script := `
+		set -e
+		test "$PWD" != "$TMPDIR"
+		test "$PWD" = "$HOME"
+		test "$HTTPS_PROXY" = http://127.0.0.1:3128
+		test "$http_proxy" = "$HTTPS_PROXY"
+		test -z "$ALL_PROXY$GATEWAY_CONTROL_SECRET"
+		read -r init
+		echo "$init" | grep -q '"method":"initialize"'
+		echo "$init" | grep -q '"protocolVersion":1'
+		echo '{"jsonrpc":"2.0","method":"notification"}'
+		echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+		read -r session
+		echo "$session" | grep -q '"method":"session/new"'
+		echo "$session" | grep -Fq '"mcpServers":[]'
+		echo "$session" | grep -Fq "$TMPDIR"
+		echo '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"b","options":[{"value":"a","name":"Model A"},{"group":"others","options":[{"value":"b","name":"Model B"}]}]},{"id":"effort","type":"select","currentValue":"high","options":[{"value":"--bad"},{"value":"low"},{"value":"high"}]}]}}'
+		sleep 99
+	`
+	m.command = func(ctx context.Context, bin string, args ...string) *exec.Cmd {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 15*time.Second || !slices.Equal(args, []string{"acp", "--gemini-dir", dir, "--app-data-dir", "antigravity-acp", "--cli_dir_name", "yumibot"}) {
+			t.Fatal("bad ACP command")
+		}
+		child = exec.CommandContext(ctx, "/bin/sh", "-c", script)
+		return child
+	}
+	got, err := m.DiscoverModels(t.Context(), a)
+	if err != nil || len(got) != 2 || got[0].ID != "a" || got[0].Efforts != nil || got[1].Name != "Model B" || got[1].DefaultEffort != "high" || !slices.Equal(got[1].Efforts, []string{"low", "high"}) {
+		t.Fatal(got, err)
+	}
+	checkCleanup := func() {
+		t.Helper()
+		workspace := strings.TrimPrefix(child.Env[len(child.Env)-1], "TMPDIR=")
+		if _, err := os.Stat(workspace); !os.IsNotExist(err) || child.ProcessState == nil || !m.AntigravityReady(a) {
+			t.Fatal("ACP workspace or process leaked, or slot deleted")
+		}
+	}
+	checkCleanup()
+	for _, invalid := range []string{
+		`echo '{"id":1,"error":{"code":-1}}'`,
+		`echo '{"id":1,"result":{"protocolVersion":2}}'`,
+		`head -c 2100000 /dev/zero`,
+		`sleep 99`,
+	} {
+		script = invalid
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		_, err := m.DiscoverModels(ctx, a)
+		cancel()
+		if err == nil {
+			t.Fatal("accepted invalid ACP response")
+		}
+		checkCleanup()
 	}
 }

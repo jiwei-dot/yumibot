@@ -74,7 +74,8 @@ func TestPackageDependencyMatrix(t *testing.T) {
 			switch {
 			case under(path, contract) && !std[dep],
 				(controlPlane(path) || under(path, sandboxd)) && under(dep, gateway),
-				(under(path, gateway) || under(path, gatewayd)) && controlPlane(dep),
+				(under(path, gateway) || under(path, gatewayd)) && controlPlane(dep) &&
+					!(path == gateway+"/proxy" && dep == module+"internal/modelcatalog"),
 				(under(path, runner) || under(path, module+"internal/modelcatalog")) && !std[dep] && dep != contract:
 				t.Errorf("%s must not import %s", path, dep)
 			}

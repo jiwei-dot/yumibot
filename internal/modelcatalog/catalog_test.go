@@ -14,8 +14,9 @@ func TestCatalog(t *testing.T) {
 		t.Fatal(Engines())
 	}
 	for _, e := range Engines() {
-		p, err := Compose(e, ProviderModelSettings{Revision: 3, CustomModels: []CustomModel{{ID: "custom"}, {ID: "private", Name: "Private"}}, HiddenModels: []string{"private"}})
-		if err != nil || p.Revision != 3 || p.Name == "" || p.Engine != e || len(p.Models) < 5 {
+		discovered := []ModelOption{{ID: "first", Name: "First", Hidden: true}, {ID: "second", Legacy: true}, {ID: "third"}, {ID: "first"}, {ID: "--flag"}}
+		p, err := Compose(e, discovered, ProviderModelSettings{Revision: 3, CustomModels: []CustomModel{{ID: "custom"}, {ID: "private", Name: "Private"}}, HiddenModels: []string{"retired", "private"}})
+		if err != nil || p.Revision != 3 || p.Name == "" || p.Engine != e || len(p.Models) != 5 || p.Models[0].Name != "First" || p.Models[1].ID != "second" || p.Models[2].ID != "third" {
 			t.Fatal(e, p, err)
 		}
 		var legacy bool
@@ -51,7 +52,7 @@ func TestCatalog(t *testing.T) {
 
 func TestValidation(t *testing.T) {
 	for _, id := range []string{"", " x", "x ", "x\tx", "x\ny", "\x00", "x\u0085y", "x\u3000y", "x:y", "--flag", strings.Repeat("ø", 129), "gpt-5.4", "exists"} {
-		_, err := Compose(contract.EngineCodex, ProviderModelSettings{CustomModels: []CustomModel{{ID: "exists"}, {ID: id}}})
+		_, err := ComposeReplacement(contract.EngineCodex, []ModelOption{{ID: "gpt-5.4"}}, ProviderModelSettings{CustomModels: []CustomModel{{ID: "exists"}, {ID: id}}})
 		if !errors.Is(err, ErrInvalid) {
 			t.Errorf("accepted %q", id)
 		}
@@ -67,13 +68,13 @@ func TestValidation(t *testing.T) {
 		}
 	}
 	for _, cfg := range []ProviderModelSettings{
-		{Revision: -1}, {CustomModels: []CustomModel{{ID: "a/b"}}}, {HiddenModels: []string{"unknown"}}, {HiddenModels: []string{"gemini-2.5-pro", "gemini-2.5-pro"}},
+		{Revision: -1}, {CustomModels: []CustomModel{{ID: "a/b"}}}, {HiddenModels: []string{"gemini-2.5-pro", "gemini-2.5-pro"}},
 	} {
-		if _, err := Compose(contract.EngineAntigravity, cfg); err == nil {
+		if _, err := Compose(contract.EngineAntigravity, []ModelOption{{ID: "gemini-2.5-pro"}}, cfg); err == nil {
 			t.Fatal(cfg)
 		}
 	}
-	if _, err := Compose("unknown", ProviderModelSettings{}); err == nil {
+	if _, err := Compose("unknown", nil, ProviderModelSettings{}); err == nil {
 		t.Fatal("unknown engine")
 	}
 }

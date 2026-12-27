@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
 
 type probeResult struct {
@@ -45,23 +46,10 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	path := "/v1/models"
-	if a.Engine == contract.EngineAntigravity {
-		path = "/v1beta/models"
-	}
-	endpoint := upstreamURL(a, path)
-	if codexBackend(a) {
-		endpoint += "?client_version=" + codexVersion
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := modelsRequest(ctx, a, c)
 	if err != nil {
 		return
 	}
-	if a.Engine == contract.EngineClaude {
-		req.Header.Set("Anthropic-Version", "2023-06-01")
-	}
-	req.Header.Set("Accept", "application/json")
-	applyCredential(req, a, c)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		result.Message = "connection failed"
@@ -82,4 +70,25 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	default:
 		result.Message = "upstream rejected probe"
 	}
+}
+
+func modelsRequest(ctx context.Context, a store.Account, c store.Credential) (*http.Request, error) {
+	path := "/v1/models"
+	if a.Engine == contract.EngineAntigravity {
+		path = "/v1beta/models"
+	}
+	endpoint := upstreamURL(a, path)
+	if codexBackend(a) {
+		endpoint += "?client_version=" + codexVersion
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if a.Engine == contract.EngineClaude {
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+	}
+	req.Header.Set("Accept", "application/json")
+	applyCredential(req, a, c)
+	return req, nil
 }

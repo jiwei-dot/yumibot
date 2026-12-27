@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
@@ -17,8 +19,24 @@ func (f *fixture) availability(t *testing.T, engines ...string) {
 		engines = []string{}
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" || r.URL.RequestURI() != "/control/availability" || r.Header.Get("Authorization") != "Bearer control-key" {
+		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer control-key" {
 			t.Errorf("unexpected discovery %s %s", r.Method, r.URL)
+		}
+		if engine, ok := strings.CutPrefix(r.URL.Path, "/control/models/"); ok {
+			models := []modelcatalog.ModelOption{}
+			if slices.Contains(engines, engine) {
+				switch engine {
+				case "codex":
+					models = []modelcatalog.ModelOption{{ID: "gpt-5.4", Efforts: []string{"high", "xhigh"}}, {ID: "gpt-5.3-codex"}}
+				case "antigravity":
+					models = []modelcatalog.ModelOption{{ID: "gemini-2.5-pro"}}
+				}
+			}
+			reply(w, 200, object{"models": models})
+			return
+		}
+		if r.URL.RequestURI() != "/control/availability" {
+			t.Errorf("unexpected discovery %s", r.URL)
 		}
 		reply(w, 200, object{"engines": engines, "account_id": "private", "base_url": "https://private", "credential": "private"})
 	}))
@@ -39,7 +57,7 @@ func TestProviderCatalogAndAdmission(t *testing.T) {
 	f.call(t, a, "GET", "/api/admin/providers/unknown/models", "", 400)
 	initial := f.call(t, a, "GET", path, "", 200)
 	contains(t, initial, true, `"revision":0`, `"available":true`, `"hidden":false`, `"gpt-5.4"`)
-	contains(t, f.call(t, a, "GET", "/api/admin/providers/grok/models", "", 200), true, `"available":false`, `"grok-4.6"`)
+	contains(t, f.call(t, a, "GET", "/api/admin/providers/grok/models", "", 200), true, `"available":false`, `"models":[]`)
 	for _, body := range []string{"null", `{"custom_models":[{"id":"gpt-5.4"}]}`, `{"custom_models":[{"id":"-x"}]}`, `{"custom_models":[{"id":"x","efforts":["high"]}]}`} {
 		f.call(t, a, "PUT", path, body, 400)
 	}
@@ -106,4 +124,49 @@ func TestPolicyOnlyUpdatePreservesCompatibilityList(t *testing.T) {
 	contains(t, out, true, `"allow_model_selection":true`, `"allowed_models":["codex"]`)
 	// C1 is unavailable. Explicit selection must fail closed.
 	contains(t, f.call(t, a, "GET", "/api/bootstrap", "", 200), true, `"model_catalog":[]`, `"allowed_models":[]`)
+}
+
+func TestLiveRefreshAndRetirement(t *testing.T) {
+	f := setup(t)
+	admin := f.register(t, "admin")
+	const path = "/api/admin/providers/claude/models"
+	f.admin = nil
+	contains(t, f.call(t, admin, "GET", path, "", 200), true, `"models":[]`, `"available":false`)
+	var refreshed atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer control-key" {
+			t.Errorf("unexpected C1 request %s", r.URL)
+		}
+		switch r.URL.RequestURI() {
+		case "/control/availability":
+			snapshot := object{"engines": []string{"claude"}}
+			if r.Header.Get("X-Include-Cached-Models") == "1" {
+				snapshot["cached_models"] = map[string][]modelcatalog.ModelOption{"claude": {{ID: "new-live-model", Name: "Live", Efforts: []string{"high"}}}}
+			}
+			reply(w, 200, snapshot)
+			return
+		case "/control/models/claude?refresh=1":
+			refreshed.Store(true)
+		case "/control/models/claude":
+			if refreshed.Load() {
+				t.Error("unexpected discovery on warm bootstrap")
+			}
+		default:
+			t.Errorf("unexpected path %s", r.URL)
+		}
+		id := "retiring"
+		if refreshed.Load() {
+			id = "new-live-model"
+		}
+		reply(w, 200, object{"models": []modelcatalog.ModelOption{{ID: id, Name: "Live", Efforts: []string{"high"}}}})
+	}))
+	t.Cleanup(upstream.Close)
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	out := f.call(t, admin, "PUT", path, `{"hidden_models":["retiring"],"custom_models":[{"id":"custom"}]}`, 200)
+	contains(t, out, true, `"hidden":true`, `"retiring"`)
+	out = f.call(t, admin, "GET", path+"?refresh=1", "", 200)
+	contains(t, out, true, `"new-live-model"`, `"custom"`, `"revision":1`, `"available":true`)
+	contains(t, out, false, "retiring")
+	f.call(t, admin, "PUT", "/api/admin/policy", `{"policy":{"allow_model_selection":true}}`, 200)
+	contains(t, f.call(t, admin, "GET", "/api/bootstrap", "", 200), true, "claude:new-live-model", "claude:custom")
 }
