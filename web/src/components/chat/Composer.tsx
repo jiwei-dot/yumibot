@@ -62,8 +62,11 @@ export function Composer({ config, running, onUpload, onSend, onStop, openProvid
       onDragOver={e => { e.preventDefault(); setDragging(true) }}
       onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDragging(false) }}
       onDrop={e => { e.preventDefault(); setDragging(false); if (!busy) attach(e.dataTransfer.files) }}
-      className={cn("rounded-xl border bg-card p-2.5 shadow-xs transition focus-within:border-ring/70",
-        dragging && "ring-2 ring-brand")}>
+      className={cn(
+        "rounded-3xl border border-border/80 bg-card/60 px-3.5 py-2.5 backdrop-blur-2xl backdrop-saturate-200 dark:bg-card/55",
+        "shadow-xl shadow-foreground/8 ring-1 ring-inset transition focus-within:border-ring/70 dark:shadow-foreground/15",
+        dragging ? "ring-2 ring-brand" : "ring-background/85 dark:ring-foreground/12",
+      )}>
       {(!!files.length || !!uploading) && (
         <div className="mb-2 flex flex-wrap items-center gap-2">
           {files.map(file => (
@@ -84,13 +87,13 @@ export function Composer({ config, running, onUpload, onSend, onStop, openProvid
           }
         }}
         aria-label="Message" placeholder="Ask Yumi to do something…" rows={2}
-        className="max-h-48 min-h-14 resize-none border-0 bg-transparent px-2 shadow-none focus-visible:ring-0 md:text-[13px] dark:bg-transparent" />
+        className="max-h-48 min-h-14 resize-none border-0 bg-transparent px-1 shadow-none focus-visible:ring-0 md:text-[13px] dark:bg-transparent" />
       <div className="flex items-center gap-2">
         <input hidden type="file" multiple ref={picker} onChange={e => {
           if (e.target.files) attach(e.target.files)
           e.target.value = ""
         }} />
-        <Button type="button" variant="ghost" size="icon-sm" className="rounded-full text-muted-foreground"
+        <Button type="button" variant="ghost" size="icon-sm" className="-ml-1.5 rounded-full text-muted-foreground"
           aria-label="Attach files" title="Attach files" disabled={busy} onClick={() => picker.current?.click()}><Paperclip /></Button>
         {config.policy.allow_model_selection && <ComposerModelPicker selection={selection}
           openProviders={config.user.role === "admin" ? openProviders : undefined} />}
