@@ -150,7 +150,7 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 		out.AuthorizeURL, out.State = r.AuthorizeURL+"?"+params.Encode(), f.state
 	case "device":
 		if r.DeviceURL == "" {
-			return Started{}, providerError{ErrorCode: "unsupported_grant_type"}.rejection()
+			return Started{}, providerCode("unsupported_grant_type")
 		}
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
@@ -198,7 +198,7 @@ func (f *flow) startDevice(ctx context.Context, endpoint string, params url.Valu
 	if err != nil {
 		return err
 	}
-	if status != 200 || d.ErrorCode != "" {
+	if status != 200 || d.code() != "" {
 		return d.rejection()
 	}
 	if d.VerificationURI == "" {
@@ -268,7 +268,7 @@ func (f *flow) grant(r CompleteRequest) (url.Values, error) {
 		return nil, failure("callback_mismatch")
 	}
 	if rejection != "" {
-		return nil, providerError{ErrorCode: rejection}.rejection()
+		return nil, providerCode(rejection)
 	}
 	if r.Code == "" || strings.ContainsAny(r.Code, " #\r\n\t") || strings.Contains(r.Code, "://") {
 		return nil, failure("callback_invalid")

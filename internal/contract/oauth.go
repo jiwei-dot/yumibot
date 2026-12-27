@@ -21,6 +21,8 @@ func OAuthDiagnostic(code, reason string) *ProjectedError {
 		message = "The authorization code was rejected or already used. Start a new sign-in."
 	case "invalid_client":
 		message = "The provider rejected this OAuth client configuration. Check Client ID/Secret under Advanced."
+	case "rate_limited":
+		message = "The provider rate-limited sign-in requests. Wait a moment and try again."
 	case "upstream_blocked":
 		message = "The provider host is not in the gateway allowlist. Add it in System & Network."
 	case "provider_rejected":

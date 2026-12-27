@@ -169,13 +169,17 @@ func (p TokenEndpoint) exchange(ctx context.Context, form url.Values) (store.Cre
 	if err != nil {
 		return store.Credential{}, "", err
 	}
-	if status >= 500 || status == http.StatusTooManyRequests {
+	if status == http.StatusTooManyRequests {
+		return store.Credential{}, "", failure("rate_limited")
+	}
+	if status >= 500 {
 		return store.Credential{}, "", ErrFlow
 	}
-	if status != http.StatusOK || grant.ErrorCode != "" {
-		switch grant.ErrorCode {
+	errCode := grant.code()
+	if status != http.StatusOK || errCode != "" {
+		switch errCode {
 		case "authorization_pending", "slow_down":
-			return store.Credential{}, grant.ErrorCode, ErrPending
+			return store.Credential{}, errCode, ErrPending
 		default:
 			return store.Credential{}, "", grant.rejection()
 		}

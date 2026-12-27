@@ -173,3 +173,46 @@ func TestGrokDefaultDeviceGrant(t *testing.T) {
 		t.Fatal("device exchange")
 	}
 }
+
+func TestNestedProviderErrorDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		engine   contract.EngineKind
+		host     string
+		status   int
+		body     string
+		wantCode string
+	}{
+		{
+			name:     "openai nested token_expired",
+			engine:   contract.EngineCodex,
+			host:     "chatgpt.com,auth.openai.com",
+			status:   401,
+			body:     `{"error":{"message":"Could not validate your token.","type":"invalid_request_error","code":"token_expired"}}`,
+			wantCode: "invalid_grant",
+		},
+		{
+			name:     "anthropic nested rate_limit_error",
+			engine:   contract.EngineClaude,
+			host:     "api.anthropic.com,claude.ai,platform.claude.com",
+			status:   429,
+			body:     `{"error":{"type":"rate_limit_error","message":"Rate limited. Please try again later."}}`,
+			wantCode: "rate_limited",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := flowPolicy{netguard.New(strings.Split(tc.host, ",")...), func(r *http.Request) (int, string) {
+				return tc.status, tc.body
+			}}
+			m := NewFlowManager(flowDB(t), p)
+			start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: tc.engine})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = m.Complete(t.Context(), CompleteRequest{FlowID: start.FlowID, Code: "fake-code", State: start.State})
+			if got := Diagnostic(err).Code; got != tc.wantCode {
+				t.Fatalf("got diagnostic %q, want %q", got, tc.wantCode)
+			}
+		})
+	}
+}
