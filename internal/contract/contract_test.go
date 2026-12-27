@@ -12,7 +12,7 @@ func TestDelegateRequest(t *testing.T) {
 	if err := json.Unmarshal([]byte(input), &req); err != nil {
 		t.Fatal(err)
 	}
-	if reflect.TypeOf(req).NumField() != 3 || req != (DelegateRequest{Prompt: "review", EngineHint: EngineCodex, Mode: DelegateModeAsync}) {
+	if reflect.TypeOf(req).NumField() != 9 || req != (DelegateRequest{Prompt: "review", EngineHint: EngineCodex, Mode: DelegateModeAsync}) {
 		t.Fatalf("unexpected delegation input: %+v", req)
 	}
 }
@@ -24,6 +24,7 @@ func TestWireFormat(t *testing.T) {
 		want  string
 	}{
 		{DelegateRequest{Prompt: "review"}, `{"prompt":"review"}`},
+		{DelegateRequest{Task: "review", Engine: EngineAntigravity, Model: "gemini-4-neon", Effort: "high", Role: "review", Title: "Review", Mode: DelegateModeAsync}, `{"task":"review","engine":"antigravity","model":"gemini-4-neon","effort":"high","role":"review","title":"Review","mode":"async"}`},
 		{RunChunk{ExitCode: &zero}, `{"exit_code":0}`},
 		{[]LeaseScope{ScopeGatewayProxy, ScopeDelegateTask}, `["gateway_proxy","delegate_task"]`},
 		{ProductPolicy{}, `{"allow_model_selection":false,"show_execution_details":false,"allow_multi_agent":false}`},

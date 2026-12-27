@@ -12,7 +12,13 @@ const (
 // DelegateRequest is the entire C4 input. Identity, ancestry and quota
 // come exclusively from the authenticated parent lease and server state.
 type DelegateRequest struct {
-	Prompt     string       `json:"prompt"`
+	Task       string       `json:"task,omitempty"`
+	Prompt     string       `json:"prompt,omitempty"`
+	Engine     EngineKind   `json:"engine,omitempty"`
+	Model      string       `json:"model,omitempty"`
+	Effort     string       `json:"effort,omitempty"`
+	Role       string       `json:"role,omitempty"`
+	Title      string       `json:"title,omitempty"`
 	EngineHint EngineKind   `json:"engine_hint,omitempty"`
 	Mode       DelegateMode `json:"mode,omitempty"`
 }
@@ -22,6 +28,22 @@ type DelegateResult struct {
 	Status TurnStatus `json:"status"`
 	Answer string     `json:"answer,omitempty"`
 	Error  string     `json:"error,omitempty"`
+}
+
+type TaskStatusRequest struct {
+	TaskID string `json:"task_id"`
+}
+
+type TaskStatusResult struct {
+	TaskID  string     `json:"task_id"`
+	Status  TurnStatus `json:"status"`
+	Engine  EngineKind `json:"engine"`
+	Model   string     `json:"model"`
+	Effort  string     `json:"effort"`
+	Title   string     `json:"title"`
+	Role    string     `json:"role"`
+	Summary string     `json:"summary,omitempty"`
+	Error   string     `json:"error,omitempty"`
 }
 
 type WaitTasksRequest struct {

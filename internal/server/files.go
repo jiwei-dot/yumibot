@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"errors"
 	"io"
 	"net/http"
@@ -84,6 +85,66 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, u store.User) e
 	}
 	defer root.Close()
 	fsroot.SafeImagePreview(w, root, r.URL.Query().Get("path"))
+	return nil
+}
+
+func (s *Server) media(w http.ResponseWriter, r *http.Request, u store.User) error {
+	root, err := s.workspace(u.ID)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	fsroot.SafeMedia(w, r, root, r.URL.Query().Get("path"))
+	return nil
+}
+
+func (s *Server) source(w http.ResponseWriter, r *http.Request, u store.User) error {
+	root, err := s.workspace(u.ID)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	fsroot.SafeSource(w, root, r.URL.Query().Get("path"))
+	return nil
+}
+
+func (s *Server) openAttachment(r *http.Request, u store.User) (root *fsroot.Root, rel, name string, err error) {
+	a, err := s.db.Attachment(r.Context(), u.ID, r.PathValue("id"), r.PathValue("attachmentID"))
+	if err != nil {
+		return nil, "", "", err
+	}
+	rel, ok := strings.CutPrefix(a.WorkspacePath, "/workspace/")
+	if !ok {
+		return nil, "", "", sql.ErrNoRows
+	}
+	root, err = s.workspace(u.ID)
+	return root, rel, a.Name, err
+}
+
+func (s *Server) attachmentPreview(w http.ResponseWriter, r *http.Request, u store.User) error {
+	root, rel, _, err := s.openAttachment(r, u)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg":
+		fsroot.SafeImagePreview(w, root, rel)
+	case ".mp4", ".webm", ".mp3", ".wav", ".ogg", ".m4a":
+		fsroot.SafeMedia(w, r, root, rel)
+	default:
+		http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+	}
+	return nil
+}
+
+func (s *Server) attachmentDownload(w http.ResponseWriter, r *http.Request, u store.User) error {
+	root, rel, name, err := s.openAttachment(r, u)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	fsroot.SafeDownloadAs(w, root, rel, name)
 	return nil
 }
 

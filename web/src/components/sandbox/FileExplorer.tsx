@@ -5,6 +5,8 @@ import type { Directory } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { fileSize, reportError } from "@/lib/utils"
+import { FilePreview } from "./FilePreview"
+import { previewKind } from "./fileTypes"
 
 function Breadcrumbs({ parts, navigate }: { parts: string[]; navigate: (path: string) => void }) {
   const hidden = Math.max(0, parts.length - 2)
@@ -41,6 +43,7 @@ function Breadcrumbs({ parts, navigate }: { parts: string[]; navigate: (path: st
 
 export function FileExplorer() {
   const [path, setPath] = useState(".")
+  const [preview, setPreview] = useState<string>()
   const [dir, setDir] = useState<Directory>()
   const [revision, setRevision] = useState(0)
   const [failed, setFailed] = useState(false)
@@ -81,8 +84,16 @@ export function FileExplorer() {
             </Button>
           ) : (
             <div key={entry.name} className="flex h-9 items-center gap-2 rounded-lg pl-2 hover:bg-muted">
-              <File className="size-4 shrink-0 text-muted-foreground" />
-              <span className="flex-1 truncate" title={entry.name}>{entry.name}</span>
+              {previewKind(location) ? (
+                <Button variant="ghost" size="sm" className="min-w-0 flex-1 justify-start gap-2 px-0 font-normal has-[>svg]:px-0"
+                  onClick={() => setPreview(location)}>
+                  <File className="text-muted-foreground" />
+                  <span className="truncate" title={entry.name}>{entry.name}</span>
+                </Button>
+              ) : <>
+                <File className="size-4 shrink-0 text-muted-foreground" />
+                <span className="flex-1 truncate" title={entry.name}>{entry.name}</span>
+              </>}
               <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{fileSize(entry.size_bytes)}</span>
               <Button asChild variant="ghost" size="icon-sm" className="text-muted-foreground">
                 <a href={api.download(location)} download={entry.name} aria-label={`Download ${entry.name}`}><Download /></a>
@@ -91,6 +102,7 @@ export function FileExplorer() {
           )
         })}
       </div>
+      {preview && <FilePreview path={preview} close={() => setPreview(undefined)} />}
     </div>
   )
 }

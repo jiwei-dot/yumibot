@@ -74,6 +74,12 @@ export const api = {
   reset: () => request("/sandbox/reset", "POST"),
   files: (path: string) => request<Directory>("/sandbox/files?path=" + encode(path)),
   download: (path: string) => "/api/sandbox/download?path=" + encode(path),
+  media: (path: string) => "/api/sandbox/media?path=" + encode(path),
+  source: (path: string) => "/api/sandbox/source?path=" + encode(path),
+  attachmentPreview: (threadId: string, attachmentId: string) =>
+    "/api/threads/" + encode(threadId) + "/attachments/" + encode(attachmentId) + "/preview",
+  attachmentDownload: (threadId: string, attachmentId: string) =>
+    "/api/threads/" + encode(threadId) + "/attachments/" + encode(attachmentId) + "/download",
   preview: (path: string) => "/api/sandbox/preview?path=" + encode(path),
 }
 

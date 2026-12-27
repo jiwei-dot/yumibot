@@ -272,3 +272,140 @@ func TestSafeImagePreview(t *testing.T) {
 		}
 	}
 }
+
+func checkPreviewHeaders(t *testing.T, h http.Header, ct, disposition, name string) {
+	t.Helper()
+	if h.Get("Content-Type") != ct || h.Get("X-Content-Type-Options") != "nosniff" ||
+		h.Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("%s: unexpected headers: %v", name, h)
+	}
+	value := h.Get("Content-Disposition")
+	kind, params, err := mime.ParseMediaType(value)
+	if err != nil || kind != disposition || params["filename"] != name || strings.ContainsAny(value, "\r\n") {
+		t.Fatalf("%s: unexpected disposition: %q, %v", name, value, err)
+	}
+}
+
+func TestSafeMedia(t *testing.T) {
+	dir := t.TempDir()
+	root := workspace(t, dir)
+	for _, tc := range []struct{ name, body, ct string }{
+		{"movie.MP4", "\x00\x00\x00\x18ftypisom", "video/mp4"},
+		{"movie.webm", "\x1a\x45\xdf\xa3video", "video/webm"},
+		{"tag.mp3", "ID3audio", "audio/mpeg"},
+		{"frame.mp3", "\xff\xfbaudio", "audio/mpeg"},
+		{"sound.wav", "RIFF\x10\x00\x00\x00WAVEdata", "audio/wav"},
+		{"sound.ogg", "OggSaudio", "audio/ogg"},
+		{"音乐.m4a", "\x00\x00\x00\x18ftypM4A ", "audio/mp4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(file, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			SafeMedia(w, httptest.NewRequest("GET", "/", nil), root, tc.name)
+			if w.Code != 200 || w.Body.String() != tc.body {
+				t.Fatalf("status %d, body %q", w.Code, w.Body)
+			}
+			checkPreviewHeaders(t, w.Result().Header, tc.ct, "inline", tc.name)
+			if w.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" || w.Header().Get("Accept-Ranges") != "bytes" {
+				t.Fatal(w.Header())
+			}
+
+			for _, spoof := range []string{"<script>bad()</script>", "", tc.body[1:]} {
+				if err := os.WriteFile(file, []byte(spoof), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				w = httptest.NewRecorder()
+				req := httptest.NewRequest("GET", "/", nil)
+				req.Header.Set("Range", "bytes=0-3")
+				SafeMedia(w, req, root, tc.name)
+				if w.Code != 415 {
+					t.Fatalf("spoof %q: got %d", spoof, w.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestSafeSource(t *testing.T) {
+	dir := t.TempDir()
+	root := workspace(t, dir)
+	if err := root.MkdirAll("docs"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{"svg", "HTML", "htm", "md", "markdown", "json", "csv", "txt"} {
+		name := "报告\";\r\nInjected: value." + ext
+		rel := "docs/" + name
+		body := "<svg><script>alert('你好')</script></svg>\n"
+		if ext == "txt" {
+			body = strings.Repeat("x", 2<<20)
+		}
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		SafeSource(w, root, rel)
+		if w.Code != 200 || w.Body.String() != body {
+			t.Fatalf("%s: status %d, length %d", ext, w.Code, w.Body.Len())
+		}
+		checkPreviewHeaders(t, w.Result().Header, "text/plain; charset=utf-8", "attachment", name)
+	}
+}
+
+func TestMediaAndSourceRejections(t *testing.T) {
+	dir := t.TempDir()
+	root := workspace(t, dir)
+	for name, body := range map[string]string{
+		"valid.mp3": "ID3audio", "valid.txt": "hello", "wrong.bin": "OggS",
+		"binary.csv": "ok\x00", "invalid.md": "hello\xff", "bad.mp3": "\xff\xdf",
+		"bad.wav": "RIFF1234AVI ", "bad.mp4": "ftyp1234", "bad.m4a": "1234fty",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, size := range map[string]int64{"valid.mp3": 128 << 20, "valid.txt": 2 << 20} {
+		if err := os.Symlink(name, filepath.Join(dir, "link-"+name)); err != nil {
+			t.Fatal(err)
+		}
+		if err := root.MkdirAll("dir-" + name); err != nil {
+			t.Fatal(err)
+		}
+		big := filepath.Join(dir, "big-"+name)
+		if err := os.WriteFile(big, []byte("ID3"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(big, size+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(".", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name          string
+		media, source int
+	}{
+		{"link-valid.mp3", 404, 404}, {"link-valid.txt", 404, 404},
+		{"dir-valid.mp3", 404, 404}, {"dir-valid.txt", 404, 404},
+		{"link/valid.mp3", 404, 404}, {"link/valid.txt", 404, 404},
+		{"../valid.mp3", 404, 404}, {"../valid.txt", 404, 404},
+		{"missing.mp3", 404, 404}, {"missing.txt", 404, 404},
+		{"wrong.bin", 415, 415}, {"binary.csv", 415, 415}, {"invalid.md", 415, 415},
+		{"bad.mp3", 415, 415}, {"bad.wav", 415, 415}, {"bad.mp4", 415, 415}, {"bad.m4a", 415, 415},
+		{"big-valid.mp3", 413, 415}, {"big-valid.txt", 415, 413},
+	} {
+		w := httptest.NewRecorder()
+		SafeMedia(w, httptest.NewRequest("GET", "/", nil), root, tc.name)
+		if w.Code != tc.media {
+			t.Errorf("media %q: got %d, want %d", tc.name, w.Code, tc.media)
+		}
+		w = httptest.NewRecorder()
+		SafeSource(w, root, tc.name)
+		if w.Code != tc.source {
+			t.Errorf("source %q: got %d, want %d", tc.name, w.Code, tc.source)
+		}
+	}
+}

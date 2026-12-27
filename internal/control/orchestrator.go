@@ -29,6 +29,11 @@ type Config struct {
 	ModelCatalog            func(context.Context) ([]modelcatalog.ProviderCatalog, error)
 	GatewayURL, DelegateURL string
 	LeaseTTLSeconds         int64
+	// Limits count the root at depth zero. Completed children count toward
+	// the tree limit until their root finishes.
+	MaxDepth              int
+	MaxConcurrentChildren int
+	MaxTreeChildren       int
 	// Acquire holds sandbox activity and returns its authenticated runner and release function.
 	Acquire func(ctx context.Context, userID, sandboxID string) (contract.TurnRunnerClient, func(), error)
 	// Resolve maps an allowed model or "auto" and optional child hint to a configured engine and model.
@@ -48,6 +53,15 @@ func NewOrchestrator(cfg Config) *Orchestrator {
 	if cfg.LeaseTTLSeconds <= 0 {
 		cfg.LeaseTTLSeconds = 1800
 	}
+	if cfg.MaxDepth <= 0 {
+		cfg.MaxDepth = 2
+	}
+	if cfg.MaxConcurrentChildren <= 0 {
+		cfg.MaxConcurrentChildren = 4
+	}
+	if cfg.MaxTreeChildren <= 0 {
+		cfg.MaxTreeChildren = 16
+	}
 	return &Orchestrator{cfg: cfg}
 }
 
@@ -65,26 +79,57 @@ type turnPrompt struct {
 
 var (
 	ErrForbidden      = errors.New("turn access denied")
+	ErrChildLimit     = errors.New("subagent limit reached")
 	ErrInvalidRequest = errors.New("invalid turn request")
 )
 
+// Admission holds gate for the entire launch. The separate mutex protects
+// reservations across siblings without serializing remote service calls.
+type taskTree struct {
+	gate  sync.RWMutex
+	mu    sync.Mutex
+	total int
+}
+
+func (t *task) hasCapacity(cfg Config) bool {
+	t.tree.mu.Lock()
+	defer t.tree.mu.Unlock()
+	return t.canReserve(cfg)
+}
+
+func (t *task) canReserve(cfg Config) bool {
+	return t.depth < cfg.MaxDepth && t.active < cfg.MaxConcurrentChildren && t.tree.total < cfg.MaxTreeChildren
+}
+
+func (t *task) reserve(cfg Config) bool {
+	t.tree.mu.Lock()
+	defer t.tree.mu.Unlock()
+	if !t.canReserve(cfg) {
+		return false
+	}
+	t.active++
+	t.tree.total++
+	return true
+}
+
 type task struct {
-	turn    contract.Turn // immutable running identity
-	parent  *task
-	runner  contract.TurnRunnerClient
-	release func()
-	// A shared read lock admits concurrent launches. Stopping any subtree
-	// briefly takes the write lock to close admission before revocation.
-	gate       *sync.RWMutex
-	children   sync.Map // ID -> *task
-	ctx        context.Context
-	cancel     context.CancelFunc
-	stopOnce   sync.Once
-	done       chan struct{}
-	result     contract.DelegateResult // published by closing done
-	err        error
-	sequence   int64
-	leaseToken string // scrub opaque bearer echoes before persistence
+	turn        contract.Turn // immutable running identity
+	parent      *task
+	runner      contract.TurnRunnerClient
+	release     func()
+	tree        *taskTree
+	depth       int
+	active      int // immediate children, guarded by tree.mu
+	title, role string
+	children    sync.Map // ID -> *task
+	ctx         context.Context
+	cancel      context.CancelFunc
+	stopOnce    sync.Once
+	done        chan struct{}
+	result      contract.DelegateResult // published by closing done
+	err         error
+	sequence    int64
+	leaseToken  string // scrub opaque bearer echoes before persistence
 }
 
 // Re-read the catalog after Acquire too: provisioning, visibility and policy
@@ -120,24 +165,46 @@ func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (cont
 			ID: id, RootTurnID: id, UserID: req.UserID, SandboxID: req.SandboxID,
 			ThreadID: req.ThreadID, RequestedMode: mode, Effort: req.Effort,
 		},
-		runner: runner, release: release, gate: &sync.RWMutex{},
+		runner: runner, release: release, tree: &taskTree{},
 	}
 	if req.EnginePrompt == "" {
 		req.EnginePrompt = req.Prompt
 	}
-	if err := o.start(ctx, t, turnPrompt{display: req.Prompt, engine: req.EnginePrompt}, ""); err != nil {
+	if err := o.start(ctx, t, turnPrompt{display: req.Prompt, engine: req.EnginePrompt}); err != nil {
 		return contract.Turn{}, err
 	}
 	return t.turn, nil
 }
 
-func (o *Orchestrator) start(ctx context.Context, t *task, prompt turnPrompt, hint contract.EngineKind) error {
-	t.gate.RLock()
-	engine, err := o.launch(ctx, t, prompt, hint)
-	t.gate.RUnlock()
+func (o *Orchestrator) start(ctx context.Context, t *task, prompt turnPrompt) error {
+	t.tree.gate.RLock()
+	if t.parent != nil && !t.parent.reserve(o.cfg) {
+		t.tree.gate.RUnlock()
+		return ErrChildLimit
+	}
+	engine, err := o.launch(ctx, t, prompt)
+	if err != nil {
+		o.tasks.Delete(t.turn.ID)
+		if t.cancel != nil {
+			t.cancel()
+		}
+		if t.parent != nil {
+			t.tree.mu.Lock()
+			t.tree.total--
+			if t.done == nil {
+				t.parent.active--
+			}
+			t.tree.mu.Unlock()
+		}
+	}
+	t.tree.gate.RUnlock()
 	if err != nil {
 		if t.done != nil {
 			o.finish(t, contract.TurnFailed, "", err)
+			if t.parent != nil {
+				t.parent.children.Delete(t.turn.ID)
+				o.forget(t)
+			}
 		} else if t.release != nil {
 			t.release()
 		}
@@ -147,7 +214,7 @@ func (o *Orchestrator) start(ctx context.Context, t *task, prompt turnPrompt, hi
 	return nil
 }
 
-func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt, hint contract.EngineKind) (contract.EngineRunner, error) {
+func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (contract.EngineRunner, error) {
 	p := o.cfg.Policy()
 	base := context.Background()
 	if t.parent != nil {
@@ -164,7 +231,7 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt, h
 	} else if _, err := o.validateSelection(ctx, p, t.turn.RequestedMode, t.turn.Effort); err != nil {
 		return nil, err
 	}
-	engine, model, err := o.cfg.Resolve(hint, t.turn.RequestedMode)
+	engine, model, err := o.cfg.Resolve("", t.turn.RequestedMode)
 	if err != nil {
 		return nil, err
 	}
@@ -213,14 +280,24 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt, h
 		return nil, err
 	}
 	spec.TurnID, spec.ParentTurnID, spec.RootTurnID = turn.ID, turn.ParentTurnID, turn.RootTurnID
-	handle, err := t.runner.StartRun(ctx, spec)
+	if t.parent != nil {
+		if err := o.validateChildLaunch(ctx, t); err != nil {
+			return nil, err
+		}
+	}
+	// A fast CLI may initialize MCP before the StartRun response arrives.
+	startCtx, cancelStart := context.WithCancel(ctx)
+	defer cancelStart()
+	stop := context.AfterFunc(t.ctx, cancelStart)
+	defer stop()
+	o.tasks.Store(turn.ID, t)
+	handle, err := t.runner.StartRun(startCtx, spec)
 	if err != nil {
 		return nil, err
 	}
 	if handle.TurnID != turn.ID {
 		return nil, errors.New("unexpected runner turn ID")
 	}
-	o.tasks.Store(turn.ID, t)
 	return engine, nil
 }
 
@@ -335,7 +412,7 @@ func (o *Orchestrator) stop(t *task, status contract.TurnStatus) {
 		if status == contract.TurnCanceled {
 			t.cancel()
 		}
-		t.gate.Lock()
+		t.tree.gate.Lock()
 		inherited := t.parent != nil && t.parent.ctx.Err() != nil
 		if inherited {
 			status = contract.TurnCanceled
@@ -352,7 +429,7 @@ func (o *Orchestrator) stop(t *task, status contract.TurnStatus) {
 			return !kill
 		})
 		t.cancel()
-		t.gate.Unlock()
+		t.tree.gate.Unlock()
 		t.result = contract.DelegateResult{TaskID: t.turn.ID, Status: status}
 		if inherited {
 			return
@@ -388,6 +465,10 @@ func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string
 	if t.parent == nil {
 		o.forget(t)
 		t.release()
+	} else {
+		t.tree.mu.Lock()
+		t.parent.active--
+		defer t.tree.mu.Unlock()
 	}
 	close(t.done)
 }

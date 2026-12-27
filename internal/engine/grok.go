@@ -20,6 +20,11 @@ func (Grok) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 	}
 	spec.Env["GROK_XAI_API_BASE_URL"] = strings.TrimRight(in.GatewayURL, "/") + "/xai/v1"
 	spec.Env["XAI_API_KEY"] = in.Lease.Token
+	if in.DelegateURL != "" {
+		// turn-runner supplies the isolated TOML template. Grok expands
+		// both endpoint and Authorization header from this run's env.
+		spec.Env["YUMIBOT_MCP_URL"] = in.DelegateURL
+	}
 	if in.Turn.Effort != "" {
 		spec.Args = append(spec.Args, "--reasoning-effort", in.Turn.Effort)
 	}

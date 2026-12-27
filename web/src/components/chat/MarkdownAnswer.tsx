@@ -1,47 +1,50 @@
-import { useEffect, useState, type AnchorHTMLAttributes, type ImgHTMLAttributes } from "react"
-import { Streamdown, defaultRemarkPlugins, type PluginConfig } from "streamdown"
+import { useState, type AnchorHTMLAttributes } from "react"
+import { Eye } from "lucide-react"
+import { Streamdown, defaultRemarkPlugins } from "streamdown"
 import "streamdown/styles.css"
-import { remarkSandboxLinks } from "./sandboxLinks"
+import { FilePreview } from "@/components/sandbox/FilePreview"
+import { previewKind } from "@/components/sandbox/fileTypes"
+import { Button } from "@/components/ui/button"
+import { ImagePreview, InsideLink } from "./ImagePreview"
+import { useMarkdownPlugins } from "./markdownPlugins"
+import { remarkSandboxLinks, workspaceApiPath } from "./sandboxLinks"
 
 const remarkPlugins = [...Object.values(defaultRemarkPlugins), remarkSandboxLinks]
 
-function MarkdownImage({ className, ...props }: ImgHTMLAttributes<HTMLImageElement>) {
+type LinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & { node?: unknown }
+
+function MarkdownLink({ href, target, rel, node: _node, children, ...props }: LinkProps) {
+  const [open, setOpen] = useState(false)
+  const path = href && workspaceApiPath(href, "download")
   return (
-    <img {...props} loading="lazy"
-      className={className ?? "my-2 block max-h-[480px] max-w-full rounded-xl border border-border/60 bg-muted/20 object-contain"} />
+    <>
+      <a {...props} href={href}
+        download={path ? "" : undefined}
+        target={path ? undefined : target}
+        rel={path ? undefined : rel}
+        className="font-medium text-foreground underline underline-offset-4 hover:opacity-80">
+        <InsideLink value>{children}</InsideLink>
+      </a>
+      {path && previewKind(path) && <>
+        <Button variant="ghost" size="icon-xs" className="ml-1 align-middle" aria-label={`Preview ${path}`}
+          title="Preview" onClick={() => setOpen(true)}><Eye /></Button>
+        {open && <FilePreview path={path} close={() => setOpen(false)} />}
+      </>}
+    </>
   )
 }
 
-function MarkdownLink({ href, target, rel, ...props }: AnchorHTMLAttributes<HTMLAnchorElement>) {
-  const isDownload = typeof href === "string" && href.startsWith("/api/sandbox/download?")
-  return (
-    <a {...props} href={href}
-      download={isDownload ? "" : undefined}
-      target={isDownload ? undefined : target}
-      rel={isDownload ? undefined : rel}
-      className="font-medium text-foreground underline underline-offset-4 hover:opacity-80" />
-  )
-}
+const components = { img: ImagePreview, a: MarkdownLink }
 
-const components = { img: MarkdownImage, a: MarkdownLink }
-
-// Keep Shiki off the path for ordinary prose and load it at the first code fence.
 export default function MarkdownAnswer({ text, live }: { text: string; live: boolean }) {
-  const [plugins, setPlugins] = useState<PluginConfig>()
-  const hasCode = /`{3}|~{3}/.test(text)
-  useEffect(() => {
-    if (!hasCode) return
-    void import("@streamdown/code").then(({ code }) => setPlugins({ code })).catch(() => {
-      // A failed optional highlight download still leaves readable, copyable code.
-    })
-  }, [hasCode])
-
+  const plugins = useMarkdownPlugins(text)
   return (
-    <Streamdown className="min-w-0 space-y-3 [--text-sm:0.875rem] text-sm leading-relaxed [overflow-wrap:anywhere]"
+    <Streamdown className="markdown-answer min-w-0 space-y-3 [--text-sm:0.875rem] text-sm leading-relaxed [overflow-wrap:anywhere]"
       mode={live ? "streaming" : "static"} isAnimating={live}
+      tableMaxHeight={0}
       animated={live && !matchMedia("(prefers-reduced-motion: reduce)").matches}
       remarkPlugins={remarkPlugins} components={components}
-      plugins={plugins} controls={{ code: { copy: true, download: false } }}>
+      plugins={plugins} controls={{ code: { copy: true, download: true }, table: { copy: true, download: true, fullscreen: true } }}>
       {text}
     </Streamdown>
   )

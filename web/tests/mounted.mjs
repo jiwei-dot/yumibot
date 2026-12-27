@@ -4,7 +4,7 @@ import { createServer } from "vite"
 import { act } from "react"
 
 export async function mounted(t, aliases = {}) {
-  const { window } = new JSDOM("<div id='root'></div>", { pretendToBeVisual: true, url: "https://example.org" })
+  const { window } = new JSDOM("<!doctype html><div id='root'></div>", { pretendToBeVisual: true, url: "https://example.org" })
   window.WebSocket = class { close() {} }
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
   window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }

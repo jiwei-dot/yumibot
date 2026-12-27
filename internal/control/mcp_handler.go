@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/policy"
 )
 
 // MCPHandler exposes the stateless JSON response mode of Streamable HTTP.
@@ -15,10 +16,18 @@ func (o *Orchestrator) MCPHandler() http.Handler {
 	return http.HandlerFunc(o.serveMCP)
 }
 
+const instructions = "YumiBot supports managed cross-model subagents. Call orchestrator_capabilities to discover live connected providers, models, and reasoning efforts (such as Codex, Claude, Grok, and Antigravity/Gemini). Use delegate_task to run delegated subagent work, and task_status / wait_task / cancel_task to track or cancel async subagents. Never probe local CLI binaries, login state, or credential files in the shell to determine provider availability. If MCP tools are deferred, search the YumiBot MCP namespace."
+
 var tools = json.RawMessage(`[
- {"name":"delegate_task","description":"Run a child task. Use async to start without waiting.","inputSchema":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"engine_hint":{"type":"string"},"mode":{"enum":["wait","async"]}}}},
- {"name":"wait_task","description":"Wait for all selected child tasks.","inputSchema":{"type":"object","required":["task_ids"],"properties":{"task_ids":{"type":"array","items":{"type":"string"},"minItems":1}}}},
- {"name":"cancel_task","description":"Cancel a child task and its descendants.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}}
+ {"name":"orchestrator_capabilities","description":"Discover connected providers, models, reasoning efforts and limits for cross-model subagents (child agents) including Codex, Claude, Grok and Antigravity/Gemini. Call before delegate_task.","inputSchema":{"type":"object","properties":{}}},
+ {"name":"delegate_task","description":"Run a managed child agent or cross-model subagent on Codex, Claude, Grok or Antigravity/Gemini. Choose a provider engine, model and effort from orchestrator_capabilities, or omit for auto. Returns the answer by default or a task_id in async mode.","inputSchema":{"type":"object","properties":{
+   "task":{"type":"string","description":"Required instructions for the child agent unless prompt is supplied."},"prompt":{"type":"string","description":"Legacy alias for task."},
+   "engine":{"type":"string","enum":["auto","codex","claude","grok","antigravity"]},"engine_hint":{"type":"string","description":"Legacy alias for engine."},
+   "model":{"type":"string","description":"Visible model ID for this engine."},"effort":{"type":"string","description":"Reasoning effort supported by the selected model."},
+   "title":{"type":"string"},"role":{"type":"string"},"mode":{"type":"string","enum":["wait","async"],"default":"wait"}}}},
+ {"name":"task_status","description":"Check a delegated subagent without waiting. Returns child agent status, engine, model, effort and finished summary or error.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}},
+ {"name":"wait_task","description":"Wait for all selected async subagents and return each child agent answer or error.","inputSchema":{"type":"object","required":["task_ids"],"properties":{"task_ids":{"type":"array","items":{"type":"string"},"minItems":1}}}},
+ {"name":"cancel_task","description":"Cancel a delegated subagent and all its descendant child agents, including cross-model work.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}}
 ]`)
 
 type object = map[string]any
@@ -78,7 +87,7 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Method {
 	case "initialize":
-		reply("result", object{"protocolVersion": "2025-03-26", "capabilities": object{"tools": object{}}, "serverInfo": object{"name": "delegation", "version": "1"}})
+		reply("result", object{"instructions": instructions, "protocolVersion": "2025-03-26", "capabilities": object{"tools": object{}}, "serverInfo": object{"name": "delegation", "version": "1"}})
 	case "ping":
 		reply("result", object{})
 	case "tools/list":
@@ -87,6 +96,13 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 		var result any
 		args := req.Params.Arguments
 		switch req.Params.Name {
+		case "orchestrator_capabilities":
+			result, err = o.capabilities(ctx, parent)
+		case "task_status":
+			var in contract.TaskStatusRequest
+			if err = json.Unmarshal(args, &in); err == nil {
+				result, err = o.taskStatus(ctx, parent, in)
+			}
 		case "delegate_task":
 			var in contract.DelegateRequest
 			if err = json.Unmarshal(args, &in); err == nil {
@@ -113,6 +129,14 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			var typeErr *json.UnmarshalTypeError
+			if errors.Is(err, policy.ErrModelNotAllowed) {
+				fail(-32602, policy.ErrModelNotAllowed.Error())
+				return
+			}
+			if errors.Is(err, ErrChildLimit) {
+				fail(-32602, ErrChildLimit.Error())
+				return
+			}
 			if errors.Is(err, ErrInvalidRequest) || errors.As(err, &typeErr) || !json.Valid(args) {
 				fail(-32602, "Invalid parameters")
 				return

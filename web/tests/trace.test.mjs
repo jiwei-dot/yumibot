@@ -293,4 +293,85 @@ test("turn projection and mounted chat", async t => {
     assert.equal(ext.hasAttribute("download"), false)
     assert.match(container.querySelector("code").textContent, /sandbox:\/workspace\/literal\.png/)
   })
+
+  await t.test("articles and the sticky composer share one scroll column and Jump to latest resumes following", async t => {
+    const { ChatThread } = await server.ssrLoadModule("/src/components/chat/ChatThread.tsx")
+    captureSocket(t)
+    const turn = { ...root, prompt: "Hello", status: "succeeded", events: [answer, succeeded] }
+    t.mock.method(globalThis, "fetch", async () => Response.json({ turns: [turn] }))
+    let resize
+    t.mock.method(globalThis, "ResizeObserver", class extends ResizeObserver {
+      constructor(callback) { super(); resize = callback }
+    })
+    await mount(t, ChatThread)({ id: "t", config: { user: { id: "u" }, policy: {} } })
+    const column = find("article").parentElement
+    const viewport = column.parentElement
+    const dock = find("form").parentElement
+    assert.ok(viewport.classList.contains("overflow-y-auto"))
+    for (const token of ["mx-auto", "w-full", "max-w-3xl", "px-5", "sm:px-8"]) {
+      assert.ok(column.classList.contains(token), token)
+    }
+    assert.equal(dock.parentElement, column)
+    assert.ok(dock.matches(".sticky.bottom-0.z-10"))
+    assert.doesNotMatch(dock.className, /(?:^|[\s:])(?:max-w|p[xlr]?|m[xlr]?)-/)
+
+    // JSDOM has no layout or automatic scroll events.
+    Object.defineProperties(viewport, {
+      scrollHeight: { value: 1200, writable: true },
+      clientHeight: { value: 400 },
+    })
+    const scroll = () => act(async () => { viewport.dispatchEvent(new window.Event("scroll")) })
+    viewport.scrollTop = 200
+    await scroll()
+    await act(async () => resize())
+    assert.equal(viewport.scrollTop, 200)
+    const jump = byName("Jump to latest")
+    assert.equal(jump.parentElement, dock)
+    await press(jump)
+    assert.ok(viewport.scrollTop >= 800)
+    await scroll()
+    assert.equal(byName("Jump to latest"), null)
+    viewport.scrollHeight = 1800
+    await act(async () => resize())
+    assert.ok(viewport.scrollTop >= 1400)
+  })
+
+  await t.test("sending renders the user prompt optimistically and rolls back cleanly on error", async t => {
+    const { ChatThread } = await server.ssrLoadModule("/src/components/chat/ChatThread.tsx")
+    captureSocket(t)
+    const sendPromise = Promise.withResolvers()
+    let calls = 0
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      calls++
+      if (init?.method === "POST" && String(url).endsWith("/turns")) return sendPromise.promise
+      return Response.json({ turns: [] })
+    })
+    const render = mount(t, ChatThread)
+    const config = {
+      user: { id: "u", role: "user" },
+      policy: { allow_model_selection: false, show_execution_details: false, allow_multi_agent: false },
+      model_catalog: [],
+    }
+    await render({ id: "t-opt", config, openProviders: () => {}, onCreated: () => {} })
+    const input = find('textarea[aria-label="Message"]')
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set
+    await act(async () => {
+      setter.call(input, "Instant message")
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+    await press(byName("Send"))
+    // Immediately cleared and rendered BEFORE the POST resolves!
+    assert.equal(input.value, "")
+    assert.equal(find("article").nextElementSibling, input.closest(".sticky"))
+    assert.match(container.textContent, /Instant message/)
+    assert.match(container.textContent, /Working…/)
+    // Now reject the POST -> rollback bubble and restore draft
+    await act(async () => {
+      sendPromise.resolve(new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500 }))
+      await new Promise(r => setTimeout(r, 0))
+    })
+    assert.equal(input.value, "Instant message")
+    assert.equal(container.querySelectorAll("article").length, 0)
+    assert.ok(calls >= 2)
+  })
 })

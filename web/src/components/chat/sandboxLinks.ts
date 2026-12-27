@@ -60,3 +60,9 @@ function rewrite(node: MarkdownNode) {
 export function remarkSandboxLinks() {
   return (tree: MarkdownNode) => { rewrite(tree) }
 }
+
+// Only recover paths from our own URLs, never from another host's query string.
+export function workspaceApiPath(url: string, action: "preview" | "download") {
+  if (!url.startsWith(`/api/sandbox/${action}?`)) return null
+  return new URLSearchParams(url.slice(url.indexOf("?") + 1)).get("path")
+}

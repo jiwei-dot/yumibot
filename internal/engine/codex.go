@@ -11,6 +11,8 @@ import (
 
 type Codex struct{}
 
+const delegationGuidance = "Use YumiBot MCP for cross-model subagents. Search deferred tools for orchestrator_capabilities, then use delegate_task and task_status, wait_task or cancel_task. Never probe local CLIs, logins or credentials for provider availability."
+
 func (Codex) Kind() contract.EngineKind { return contract.EngineCodex }
 
 func (Codex) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
@@ -44,7 +46,8 @@ func (Codex) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 	if in.DelegateURL != "" {
 		spec.Env["CODEX_MCP_TOKEN"] = in.Lease.Token
 		spec.Args = append(spec.Args, "-c", "mcp_servers.yumibot.url="+strconv.Quote(in.DelegateURL),
-			"-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`)
+			"-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`,
+			"-c", "developer_instructions="+strconv.Quote(delegationGuidance))
 	}
 	if in.SessionID != "" {
 		spec.Args = append(spec.Args, in.SessionID)

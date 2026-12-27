@@ -8,12 +8,13 @@ import { MessageActions } from "./MessageActions"
 const MarkdownAnswer = memo(lazy(() => import("./MarkdownAnswer")))
 
 interface Props {
+  threadId?: string
   turn: Turn
   details: boolean
   subagents?: Turn[]
 }
 
-export const AssistantTurn = memo(function AssistantTurn({ turn, details, subagents }: Props) {
+export const AssistantTurn = memo(function AssistantTurn({ threadId, turn, details, subagents }: Props) {
   const view = deriveTurnView(turn, details, subagents)
   const { answer, files, error, live } = view
   return (
@@ -23,7 +24,7 @@ export const AssistantTurn = memo(function AssistantTurn({ turn, details, subage
       {answer && <Suspense fallback={<p className="whitespace-pre-wrap wrap-anywhere">{answer}</p>}>
         <MarkdownAnswer text={answer} live={live} />
       </Suspense>}
-      {!!files.length && <FileCards files={files} />}
+      {!!files.length && <FileCards threadId={threadId} files={files} />}
       {turn.status === "canceled" ? <p className="text-sm text-muted-foreground">Stopped</p> :
         (error || turn.status === "failed") && <p role="alert" className="text-sm text-destructive">{error || "Couldn’t finish this task."}</p>}
       {!live && answer && <MessageActions answer={answer} timestamp={view.finishedAt ?? view.startedAt}

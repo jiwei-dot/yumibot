@@ -121,6 +121,8 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/threads/{id}", s.thread)
 	api("DELETE /api/threads/{id}", s.deleteThread)
 	api("POST /api/threads/{id}/attachments", s.upload)
+	api("GET /api/threads/{id}/attachments/{attachmentID}/preview", s.attachmentPreview)
+	api("GET /api/threads/{id}/attachments/{attachmentID}/download", s.attachmentDownload)
 	api("POST /api/threads/{id}/turns", s.start)
 	api("POST /api/turns/{id}/cancel", s.cancel)
 	api("GET /api/sandbox", s.sandboxAction)
@@ -129,6 +131,8 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/sandbox/files", s.files)
 	api("GET /api/sandbox/download", s.download)
 	api("GET /api/sandbox/preview", s.preview)
+	api("GET /api/sandbox/media", s.media)
+	api("GET /api/sandbox/source", s.source)
 	api("GET /api/sandbox/vnc", s.vnc)
 	api("GET /api/events", s.events)
 	admin := func(pattern string, fn endpoint) { m.HandleFunc(pattern, s.protected(true, fn)) }
