@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/control"
 	"github.com/jiwei-dot/yumibot/internal/store"
 )
@@ -21,10 +20,9 @@ func (s *Server) listInvites(w http.ResponseWriter, r *http.Request, _ store.Use
 
 func (s *Server) createInvite(w http.ResponseWriter, r *http.Request, admin store.User) error {
 	var in *struct {
-		QuotaPreset  contract.QuotaPreset `json:"quota_preset"`
-		Label        string               `json:"label"`
-		MaxUses      int                  `json:"max_uses"`
-		ExpiresHours int                  `json:"expires_hours"`
+		Label        string `json:"label"`
+		MaxUses      int    `json:"max_uses"`
+		ExpiresHours int    `json:"expires_hours"`
 	}
 	if err := decode(w, r, &in); err != nil || in == nil || in.ExpiresHours < 0 || in.ExpiresHours > 8760 {
 		return control.ErrInvalidRequest
@@ -37,9 +35,7 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request, admin stor
 		expiry := time.Now().UTC().Add(time.Duration(in.ExpiresHours) * time.Hour)
 		expiresAt = &expiry
 	}
-	invite, code, err := s.db.CreateInviteWithOptions(r.Context(), admin.ID, store.CreateInviteOptions{
-		Label: in.Label, MaxUses: in.MaxUses, ExpiresAt: expiresAt, QuotaPreset: in.QuotaPreset,
-	})
+	invite, code, err := s.db.CreateInvite(r.Context(), admin.ID, in.Label, in.MaxUses, expiresAt)
 	if err != nil {
 		return err
 	}

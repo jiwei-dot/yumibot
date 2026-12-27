@@ -211,8 +211,7 @@ func TestSettingsAndQuotas(t *testing.T) {
 	users, err := s.Users(ctx)
 	must(t, err)
 	a.HasQuotaOverride = true
-	invited, _ := contract.PresetQuota(contract.PresetInvited)
-	if !reflect.DeepEqual(users, []UserQuota{{a, q}, {b, invited}}) {
+	if !reflect.DeepEqual(users, []UserQuota{{a, q}, {b, contract.UserQuota{}}}) {
 		t.Fatalf("%+v", users)
 	}
 	must(t, s.DeleteUser(ctx, a.ID))
@@ -574,10 +573,11 @@ func TestQuotaUpgradeAndPresetRedemption(t *testing.T) {
 	must(t, err)
 	must(t, s.CreateTurn(ctx, contract.Turn{ID: "root", RootTurnID: "root", ThreadID: th.ID, UserID: legacy.ID}, "prompt"))
 	_, err = s.db.Exec(`ALTER TABLE users DROP COLUMN status;
- ALTER TABLE invites DROP COLUMN quota_preset;
- ALTER TABLE user_quotas DROP COLUMN policy_json;
- UPDATE user_quotas SET daily_api_micros=12,root_turn_api_micros=7,requests_per_minute=9;
- INSERT INTO settings(key,value_json) VALUES('quota/'||?,'{"daily_api_micros":77}')`, admin.ID)
+ ALTER TABLE user_quotas DROP COLUMN policy_json;`)
+	must(t, err)
+	_, err = s.db.Exec(`INSERT INTO user_quotas(user_id,daily_api_micros,root_turn_api_micros,requests_per_minute) VALUES(?,12,7,9)`, legacy.ID)
+	must(t, err)
+	_, err = s.db.Exec(`INSERT INTO settings(key,value_json) VALUES('quota/'||?,'{"daily_api_micros":77}')`, admin.ID)
 	must(t, err)
 	must(t, s.Close())
 	for range 2 {
@@ -603,7 +603,7 @@ func TestQuotaUpgradeAndPresetRedemption(t *testing.T) {
 	q, err := s.EffectiveQuota(ctx, u.ID)
 	must(t, err)
 	invited, _ := contract.PresetQuota(contract.PresetInvited)
-	if u.Status != contract.UserActive || !u.HasQuotaOverride || !reflect.DeepEqual(q, invited) {
+	if u.Status != contract.UserActive || u.HasQuotaOverride || !reflect.DeepEqual(q, invited) {
 		t.Fatal(u, q)
 	}
 	must(t, s.ResetQuota(ctx, admin.ID))

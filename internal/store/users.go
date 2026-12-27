@@ -46,7 +46,6 @@ func (s *Store) CreateUserWithInvite(ctx context.Context, email, username string
 			return err
 		}
 		u.CreatedAt = time.Now().UTC()
-		var preset contract.QuotaPreset
 		role := "admin"
 		if exists {
 			role = "user"
@@ -55,8 +54,8 @@ func (s *Store) CreateUserWithInvite(ctx context.Context, email, username string
 				return ErrInvalidInvite
 			}
 			hash := sha256.Sum256([]byte(code))
-			err := tx.QueryRowContext(ctx, `UPDATE invites SET used_count=used_count+1
- WHERE code_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND used_count<max_uses RETURNING quota_preset`, hash[:], u.CreatedAt).Scan(&preset)
+			err := changed(tx.ExecContext(ctx, `UPDATE invites SET used_count=used_count+1
+ WHERE code_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND used_count<max_uses`, hash[:], u.CreatedAt))
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrInvalidInvite
 			}
@@ -69,15 +68,7 @@ func (s *Store) CreateUserWithInvite(ctx context.Context, email, username string
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrDuplicateUser
 		}
-		if err != nil || preset == "" {
-			return err
-		}
-		q, ok := contract.PresetQuota(preset)
-		if !ok {
-			return ErrInvalidInvite
-		}
-		u.HasQuotaOverride = true
-		return saveQuota(ctx, tx, u.ID, q)
+		return err
 	})
 	if err != nil {
 		return User{}, err

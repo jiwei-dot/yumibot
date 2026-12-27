@@ -112,12 +112,13 @@ test("mounted usage and limits", async t => {
       return quota
     })
     await press(action("Invited"))
-    assert.equal(find("input[name='5h']").value, "1")
-    assert.equal(find("input[name=root]").value, "0.5")
-    await press(byName("5h rolling unlimited"))
     assert.ok(find("input[name='5h']").disabled)
-    await press(byName("5h rolling unlimited"))
-    assert.equal(find("input[name='5h']").value, "1")
+    assert.equal(find("input[name='30d']").value, "20")
+    assert.equal(find("input[name=root]").value, "5")
+    await press(byName("30d rolling unlimited"))
+    assert.ok(find("input[name='30d']").disabled)
+    await press(byName("30d rolling unlimited"))
+    assert.equal(find("input[name='30d']").value, "20")
     await press(action("Admin"))
     assert.ok(find("input[name='5h']").disabled)
     assert.equal(find("input[name=rate]").value, "120")
@@ -139,14 +140,15 @@ test("mounted usage and limits", async t => {
     const button = label => [...ben.querySelectorAll("button")].find(b => b.textContent === label)
     await press(button("Edit"))
     await press(button("Invited"))
+    await press(ben.querySelector('[aria-label="5h rolling unlimited"]'))
     await input(ben.querySelector("input[name='5h']"), "0.123456")
     await press(ben.querySelector('[aria-label="30d rolling unlimited"]'))
     await press(ben.querySelector('[role="switch"]:not([aria-label])'))
     await press(action("Apply personal limits"))
     assert.deepEqual(calls.at(-1), ["PUT", "/api/admin/quotas/b%2B", {
-      ...quota, status: "active", preset: "custom", rolling_5h_micros: 123456, rolling_7d_micros: 5e6,
-      rolling_30d_micros: -1, root_budget_micros: 500000, daily_api_micros: 0, root_turn_api_micros: 0,
-      requests_per_minute: 10, max_active_roots: 1, max_parallel_requests: 2, allow_api_fallback: true,
+      ...quota, status: "active", preset: "custom", rolling_5h_micros: 123456, rolling_7d_micros: -1,
+      rolling_30d_micros: -1, root_budget_micros: 5e6, daily_api_micros: 20e6, root_turn_api_micros: 5e6,
+      requests_per_minute: 30, max_active_roots: 1, max_parallel_requests: 4, allow_api_fallback: true,
     }])
   })
 

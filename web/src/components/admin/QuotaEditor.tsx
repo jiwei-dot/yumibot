@@ -10,9 +10,9 @@ import { UnitInput } from "./UnitInput"
 // Numeric policy values mirror contract.PresetQuota. Never change account status or model permissions here.
 const presets = {
   invited: {
-    rolling_5h_micros: 1e6, rolling_7d_micros: 5e6, rolling_30d_micros: 15e6, root_budget_micros: 500_000,
-    daily_api_micros: 0, root_turn_api_micros: 0, requests_per_minute: 10,
-    max_active_roots: 1, max_parallel_requests: 2, allow_api_fallback: false,
+    rolling_5h_micros: -1, rolling_7d_micros: -1, rolling_30d_micros: 20e6, root_budget_micros: 5e6,
+    daily_api_micros: 20e6, root_turn_api_micros: 5e6, requests_per_minute: 30,
+    max_active_roots: 1, max_parallel_requests: 4, allow_api_fallback: false,
   },
   trusted: {
     rolling_5h_micros: 5e6, rolling_7d_micros: 25e6, rolling_30d_micros: 75e6, root_budget_micros: 2e6,

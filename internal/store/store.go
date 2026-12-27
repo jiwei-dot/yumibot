@@ -120,7 +120,6 @@ func Open(filename string) (*Store, error) {
 	if err := s.write(context.Background(), func(tx *sql.Tx) error {
 		for _, migration := range []struct{ table, column, sql string }{
 			{"users", "status", "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"},
-			{"invites", "quota_preset", "ALTER TABLE invites ADD COLUMN quota_preset TEXT NOT NULL DEFAULT 'invited'"},
 			{"user_quotas", "policy_json", "ALTER TABLE user_quotas ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''"},
 			{"turns", "effort", "ALTER TABLE turns ADD COLUMN effort TEXT NOT NULL DEFAULT ''"},
 			{"turns", "title", "ALTER TABLE turns ADD COLUMN title TEXT NOT NULL DEFAULT ''"},

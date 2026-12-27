@@ -513,7 +513,7 @@ test("mounted settings", async t => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } })
     t.after(() => { delete navigator.clipboard })
     const code = "ym-test+secret"
-    const invite = { id: "abc+", quota_preset: "trusted", label: "Team", code_prefix: "ym-test", max_uses: 5, used_count: 0,
+    const invite = { id: "abc+", label: "Team", code_prefix: "ym-test", max_uses: 5, used_count: 0,
       active: true, created_at: "2026-01-01T00:00:00Z", expires_at: "2026-01-08T00:00:00Z" }
     const revoked = { ...invite, active: false, revoked_at: "2026-01-02T00:00:00Z" }
     const { sent } = await shell(t, { invites: [] }, quota, { users: [] },
@@ -524,19 +524,19 @@ test("mounted settings", async t => {
     assert.equal(section.querySelector("h2").textContent, "Invite codes")
     assert.match(section.textContent, /No invite codes yet\./)
     await input(byName("Invite label"), " Team ")
-    for (const [name, value] of [["Quota preset", "Trusted — $5/5h, $25/7d"], ["Max uses", "5 uses"], ["Expiration", "7 days"]]) {
+    for (const [name, value] of [["Max uses", "5 uses"], ["Expiration", "7 days"]]) {
       await key(byName(name), "Enter")
       const option = [...document.querySelectorAll('[role="option"]')].find(item => item.textContent === value)
       await key(option, "Enter")
     }
     await press(action("Create invite"))
     assert.deepEqual(sent.slice(-2), [
-      ["POST", "/api/admin/invites", { label: "Team", max_uses: 5, expires_hours: 168, quota_preset: "trusted" }],
+      ["POST", "/api/admin/invites", { label: "Team", max_uses: 5, expires_hours: 168 }],
       ["GET", "/api/admin/invites", undefined],
     ])
     assert.equal(section.querySelector("code").textContent, code)
     const row = section.querySelector('[data-slot="settings-row"]')
-    assert.match(row.textContent, /Team.*ym-test….*0 \/ 5 used.*Expires.*Trusted.*Active/)
+    assert.match(row.textContent, /Team.*ym-test….*0 \/ 5 used.*Expires.*Active/)
     assert.ok(!row.textContent.includes(code))
     await press(action("Copy code"))
     await press(action("Copy link"))

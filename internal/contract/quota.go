@@ -53,15 +53,15 @@ func PresetQuota(preset QuotaPreset) (UserQuota, bool) {
 		return UserQuota{
 			Preset:              PresetInvited,
 			Status:              UserActive,
-			Rolling5hMicros:     Int64Ptr(1_000_000),
-			Rolling7dMicros:     Int64Ptr(5_000_000),
-			Rolling30dMicros:    Int64Ptr(15_000_000),
-			RootBudgetMicros:    Int64Ptr(500_000),
-			DailyAPIMicros:      0,
-			RootTurnAPIMicros:   0,
-			RequestsPerMinute:   10,
+			Rolling5hMicros:     Int64Ptr(QuotaUnlimited),
+			Rolling7dMicros:     Int64Ptr(QuotaUnlimited),
+			Rolling30dMicros:    Int64Ptr(20_000_000),
+			RootBudgetMicros:    Int64Ptr(5_000_000),
+			DailyAPIMicros:      20_000_000,
+			RootTurnAPIMicros:   5_000_000,
+			RequestsPerMinute:   30,
 			MaxActiveRoots:      IntPtr(1),
-			MaxParallelRequests: IntPtr(2),
+			MaxParallelRequests: IntPtr(4),
 			AllowAPIFallback:    false,
 		}, true
 	case PresetTrusted:

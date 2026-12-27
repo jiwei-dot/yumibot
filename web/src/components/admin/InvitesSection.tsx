@@ -1,13 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react"
 import { Check, Copy, Link } from "lucide-react"
 import { admin } from "@/api/client"
-import type { CreatedInvite, Invite, QuotaPreset } from "@/api/types"
+import type { CreatedInvite, Invite } from "@/api/types"
 import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { presetLabels } from "@/lib/usage"
 import { reportError } from "@/lib/utils"
 import { useSettings } from "@/components/settings/useSettings"
 
@@ -55,7 +54,6 @@ function status(invite: Invite) {
 export function InvitesSection() {
   const invites = useSettings(admin.invites)
   const [label, setLabel] = useState("")
-  const [preset, setPreset] = useState<QuotaPreset>("invited")
   const [uses, setUses] = useState("1")
   const [hours, setHours] = useState("24")
   const [created, setCreated] = useState<CreatedInvite>()
@@ -66,7 +64,7 @@ export function InvitesSection() {
     setBusy(true)
     try {
       const result = await admin.createInvite({
-        quota_preset: preset, label: label.trim() || undefined, max_uses: Number(uses), expires_hours: Number(hours),
+        label: label.trim() || undefined, max_uses: Number(uses), expires_hours: Number(hours),
       })
       setCreated(result)
       setLabel("")
@@ -97,13 +95,6 @@ export function InvitesSection() {
         <form className="flex flex-wrap gap-2" onSubmit={create}>
           <Input className="min-w-0 flex-[1_1_12rem]" placeholder="Label (optional)" aria-label="Invite label"
             value={label} onChange={e => setLabel(e.target.value)} disabled={busy} />
-          <Select value={preset} onValueChange={value => setPreset(value as QuotaPreset)} disabled={busy}>
-            <SelectTrigger aria-label="Quota preset"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="invited">Invited — $1/5h, $5/7d</SelectItem>
-              <SelectItem value="trusted">Trusted — $5/5h, $25/7d</SelectItem>
-            </SelectContent>
-          </Select>
           <Select value={uses} onValueChange={setUses} disabled={busy}>
             <SelectTrigger aria-label="Max uses"><SelectValue /></SelectTrigger>
             <SelectContent>
@@ -132,7 +123,6 @@ export function InvitesSection() {
             return (
               <SettingsRow key={invite.id} title={invite.label || prefix} description={details.filter(Boolean).join(" · ")}
                 control={<div className="flex items-center gap-2">
-                  {invite.quota_preset && <Badge variant="outline">{presetLabels[invite.quota_preset]}</Badge>}
                   <Badge variant={invite.active ? "secondary" : "outline"}>{status(invite)}</Badge>
                   {invite.active && <Button variant="outline" size="sm" disabled={busy || invites.refreshing}
                     onClick={() => revoke(invite.id)}>Revoke</Button>}

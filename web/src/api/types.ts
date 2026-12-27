@@ -7,7 +7,6 @@ export type QuotaPreset = "invited" | "trusted" | "admin" | "custom"
 export type AccessScope = "owner_only" | "shared"
 
 export interface Invite {
-  quota_preset?: QuotaPreset
   id: string
   code_prefix: string
   label: string
@@ -20,7 +19,6 @@ export interface Invite {
 }
 
 export interface CreateInvite {
-  quota_preset?: QuotaPreset
   label?: string
   max_uses?: number
   expires_hours?: number

@@ -428,8 +428,7 @@ func TestAdminQuotaOverrideAndReset(t *testing.T) {
 			}
 		}
 	}
-	invited, _ := contract.PresetQuota(contract.PresetInvited)
-	assertOverride(true, invited)
+	assertOverride(false, contract.UserQuota{})
 	f.call(t, admin, "PUT", path, `{"daily_api_micros":0,"root_turn_api_micros":0,"requests_per_minute":0}`, 200)
 	if f.gw.quotaID != user.ID || !reflect.DeepEqual(f.gw.quota, contract.UserQuota{}) {
 		t.Fatal("zero quota not synced")
@@ -1210,30 +1209,18 @@ func TestInvitePoliciesAndDefaultQuota(t *testing.T) {
 		t.Fatal(admin, f.gw.quota)
 	}
 	const invites = "/api/admin/invites"
-	f.call(t, admin, "POST", invites, `{"quota_preset":"custom"}`, 400)
-	var user browser
-	for _, preset := range []contract.QuotaPreset{contract.PresetInvited, contract.PresetTrusted, contract.PresetAdmin} {
-		body := `{}`
-		if preset != contract.PresetInvited {
-			body = fmt.Sprintf(`{"quota_preset":%q}`, preset)
-		}
-		var minted struct {
-			Invite store.Invite
-			Code   string
-		}
-		check(t, json.Unmarshal([]byte(f.call(t, admin, "POST", invites, body, 201)), &minted))
-		if minted.Invite.QuotaPreset != preset {
-			t.Fatal(minted.Invite)
-		}
-		user = f.registerWithInvite(t, "new-"+string(preset), minted.Code)
-		want, _ := contract.PresetQuota(preset)
-		q, err := f.db.EffectiveQuota(t.Context(), user.ID)
-		check(t, err)
-		if user.Role != "user" || !user.HasQuotaOverride || !reflect.DeepEqual(q, want) || f.gw.quotaID != user.ID || !reflect.DeepEqual(f.gw.quota, want) {
-			t.Fatal(user, q, f.gw.quota)
-		}
+	var minted struct {
+		Invite store.Invite
+		Code   string
 	}
-	contains(t, f.call(t, admin, "GET", invites, "", 200), true, `"quota_preset":"invited"`, `"quota_preset":"trusted"`, `"quota_preset":"admin"`)
+	check(t, json.Unmarshal([]byte(f.call(t, admin, "POST", invites, `{}`, 201)), &minted))
+	user := f.registerWithInvite(t, "new-user", minted.Code)
+	wantDefault, _ := contract.PresetQuota(contract.PresetInvited)
+	q, err := f.db.EffectiveQuota(t.Context(), user.ID)
+	check(t, err)
+	if user.Role != "user" || user.HasQuotaOverride || !reflect.DeepEqual(q, wantDefault) || f.gw.quotaID != user.ID || !reflect.DeepEqual(f.gw.quota, wantDefault) {
+		t.Fatal(user, q, f.gw.quota)
+	}
 	const path = "/api/admin/quotas/default"
 	const body = `{"revision":9,"preset":"custom","rolling_5h_micros":-1,"rolling_7d_micros":100,"rolling_30d_micros":200,"root_budget_micros":0,"daily_api_micros":-1,"root_turn_api_micros":-1,"requests_per_minute":-1,"max_active_roots":3,"max_parallel_requests":2,"allow_api_fallback":true,"allowed_models":["codex:m"]}`
 	for _, target := range []string{path, "/api/admin/quotas/" + user.ID} {

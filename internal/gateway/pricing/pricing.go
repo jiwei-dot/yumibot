@@ -56,25 +56,34 @@ func Lookup(engine contract.EngineKind, model string) (rates Rates, known bool) 
 		if has("mini", "nano", "flash") {
 			return mini, true
 		}
-		return gpt, strings.HasPrefix(m, "gpt-5") || strings.HasPrefix(m, "gpt-6") || has("standard", "pro", "codex")
+		return gpt, strings.HasPrefix(m, "gpt-5") || strings.HasPrefix(m, "gpt-6") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") || has("standard", "pro", "codex", "astra", "sol", "terra", "luna")
 	case contract.EngineAntigravity:
+		if has("haiku") {
+			return haiku, true
+		}
+		if has("sonnet") {
+			return sonnet, true
+		}
+		if has("opus") {
+			return opus, true
+		}
 		if has("flash-lite") {
 			return lite, true
 		}
 		if has("flash", "helium", "hydrogen") {
 			return flash, true
 		}
-		return gemini, has("pro", "neon", "carbon", "high")
+		return gemini, has("pro", "neon", "carbon", "high", "orchestrator")
 	case contract.EngineGrok:
 		if has("mini", "fast") {
 			return fast, true
 		}
 		return grok, strings.HasPrefix(m, "grok-4") || strings.HasPrefix(m, "grok4")
 	case contract.EngineDSH:
-		if has("chat", "flash") {
+		if has("chat", "flash", "v3") {
 			return chat, true
 		}
-		return deepseek, has("pro", "reasoner")
+		return deepseek, has("pro", "reasoner", "r1")
 	}
 	return opus, false
 }
