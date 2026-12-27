@@ -69,6 +69,9 @@ export interface ProjectedResponse {
   status: Status
   model?: string
   engine?: Engine
+  effort?: string
+  title?: string
+  role?: string
   events?: ProjectedEvent[]
   error?: { code: string; message: string }
 }

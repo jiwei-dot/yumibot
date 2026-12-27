@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react"
 import { ChevronDown, ChevronRight } from "lucide-react"
+import { active } from "@/api/events"
+import type { Turn } from "@/api/types"
 import { Trace, TraceContent, TraceTrigger } from "@/components/ui/trace"
-import type { TurnView } from "./deriveTurnView"
+import type { TurnView, WorkItem } from "./deriveTurnView"
 import { SubagentRow } from "./SubagentRow"
-import { Activity, WorkEntry } from "./WorkEntry"
+import { Activity, delegationLabel, WorkEntry } from "./WorkEntry"
 
 function seconds(start: number, end: number) {
   return Math.floor(Math.max(0, end - start) / 1000)
@@ -18,20 +20,31 @@ function Elapsed({ start }: { start: number }) {
   return <span className="tabular-nums">Working for {seconds(start, now)}s</span>
 }
 
+function matchChild(item: WorkItem, remaining: Map<string, Turn>) {
+  const exact = remaining.get(item.id ?? "") ?? remaining.get(item.target ?? "")
+  if (exact) return exact
+
+  // CLI tool call IDs are local to the parent. Preserve child order within each phase.
+  const oldest = remaining.values().next().value
+  if (item.phase && remaining.size > 1) {
+    for (const child of remaining.values()) {
+      if (active(child.status) === active(item.phase)) return child
+    }
+  }
+  return oldest
+}
+
 function WorkLog({ view }: { view: TurnView }) {
   const [open, setOpen] = useState(false)
   const [mountedAt] = useState(Date.now)
   const { live, workItems, subagents, currentActivity, startedAt, finishedAt } = view
   const remaining = new Map(subagents.map(turn => [turn.turn_id, turn]))
-  const rows = workItems.map(item => {
-    if (item.kind === "delegation") {
-      const child = remaining.get(item.id ?? "") ?? remaining.get(item.target ?? "")
-      if (child) {
-        remaining.delete(child.turn_id)
-        return <SubagentRow key={item.sequence} item={item} turn={child} />
-      }
-    }
-    return <WorkEntry key={item.sequence} item={item} />
+  const rows = workItems.flatMap(item => {
+    if (item.kind !== "delegation") return <WorkEntry key={item.sequence} item={item} />
+    const child = matchChild(item, remaining)
+    if (child) remaining.delete(child.turn_id)
+    else if (subagents.length && !delegationLabel(item)) return []
+    return <SubagentRow key={item.sequence} item={item} turn={child} />
   })
   for (const child of remaining.values()) rows.push(<SubagentRow key={`child-${child.turn_id}`} turn={child} />)
   const start = Date.parse(startedAt ?? "")
