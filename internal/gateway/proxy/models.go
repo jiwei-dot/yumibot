@@ -22,20 +22,65 @@ import (
 )
 
 const (
-	modelTTL      = 5 * time.Minute
-	maxModelBytes = 2 << 20
+	modelTTL        = 15 * time.Minute
+	failureCooldown = 30 * time.Second
+	discoverTimeout = 20 * time.Second
+	maxModelBytes   = 2 << 20
 )
 
 type modelCache struct {
 	server  *Server
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stop    func() bool
+	wg      sync.WaitGroup
 	mu      sync.Mutex
 	entries map[contract.EngineKind]*modelEntry
 }
 
 type modelEntry struct {
-	models  []modelcatalog.ModelOption
-	expires time.Time
-	loading chan struct{}
+	models     []modelcatalog.ModelOption
+	hasModels  bool
+	expires    time.Time
+	retryAfter time.Time
+	loading    chan struct{}
+}
+
+// WarmModels starts discovery once the worker is configured. The server
+// lifetime also bounds later refreshes, independently of HTTP requests.
+func (s *Server) WarmModels(ctx context.Context) {
+	c := s.models
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stop != nil || c.ctx.Err() != nil || ctx.Err() != nil {
+		return
+	}
+	c.stop = context.AfterFunc(ctx, c.cancel)
+	c.wg.Go(func() {
+		engines, err := s.pool.AvailableEngines(s.workerReady)
+		if err != nil {
+			log.Print("gateway: model warmup unavailable")
+			return
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		now := time.Now()
+		for _, engine := range engines {
+			c.refreshLocked(engine, c.entryLocked(engine), now)
+		}
+	})
+}
+
+func (c *modelCache) close() {
+	// Serialize cancellation with starting work so Wait sees every refresh,
+	// including those detached by invalidate.
+	c.mu.Lock()
+	if c.stop != nil {
+		c.stop()
+	}
+	c.cancel()
+	c.mu.Unlock()
+	c.wg.Wait()
 }
 
 // Account replacement can move a credential between engines. Detach all
@@ -46,16 +91,23 @@ func (c *modelCache) invalidate() {
 	clear(c.entries)
 }
 
-// Bundle warm entries with the scheduler's availability check. A missing
-// engine still needs a normal discovery request, including stale fallback.
+// Only omit genuinely cold engines. A missing key tells sandboxd to make
+// a synchronous discovery request, even during a provider outage.
 func (c *modelCache) snapshot(engines []contract.EngineKind) map[contract.EngineKind][]modelcatalog.ModelOption {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
 	out := make(map[contract.EngineKind][]modelcatalog.ModelOption)
 	for _, engine := range engines {
-		if e := c.entries[engine]; e != nil && now.Before(e.expires) {
+		e := c.entries[engine]
+		if e == nil {
+			continue
+		}
+		if e.hasModels {
 			out[engine] = e.models
+			c.refreshLocked(engine, e, now)
+		} else if now.Before(e.retryAfter) {
+			out[engine] = []modelcatalog.ModelOption{}
 		}
 	}
 	return out
@@ -74,8 +126,7 @@ func (c *modelCache) serve(w http.ResponseWriter, r *http.Request) {
 	reply(w, map[string]any{"models": models}, nil)
 }
 
-func (c *modelCache) get(ctx context.Context, engine contract.EngineKind, refresh bool) []modelcatalog.ModelOption {
-	c.mu.Lock()
+func (c *modelCache) entryLocked(engine contract.EngineKind) *modelEntry {
 	if c.entries == nil {
 		c.entries = make(map[contract.EngineKind]*modelEntry)
 	}
@@ -84,7 +135,29 @@ func (c *modelCache) get(ctx context.Context, engine contract.EngineKind, refres
 		e = new(modelEntry)
 		c.entries[engine] = e
 	}
-	if !refresh && time.Now().Before(e.expires) {
+	return e
+}
+
+// Reserve the flight before starting the goroutine. Startup, snapshots and
+// individual reads all share the same flight with explicit refreshes.
+func (c *modelCache) refreshLocked(engine contract.EngineKind, e *modelEntry, now time.Time) {
+	if now.Before(e.expires) || now.Before(e.retryAfter) || e.loading != nil || c.ctx.Err() != nil {
+		return
+	}
+	e.loading = make(chan struct{})
+	c.wg.Go(func() {
+		ctx, cancel := context.WithTimeout(c.ctx, discoverTimeout)
+		defer cancel()
+		c.fetch(ctx, engine, e)
+	})
+}
+
+func (c *modelCache) get(ctx context.Context, engine contract.EngineKind, refresh bool) []modelcatalog.ModelOption {
+	c.mu.Lock()
+	e := c.entryLocked(engine)
+	now := time.Now()
+	if !refresh && (e.hasModels || now.Before(e.retryAfter)) {
+		c.refreshLocked(engine, e, now)
 		models := e.models
 		c.mu.Unlock()
 		return models
@@ -97,24 +170,36 @@ func (c *modelCache) get(ctx context.Context, engine contract.EngineKind, refres
 			return nil
 		}
 		c.mu.Lock()
-	} else {
-		e.loading = make(chan struct{})
-		c.mu.Unlock()
-		models, err := c.server.discoverModels(ctx, engine)
-		if err != nil {
-			// Underlying storage or transport errors may include sensitive details.
-			log.Printf("gateway: %v engine=%s", errDiscovery, engine)
+		defer c.mu.Unlock()
+		if c.entries[engine] != e {
+			return nil
 		}
-		c.mu.Lock()
-		close(e.loading)
-		e.loading = nil
-		if err == nil {
-			e.models, e.expires = models, time.Now().Add(modelTTL)
-		}
+		return e.models
 	}
+	e.loading = make(chan struct{})
+	c.mu.Unlock()
+	return c.fetch(ctx, engine, e)
+}
+
+func (c *modelCache) fetch(ctx context.Context, engine contract.EngineKind, e *modelEntry) []modelcatalog.ModelOption {
+	models, err := c.server.discoverModels(ctx, engine)
+	if err != nil && ctx.Err() == nil {
+		// Underlying storage or transport errors may include sensitive details.
+		log.Printf("gateway: %v engine=%s", errDiscovery, engine)
+	}
+	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer close(e.loading)
+	e.loading = nil
 	if c.entries[engine] != e {
 		return nil
+	}
+	if err != nil {
+		e.retryAfter = time.Now().Add(failureCooldown)
+	} else {
+		e.models, e.hasModels = models, true
+		e.expires = time.Now().Add(modelTTL)
+		e.retryAfter = time.Time{}
 	}
 	return e.models
 }

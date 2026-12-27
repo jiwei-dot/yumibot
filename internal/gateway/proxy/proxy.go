@@ -46,12 +46,16 @@ type Server struct {
 
 func New(db *store.Store, l *ledger.Ledger, p *pool.Scheduler, o *oauth.Manager, g UpstreamPolicy) *Server {
 	s := &Server{db: db, ledger: l, pool: p, oauth: o, guard: g, client: g.Client(), flows: oauth.NewFlowManager(db, g)}
-	s.models = &modelCache{server: s}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.models = &modelCache{server: s, ctx: ctx, cancel: cancel}
 	return s
 }
 
-// Close stops any sign-in processes still waiting for user input.
-func (s *Server) Close() { s.flows.Close() }
+// Close drains background model discovery and stops pending sign-ins.
+func (s *Server) Close() {
+	s.models.close()
+	s.flows.Close()
+}
 
 // A sandbox has inference authority only. In particular it must not gain
 // access to account management, files, conversations or arbitrary URL paths.

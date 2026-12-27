@@ -200,7 +200,11 @@ func (s *Server) admin(mux *http.ServeMux) {
 		if id := r.PathValue("id"); id != "" {
 			p.ID = id
 		}
-		reply(w, nil, s.db.PutPool(p))
+		err := s.db.PutPool(p)
+		if err == nil {
+			models.invalidate()
+		}
+		reply(w, nil, err)
 	}
 	mux.HandleFunc("POST /control/pools", putPool)
 	mux.HandleFunc("PUT /control/pools/{id}", putPool)
@@ -209,7 +213,11 @@ func (s *Server) admin(mux *http.ServeMux) {
 		reply(w, pools, err)
 	})
 	mux.HandleFunc("DELETE /control/pools/{id}", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, nil, s.db.DeletePool(r.PathValue("id")))
+		err := s.db.DeletePool(r.PathValue("id"))
+		if err == nil {
+			models.invalidate()
+		}
+		reply(w, nil, err)
 	})
 	putAccount := func(w http.ResponseWriter, r *http.Request) {
 		var v struct {
