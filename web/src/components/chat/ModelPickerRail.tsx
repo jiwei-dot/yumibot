@@ -23,12 +23,12 @@ export function ModelPickerRail({ providers, active, select, manage }: Props) {
   ]
   return (
     <nav aria-label="Model providers"
-      className="flex shrink-0 items-center gap-1 overflow-auto border-b bg-muted/40 p-1.5 sm:w-11 sm:flex-col sm:border-r sm:border-b-0">
+      className="flex shrink-0 items-center gap-1 overflow-x-auto overflow-y-hidden border-b bg-muted/40 p-1.5 sm:w-11 sm:flex-col sm:overflow-x-hidden sm:overflow-y-auto sm:border-r sm:border-b-0">
       {sources.map(({ id, name, Icon }) => (
         <Button key={id} type="button" variant="ghost" size="icon-sm" aria-label={name} title={name}
           aria-pressed={id === active} onClick={() => select(id)}
           className={cn("relative text-muted-foreground", id === active && "bg-accent text-foreground")}>
-          {id === active && <span className="absolute -bottom-1.5 h-0.5 w-4 rounded-full bg-primary sm:top-2 sm:-left-1.5 sm:h-4 sm:w-0.5" />}
+          {id === active && <span className="absolute bottom-0 h-0.5 w-4 rounded-full bg-primary sm:top-2 sm:bottom-auto sm:left-0 sm:h-4 sm:w-0.5" />}
           <Icon className="size-4" />
         </Button>
       ))}
