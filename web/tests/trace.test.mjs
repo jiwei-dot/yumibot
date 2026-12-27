@@ -256,4 +256,41 @@ test("turn projection and mounted chat", async t => {
     assert.equal(byName("Refresh models").disabled, false)
     assert.doesNotMatch(container.textContent, /Connect an account above/)
   })
+
+  await t.test("sandbox markdown images preview inline and workspace links download safely", async t => {
+    const { resolveWorkspacePath } = await server.ssrLoadModule("/src/components/chat/sandboxLinks.ts")
+    assert.equal(resolveWorkspacePath("sandbox:/workspace/ti-hu.png", true), "ti-hu.png")
+    assert.equal(resolveWorkspacePath("file:///workspace/sub/a%20b.svg", false), "sub/a b.svg")
+    assert.equal(resolveWorkspacePath("/workspace/chart.png", true), "chart.png")
+    assert.equal(resolveWorkspacePath("./local.png", true), "local.png")
+    assert.equal(resolveWorkspacePath("ti-hu.png", true), "ti-hu.png")
+    assert.equal(resolveWorkspacePath("sandbox:/workspace/../etc/passwd", true), null)
+    assert.equal(resolveWorkspacePath("javascript:alert(1)", true), null)
+    assert.equal(resolveWorkspacePath("https://example.com/a.png", true), null)
+
+    const render = mount(t)
+    const md = [
+      "### 《醍醐，骑向夏天》",
+      "",
+      "![醍醐骑车](sandbox:/workspace/ti-hu.png)",
+      "",
+      "[下载 SVG](sandbox:/workspace/ti-hu.svg) · [外部链接](https://example.com) · [危险](javascript:alert(1))",
+      "",
+      "`sandbox:/workspace/literal.png`",
+    ].join("\n")
+    const turn = { ...root, status: "succeeded", events: [event(1, "answer", { text: md }), succeeded] }
+    await render({ turn, details: true })
+    assert.doesNotMatch(container.textContent, /Image blocked/)
+    const img = find('img[alt="醍醐骑车"]')
+    assert.ok(img, "expected sandbox image to render inline")
+    assert.equal(img.getAttribute("src"), "/api/sandbox/preview?path=ti-hu.png")
+    const dl = [...container.querySelectorAll("a")].find(a => a.textContent.includes("下载 SVG"))
+    assert.ok(dl, "expected sandbox download link")
+    assert.equal(dl.getAttribute("href"), "/api/sandbox/download?path=ti-hu.svg")
+    assert.equal(dl.hasAttribute("download"), true)
+    const ext = [...container.querySelectorAll("a")].find(a => a.textContent.includes("外部链接"))
+    assert.equal(ext.getAttribute("href"), "https://example.com/")
+    assert.equal(ext.hasAttribute("download"), false)
+    assert.match(container.querySelector("code").textContent, /sandbox:\/workspace\/literal\.png/)
+  })
 })

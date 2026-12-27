@@ -2,6 +2,7 @@
 package fsroot
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"io/fs"
@@ -212,4 +213,67 @@ func SafeDownload(w http.ResponseWriter, root contract.WorkspaceRoot, relPath st
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(relPath)}))
 	io.Copy(w, f)
+}
+
+const maxPreviewBytes = 16 << 20
+
+func previewContentType(relPath string, head []byte) (string, bool) {
+	switch strings.ToLower(path.Ext(relPath)) {
+	case ".png":
+		return "image/png", http.DetectContentType(head) == "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg", http.DetectContentType(head) == "image/jpeg"
+	case ".gif":
+		return "image/gif", http.DetectContentType(head) == "image/gif"
+	case ".webp":
+		return "image/webp", http.DetectContentType(head) == "image/webp"
+	case ".avif":
+		prefix := head[:min(len(head), 64)]
+		return "image/avif", len(head) >= 12 && string(head[4:8]) == "ftyp" &&
+			(bytes.Contains(prefix, []byte("avif")) || bytes.Contains(prefix, []byte("avis")))
+	case ".svg":
+		trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(string(head), "\xef\xbb\xbf")))
+		return "image/svg+xml", strings.HasPrefix(trimmed, "<svg") ||
+			(strings.HasPrefix(trimmed, "<?xml") && strings.Contains(trimmed, "<svg"))
+	default:
+		return "", false
+	}
+}
+
+// SafeImagePreview serves validated workspace images inline under a sandboxed CSP.
+func SafeImagePreview(w http.ResponseWriter, root contract.WorkspaceRoot, relPath string) {
+	info, err := root.StatRegular(relPath)
+	if err != nil || !info.Mode().IsRegular() {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	if info.Size() > maxPreviewBytes {
+		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	f, err := root.OpenRead(relPath)
+	if err != nil {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	head := make([]byte, 4096)
+	n, err := io.ReadFull(f, head)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	head = head[:n]
+	ct, ok := previewContentType(relPath, head)
+	if !ok {
+		http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": path.Base(relPath)}))
+	_, _ = w.Write(head)
+	_, _ = io.Copy(w, io.LimitReader(f, maxPreviewBytes-int64(len(head))))
 }

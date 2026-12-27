@@ -77,6 +77,16 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, u store.User) 
 	return nil
 }
 
+func (s *Server) preview(w http.ResponseWriter, r *http.Request, u store.User) error {
+	root, err := s.workspace(u.ID)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	fsroot.SafeImagePreview(w, root, r.URL.Query().Get("path"))
+	return nil
+}
+
 func safeName(raw string) string {
 	base := path.Base(strings.ReplaceAll(raw, "\\", "/"))
 	return strings.Map(func(r rune) rune {

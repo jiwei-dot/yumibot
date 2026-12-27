@@ -217,3 +217,58 @@ func TestRootPinnedAcrossRename(t *testing.T) {
 		t.Fatal("listed a closed workspace")
 	}
 }
+
+func TestSafeImagePreview(t *testing.T) {
+	dir := t.TempDir()
+	r := workspace(t, dir)
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	svgBytes := []byte(`<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>`)
+	htmlBytes := []byte("<html><script>alert(1)</script></html>")
+
+	write := func(name string, body []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("art.png", pngBytes)
+	write("art.svg", svgBytes)
+	write("page.html", htmlBytes)
+	write("spoof.png", htmlBytes)
+	if err := os.Symlink(filepath.Join(dir, "art.png"), filepath.Join(dir, "link.png")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, wantCT string
+		wantBody     []byte
+	}{
+		{"art.png", "image/png", pngBytes},
+		{"art.svg", "image/svg+xml", svgBytes},
+	} {
+		w := httptest.NewRecorder()
+		SafeImagePreview(w, r, tc.name)
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != tc.wantCT || string(w.Body.Bytes()) != string(tc.wantBody) {
+			t.Fatalf("%s: code=%d ct=%q", tc.name, w.Code, w.Header().Get("Content-Type"))
+		}
+		if w.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox") {
+			t.Fatalf("%s: missing security headers: %v", tc.name, w.Header())
+		}
+	}
+
+	for _, bad := range []struct {
+		name string
+		code int
+	}{
+		{"page.html", http.StatusUnsupportedMediaType},
+		{"spoof.png", http.StatusUnsupportedMediaType},
+		{"link.png", http.StatusNotFound},
+		{"../art.png", http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		SafeImagePreview(w, r, bad.name)
+		if w.Code != bad.code {
+			t.Fatalf("%s: want %d, got %d", bad.name, bad.code, w.Code)
+		}
+	}
+}

@@ -74,6 +74,7 @@ export const api = {
   reset: () => request("/sandbox/reset", "POST"),
   files: (path: string) => request<Directory>("/sandbox/files?path=" + encode(path)),
   download: (path: string) => "/api/sandbox/download?path=" + encode(path),
+  preview: (path: string) => "/api/sandbox/preview?path=" + encode(path),
 }
 
 type Settings = Pick<Bootstrap, "policy">

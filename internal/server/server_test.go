@@ -224,7 +224,7 @@ func contains(t *testing.T, text string, want bool, values ...string) {
 
 func TestAuthAndAdminAccess(t *testing.T) {
 	f := setup(t)
-	for _, p := range []string{"/api/auth/me", "/api/bootstrap", "/api/threads", "/api/events", "/api/sandbox/vnc", "/api/sandbox/download", "/api/admin/users"} {
+	for _, p := range []string{"/api/auth/me", "/api/bootstrap", "/api/threads", "/api/events", "/api/sandbox/vnc", "/api/sandbox/download", "/api/sandbox/preview", "/api/admin/users"} {
 		f.call(t, browser{}, "GET", p, "", 401)
 	}
 	a, b := f.register(t, "admin"), f.register(t, "user")
@@ -364,6 +364,12 @@ func TestThreadOwnershipAndFiles(t *testing.T) {
 	if w.Body.String() != "test" || w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Content-Type") != "application/octet-stream" {
 		t.Fatal(w.Header(), w.Body)
 	}
+	check(t, os.WriteFile(filepath.Join(f.rt.dir, "pic.svg"), []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), 0o640))
+	wp := request(t, f.public, a, "GET", "/api/sandbox/preview?path=pic.svg", "", 200)
+	if wp.Header().Get("Content-Type") != "image/svg+xml" || !strings.Contains(wp.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Fatal(wp.Header())
+	}
+	f.call(t, a, "GET", "/api/sandbox/preview?path="+rel, "", 415)
 	check(t, os.Symlink(rel, filepath.Join(f.rt.dir, "link")))
 	check(t, os.Symlink(t.TempDir(), filepath.Join(f.rt.dir, "escape")))
 	for _, bad := range []string{"link", "escape/foo", "../bad", "/etc/passwd", ".uploads"} {

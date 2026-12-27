@@ -128,6 +128,7 @@ func (s *Server) Handler() http.Handler {
 	api("POST /api/sandbox/reset", s.sandboxAction)
 	api("GET /api/sandbox/files", s.files)
 	api("GET /api/sandbox/download", s.download)
+	api("GET /api/sandbox/preview", s.preview)
 	api("GET /api/sandbox/vnc", s.vnc)
 	api("GET /api/events", s.events)
 	admin := func(pattern string, fn endpoint) { m.HandleFunc(pattern, s.protected(true, fn)) }
