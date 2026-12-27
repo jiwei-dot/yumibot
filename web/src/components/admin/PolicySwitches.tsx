@@ -5,10 +5,11 @@ import { Switch } from "@/components/ui/switch"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { reportError } from "@/lib/utils"
+import { SettingRow, SettingSection } from "./SettingSection"
 import { useSettings } from "./useSettings"
 
 const switches = [
-  ["allow_model_selection", "Model selection", "Let people choose a model from the list below."],
+  ["allow_model_selection", "Model selection", "Let people choose a model. When off, Yumi chooses automatically."],
   ["show_execution_details", "Execution details", "Show task steps, model names, and technical details."],
   ["allow_multi_agent", "Multiple agents", "Allow Yumi to delegate parts of a task."],
 ] as const
@@ -40,22 +41,24 @@ export function PolicySwitches({ reload }: { reload: () => Promise<void> }) {
   const { policy } = data
   return (
     <div className="space-y-6">
-      <div className="divide-y rounded-xl border shadow-xs">
+      <SettingSection title="Chat permissions">
         {switches.map(([key, title, hint]) => (
-          <label key={key} className="flex items-center justify-between gap-6 p-4 text-sm">
-            <span><span className="block font-medium">{title}</span>
-              <span className="text-muted-foreground">{hint}</span>
-            </span>
-            <Switch checked={policy[key]} disabled={busy}
-              onCheckedChange={checked => setData({ ...data, policy: { ...policy, [key]: checked } })} />
-          </label>
+          <SettingRow key={key} htmlFor={key} title={title} description={hint}
+            control={<Switch id={key} checked={policy[key]} disabled={busy}
+              onCheckedChange={checked => setData({ ...data, policy: { ...policy, [key]: checked } })} />} />
         ))}
+      </SettingSection>
+      {policy.allow_model_selection && (
+        <SettingSection title="Model choices">
+          <SettingRow htmlFor="allowed-models" title="Allowed models"
+            description="Enter one model ID per line. Auto stays available."
+            control={<Textarea id="allowed-models" value={models} disabled={busy} rows={4}
+              onChange={e => setDraft(e.target.value)} className="w-64 max-w-full font-mono" />} />
+        </SettingSection>
+      )}
+      <div className="flex justify-end">
+        <Button size="sm" disabled={busy} onClick={save}>Save changes</Button>
       </div>
-      <label className="grid gap-2 text-sm font-medium">Allowed models
-        <Textarea value={models} disabled={busy} rows={5} placeholder="One model ID per line"
-          onChange={e => setDraft(e.target.value)} className="min-h-28 font-mono font-normal" />
-      </label>
-      <Button disabled={busy} onClick={save}>Save changes</Button>
     </div>
   )
 }

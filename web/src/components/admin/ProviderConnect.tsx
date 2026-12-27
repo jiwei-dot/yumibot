@@ -1,16 +1,20 @@
 import { useState, type FormEvent } from "react"
+import { ChevronDown } from "lucide-react"
 import { admin, oauthCompletion } from "@/api/client"
 import type { Account, OAuthFlow, Pool } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { AccountForm, accountFields } from "./AccountForm"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { AccountForm, AccountPricing, accountFields } from "./AccountForm"
 import { OAuthStep } from "./OAuthStep"
 import type { Provider } from "./providers"
 
 export interface Connection {
   provider: Provider
-  kind: Account["auth_kind"]
   account?: Account
 }
 
@@ -27,12 +31,16 @@ const methods = [
   ["token", "Import token"],
 ] as const
 
-export function ProviderConnect({ provider, kind, account, pools, ensurePool, close, saved }: Props) {
-  const subscription = kind === "oauth_subscription"
-  const [method, setMethod] = useState<OAuthFlow["mode"] | "token">(subscription && !account ? "pkce" : "token")
+export function ProviderConnect({ provider, account, pools, ensurePool, close, saved }: Props) {
+  const [kind, setKind] = useState<Account["auth_kind"]>(account?.auth_kind ?? "api_key")
+  const [advanced, setAdvanced] = useState(false)
+  const [method, setMethod] = useState<OAuthFlow["mode"] | "token">(account ? "token" : "pkce")
   const [flow, setFlow] = useState<OAuthFlow>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const subscription = kind === "oauth_subscription"
+  const manual = !subscription || method === "token"
+  const pool = account?.pool_id ?? pools.find(p => p.name === "Default")?.id ?? pools[0]?.id
   const baseUrl = subscription ? provider.subscriptionUrl ?? provider.url : provider.url
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -54,9 +62,9 @@ export function ProviderConnect({ provider, kind, account, pools, ensurePool, cl
           engine_family: provider.id,
           base_url: String(data.get("url")).trim(),
           priority: Number(data.get("priority")),
-          pool_id: await ensurePool(String(data.get("pool") ?? "")),
+          pool_id: await ensurePool(String(data.get("pool") ?? pool ?? "")),
         }
-        if (method !== "token") {
+        if (subscription && method !== "token") {
           setFlow(await admin.startOAuth({ ...destination, mode: method }))
           return
         }
@@ -80,14 +88,23 @@ export function ProviderConnect({ provider, kind, account, pools, ensurePool, cl
             <provider.icon className="size-5" /> {provider.name}
           </DialogTitle>
           <DialogDescription>
-            {account ? "Edit account" : "Connect account"} · {subscription ? "Subscription" : "API Key"}
+            {account ? `Edit ${subscription ? "subscription" : "API key"}` : "Choose how to connect this account."}
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={submit}>
-          <fieldset disabled={busy} className="grid min-w-0 gap-4 [&_label]:grid [&_label]:gap-1.5 [&_select]:h-9 [&_select]:rounded-md [&_select]:border [&_select]:bg-background [&_select]:px-2">
+          <fieldset disabled={busy} className="grid min-w-0 gap-4 [&_label]:grid [&_label]:gap-1.5">
             {flow ? <OAuthStep flow={flow} /> : <>
+              {!account && <Tabs value={kind} onValueChange={value => {
+                setKind(value === "api_key" ? "api_key" : "oauth_subscription")
+                setError("")
+              }}>
+                <TabsList aria-label="Account type" className="w-full">
+                  <TabsTrigger value="api_key">API Key</TabsTrigger>
+                  <TabsTrigger value="oauth_subscription">Subscription</TabsTrigger>
+                </TabsList>
+              </Tabs>}
               {subscription && !account && (
-                <div className="flex flex-wrap gap-1 rounded-lg bg-muted p-1" role="group" aria-label="Connection method">
+                <div className="flex flex-wrap gap-1" role="group" aria-label="Connection method">
                   {methods.map(([id, name]) => (
                     <Button type="button" key={id} size="sm" variant={method === id ? "outline" : "ghost"}
                       aria-pressed={method === id} className="flex-1 px-2 text-xs"
@@ -95,28 +112,43 @@ export function ProviderConnect({ provider, kind, account, pools, ensurePool, cl
                   ))}
                 </div>
               )}
-              <div className="grid grid-cols-2 gap-3">
-                <label className="min-w-0">Account pool
-                  <select className="min-w-0" name="pool" defaultValue={account?.pool_id ?? pools.find(p => p.name === "Default")?.id}>
-                    {!pools.length && <option value="">Default (new)</option>}
-                    {pools.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                  </select>
-                </label>
-                <label>Priority<Input name="priority" type="number" defaultValue={account?.priority ?? 0} required /></label>
-              </div>
-              <label>Base URL
-                <Input type="url" name="url" defaultValue={account?.base_url ?? baseUrl} readOnly={!!account} required />
-              </label>
-              {method === "token" ? <AccountForm subscription={subscription} account={account} />
+              {manual ? <AccountForm key={kind} subscription={subscription} account={account} />
                 : <p className="text-muted-foreground">{method === "device"
-                  ? "Device sign-in requires a supported provider. You can also use browser OAuth or import a token."
-                  : "Connect with your provider in a new tab, then return here to finish."}</p>}
+                  ? "Get a code to sign in on another device. Some providers only support browser sign-in."
+                  : "Sign in with your provider in a new tab, then return here to finish."}</p>}
+              <Collapsible open={advanced} onOpenChange={setAdvanced}>
+                <CollapsibleTrigger asChild>
+                  <Button type="button" size="sm" variant="ghost" className="group -ml-2">
+                    Advanced <ChevronDown className="transition-transform group-data-[state=open]:rotate-180" />
+                  </Button>
+                </CollapsibleTrigger>
+                {/* Keep defaults and edits in FormData when the section is closed. */}
+                <CollapsibleContent forceMount onInvalid={() => setAdvanced(true)}
+                  className="grid gap-4 pt-3 data-[state=closed]:hidden">
+                  <Label>Base URL
+                    <Input key={kind} type="url" name="url" defaultValue={account?.base_url ?? baseUrl} readOnly={!!account} required />
+                  </Label>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="account-pool">Account pool</Label>
+                      <Select key={pool} name="pool" defaultValue={pool} disabled={!pools.length}>
+                        <SelectTrigger id="account-pool" className="w-full"><SelectValue placeholder="Default (new)" /></SelectTrigger>
+                        <SelectContent>
+                          {pools.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <Label>Priority<Input name="priority" type="number" defaultValue={account?.priority ?? 0} required /></Label>
+                  </div>
+                  {!subscription && <AccountPricing account={account} />}
+                </CollapsibleContent>
+              </Collapsible>
             </>}
             {error && <p role="alert" className="text-destructive">{error}</p>}
             <DialogFooter>
               {flow && <Button type="button" variant="outline" onClick={() => { setFlow(undefined); setError("") }}>Start over</Button>}
               <Button type="button" variant="ghost" onClick={close}>Cancel</Button>
-              <Button type="submit">{busy ? "Working…" : flow ? "Complete" : method === "token" ? "Save account" : "Connect"}</Button>
+              <Button type="submit">{busy ? "Working…" : flow ? "Complete" : manual ? "Save account" : "Connect"}</Button>
             </DialogFooter>
           </fieldset>
         </form>

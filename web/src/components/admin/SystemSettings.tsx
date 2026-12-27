@@ -1,5 +1,4 @@
 import { useState, type FormEvent, type ReactNode } from "react"
-import { Globe, Server } from "lucide-react"
 import { toast } from "sonner"
 import { admin } from "@/api/client"
 import { Button } from "@/components/ui/button"
@@ -7,6 +6,8 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { reportError } from "@/lib/utils"
 import { providers } from "./providers"
+import { SettingRow, SettingSection } from "./SettingSection"
+import { UnitInput } from "./UnitInput"
 import { useSettings } from "./useSettings"
 
 function list(value: FormDataEntryValue | null) {
@@ -36,9 +37,9 @@ function SettingsForm({ action, save, children }: {
 
   return (
     <form onSubmit={submit}>
-      <fieldset disabled={busy} className="grid min-w-0 gap-4 [&_label]:grid [&_label]:gap-1.5">
+      <fieldset disabled={busy} className="grid min-w-0 gap-3">
         {children}
-        <Button className="w-fit" size="sm">{action}</Button>
+        <Button className="justify-self-end" size="sm">{action}</Button>
       </fieldset>
     </form>
   )
@@ -53,13 +54,15 @@ function NetworkForm() {
       outbound_proxy: String(form.get("proxy")).trim(),
       allowed_hosts: [...new Set(list(form.get("hosts")))],
     })}>
-      <label>Outbound HTTP Proxy
-        <Input type="url" name="proxy" defaultValue={data.outbound_proxy} placeholder="Leave blank for a direct connection" />
-      </label>
-      <label>Extra Allowed Upstream Domains
-        <Textarea name="hosts" placeholder="One domain per line" defaultValue={data.allowed_hosts?.join("\n")} />
-        <span className="text-xs text-muted-foreground wrap-anywhere">Built in · {data.default_hosts?.join(", ")}</span>
-      </label>
+      <SettingSection title="Provider network">
+        <SettingRow title="HTTP proxy" htmlFor="proxy" description="Leave blank to connect directly."
+          control={<Input id="proxy" className="w-64 max-w-full" type="url" name="proxy"
+            defaultValue={data.outbound_proxy} placeholder="https://proxy.example.com" />} />
+        <SettingRow title="Additional domains" htmlFor="hosts"
+          description={data.default_hosts?.length ? `Already allowed · ${data.default_hosts.join(", ")}` : "Allow other provider domains."}
+          control={<Textarea id="hosts" className="w-64 max-w-full" name="hosts"
+            placeholder="One domain per line" defaultValue={data.allowed_hosts?.join("\n")} />} />
+      </SettingSection>
     </SettingsForm>
   )
 }
@@ -79,7 +82,7 @@ function RuntimeForm() {
     }
     await admin.saveRuntime({
       skills_dir: String(form.get("skills")).trim(),
-      memory_mb: Number(form.get("memory")),
+      memory_mb: Math.round(Number(form.get("memory")) * 1024),
       cpus: Number(form.get("cpus")),
       idle_pause_minutes, idle_stop_minutes, auto_engine_order,
     })
@@ -87,42 +90,34 @@ function RuntimeForm() {
 
   return (
     <SettingsForm action="Save runtime" save={save}>
-      <label>Skills Directory
-        <Input name="skills" defaultValue={data.skills_dir} placeholder="Optional host directory" />
-      </label>
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <label>Memory (MB)
-          <Input type="number" name="memory" min={512} max={65536} defaultValue={data.memory_mb} required />
-        </label>
-        <label>CPUs
-          <Input type="number" name="cpus" min={0.5} max={32} step="any" defaultValue={data.cpus} required />
-        </label>
-        <label>Idle Pause (min)
-          <Input type="number" name="pause" min={1} defaultValue={data.idle_pause_minutes} required />
-        </label>
-        <label>Idle Stop (min)
-          <Input type="number" name="stop" min={1} defaultValue={data.idle_stop_minutes} required />
-        </label>
-      </div>
-      <label>Auto Engine Order
-        <Input name="order" defaultValue={data.auto_engine_order.join(", ")} required spellCheck={false} />
-        <span className="text-xs text-muted-foreground">List engines in order of preference · {providers.map(p => p.id).join(", ")}</span>
-      </label>
+      <SettingSection title="Cloud computers" description="Resource limits apply to each person’s computer.">
+        <SettingRow title="Memory" htmlFor="memory" description="Maximum memory available to apps."
+          control={<UnitInput id="memory" name="memory" unit="GB" min={0.5} max={64} step="any"
+            defaultValue={data.memory_mb / 1024} />} />
+        <SettingRow title="Processing power" htmlFor="cpus" description="How much CPU time apps can use."
+          control={<UnitInput id="cpus" name="cpus" unit="CPUs" min={0.5} max={32} step="any" defaultValue={data.cpus} />} />
+        <SettingRow title="Pause when idle" htmlFor="pause" description="Pause apps after this much inactivity."
+          control={<UnitInput id="pause" name="pause" unit="min" min={1} defaultValue={data.idle_pause_minutes} />} />
+        <SettingRow title="Stop when idle" htmlFor="stop" description="Free memory after this total idle time. Files stay on disk."
+          control={<UnitInput id="stop" name="stop" unit="min" min={1} defaultValue={data.idle_stop_minutes} />} />
+      </SettingSection>
+      <SettingSection title="Agent defaults">
+        <SettingRow title="Preferred engines" htmlFor="order"
+          description={`List engines in the order Auto should try them. Choose from ${providers.map(p => p.id).join(", ")}.`}
+          control={<Input id="order" className="w-64 max-w-full" name="order" defaultValue={data.auto_engine_order.join(", ")}
+            required spellCheck={false} />} />
+        <SettingRow title="Skills folder" htmlFor="skills" description="Optional folder on the host that supplies shared skills."
+          control={<Input id="skills" className="w-64 max-w-full" name="skills" defaultValue={data.skills_dir} placeholder="/path/to/skills" />} />
+      </SettingSection>
     </SettingsForm>
   )
 }
 
 export function SystemSettings() {
   return (
-    <div className="grid gap-5 [&_h3]:flex [&_h3]:items-center [&_h3]:gap-2 [&_h3]:text-base [&_h3]:font-semibold">
-      <section className="space-y-4 rounded-xl border p-4 shadow-xs">
-        <h3><Globe className="size-4" />Gateway Network</h3>
-        <NetworkForm />
-      </section>
-      <section className="space-y-4 rounded-xl border p-4 shadow-xs">
-        <h3><Server className="size-4" />Sandbox & Runtime</h3>
-        <RuntimeForm />
-      </section>
+    <div className="space-y-8">
+      <RuntimeForm />
+      <NetworkForm />
     </div>
   )
 }

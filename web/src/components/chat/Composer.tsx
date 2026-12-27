@@ -2,6 +2,7 @@ import { useRef, useState } from "react"
 import { ArrowUp, LoaderCircle, Paperclip, Square, X } from "lucide-react"
 import type { Attachment, Bootstrap, TurnInput } from "@/api/types"
 import { Button } from "@/components/ui/button"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { cn, reportError } from "@/lib/utils"
 
@@ -87,11 +88,16 @@ export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
         <Button type="button" variant="ghost" size="icon" className="rounded-full text-muted-foreground"
           aria-label="Attach files" title="Attach files" disabled={busy} onClick={() => picker.current?.click()}><Paperclip /></Button>
         {models.length > 0 ? (
-          <select value={selected} aria-label="Model" onChange={e => setModel(e.target.value)}
-            className="max-w-[60%] rounded-md bg-background text-sm text-muted-foreground">
-            <option value="">Auto</option>
-            {models.map(name => <option key={name}>{name}</option>)}
-          </select>
+          <Select value={selected ? `model:${selected}` : "auto"}
+            onValueChange={value => setModel(value === "auto" ? "" : value.slice("model:".length))}>
+            <SelectTrigger size="sm" aria-label="Model" className="max-w-[60%] border-0 text-muted-foreground shadow-none">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">Auto</SelectItem>
+              {models.map(name => <SelectItem key={name} value={`model:${name}`}>{name}</SelectItem>)}
+            </SelectContent>
+          </Select>
         ) : <span className="text-xs text-muted-foreground">Auto</span>}
         {running ? (
           <Button type="button" size="icon" aria-label="Stop" disabled={busy} className="ml-auto rounded-full"
