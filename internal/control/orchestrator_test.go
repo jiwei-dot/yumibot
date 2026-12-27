@@ -29,7 +29,7 @@ type memoryStore struct {
 	updates []contract.ProjectedResponse
 }
 
-func (s *memoryStore) CreateTurn(_ context.Context, t contract.Turn, prompt string) error {
+func (s *memoryStore) CreateTurn(_ context.Context, t contract.Turn, prompt string, _ ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.turns[t.ID] = t
@@ -37,7 +37,8 @@ func (s *memoryStore) CreateTurn(_ context.Context, t contract.Turn, prompt stri
 	return nil
 }
 
-func (s *memoryStore) AppendEvent(ctx context.Context, e contract.TurnEvent) error {
+func (s *memoryStore) CommitEvent(ctx context.Context, event *contract.TurnEvent) error {
+	e := *event
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ctx.Err() != nil {
@@ -71,7 +72,7 @@ func (g *fakeGateway) IssueLease(_ context.Context, r contract.LeaseRequest) (co
 func (g *fakeGateway) VerifyLease(_ context.Context, token string, scope contract.LeaseScope) (contract.LeaseClaims, error) {
 	id, ok := strings.CutPrefix(token, "ticket-")
 	v, found := g.issued.Load(id)
-	if !ok || !found || scope != contract.ScopeDelegateTask || !slices.Contains(v.(contract.LeaseRequest).Scopes, scope) {
+	if !ok || !found || !slices.Contains(v.(contract.LeaseRequest).Scopes, scope) {
 		return contract.LeaseClaims{}, errors.New("invalid scope or token")
 	}
 	r := v.(contract.LeaseRequest)
@@ -282,7 +283,7 @@ func TestRootTurn(t *testing.T) {
 	v := f.root(t)
 	id := v.spec.TurnID
 	issue, _ := f.g.issued.Load(id)
-	if !slices.Equal(issue.(contract.LeaseRequest).Scopes, []contract.LeaseScope{contract.ScopeGatewayProxy}) || v.spec.Env["delegate"] != "" || v.spec.Env["gateway"] != "proxy" || v.token() != "ticket-"+id {
+	if !slices.Equal(issue.(contract.LeaseRequest).Scopes, []contract.LeaseScope{contract.ScopeGatewayProxy, contract.ScopeHumanHandoff}) || v.spec.Env["delegate"] != "mcp" || v.spec.Env["gateway"] != "proxy" || v.token() != "ticket-"+id {
 		t.Fatal(issue, v.spec)
 	}
 	if !strings.Contains(v.spec.Stdin, "new") || strings.Contains(v.spec.Stdin, "old") || v.spec.Env["session"] != "resume" {
@@ -615,10 +616,10 @@ func TestMCPAndPolicyChanges(t *testing.T) {
 	var schema struct {
 		Result struct{ Tools []struct{ Name string } }
 	}
-	if json.Unmarshal(list.Body.Bytes(), &schema) != nil || len(schema.Result.Tools) != 5 {
+	if json.Unmarshal(list.Body.Bytes(), &schema) != nil || len(schema.Result.Tools) != 6 {
 		t.Fatal(list.Body)
 	}
-	for i, name := range []string{"orchestrator_capabilities", "delegate_task", "task_status", "wait_task", "cancel_task"} {
+	for i, name := range []string{"orchestrator_capabilities", "delegate_task", "task_status", "wait_task", "cancel_task", "request_human_handoff"} {
 		if schema.Result.Tools[i].Name != name {
 			t.Fatal(schema)
 		}
@@ -637,7 +638,8 @@ func TestMCPAndPolicyChanges(t *testing.T) {
 		t.Fatal(waited.Body)
 	}
 	f.multi.Store(false)
-	if call(root.token(), "tools/list", "{}").Code != 403 || call(root.token(), "tools/call", "{}").Code != 403 {
+	list = call(root.token(), "tools/list", "{}")
+	if list.Code != 200 || strings.Contains(list.Body.String(), "delegate_task") || !strings.Contains(list.Body.String(), "request_human_handoff") || call(root.token(), "tools/call", `{"name":"delegate_task"}`).Code != 403 {
 		t.Fatal("disabled MCP exposed")
 	}
 	ctx := t.Context()

@@ -76,6 +76,8 @@ func New(c Config) *Server {
 		return u.Role, err
 	}
 	cfg.ModelCatalog = s.effectiveCatalog
+	cfg.Workspace = s.workspace
+	cfg.ResolveReview = s.reviewResolver(cfg.Resolve)
 	cfg.Resolve = s.withAutoOrder(cfg.Resolve)
 	s.turns = control.NewOrchestrator(cfg)
 	s.static = c.Static
@@ -136,6 +138,7 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/threads/{id}/attachments/{attachmentID}/preview", s.attachmentPreview)
 	api("GET /api/threads/{id}/attachments/{attachmentID}/download", s.attachmentDownload)
 	api("POST /api/threads/{id}/turns", s.start)
+	api("GET /api/threads/{id}/turns/{turn}", s.turn)
 	api("POST /api/turns/{id}/cancel", s.cancel)
 	api("GET /api/sandbox", s.sandboxAction)
 	api("POST /api/sandbox/wake", s.sandboxAction)

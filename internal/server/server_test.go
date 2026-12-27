@@ -656,11 +656,7 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 			if !p.AllowModelSelection {
 				f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"codex:gpt-5.4"}`, 400)
 			}
-			status := 403
-			if p.AllowMultiAgent {
-				status = 401
-			}
-			request(t, f.internal, browser{}, "POST", "/internal/mcp", "{}", status)
+			request(t, f.internal, browser{}, "POST", "/internal/mcp", "{}", 401)
 			f.call(t, a, "POST", "/internal/mcp", "{}", 404)
 		})
 	}
