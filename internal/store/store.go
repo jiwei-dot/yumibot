@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -81,6 +82,11 @@ CREATE TABLE IF NOT EXISTS attachments (
  FOREIGN KEY(user_id,thread_id) REFERENCES threads(user_id,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS attachment_owner ON attachments(user_id,thread_id);
+CREATE TABLE IF NOT EXISTS turn_attachments (
+ turn_id TEXT NOT NULL REFERENCES turns ON DELETE CASCADE,
+ attachment_id TEXT NOT NULL REFERENCES attachments ON DELETE CASCADE,
+ position INTEGER NOT NULL, PRIMARY KEY(turn_id,attachment_id)
+);
 CREATE TABLE IF NOT EXISTS thread_engine_sessions (
  thread_id TEXT NOT NULL REFERENCES threads ON DELETE CASCADE, engine TEXT NOT NULL,
  account_fingerprint TEXT NOT NULL DEFAULT '', provider_thread_id TEXT NOT NULL,
@@ -125,6 +131,15 @@ func Open(filename string) (*Store, error) {
 			{"turns", "title", "ALTER TABLE turns ADD COLUMN title TEXT NOT NULL DEFAULT ''"},
 			{"turns", "role", "ALTER TABLE turns ADD COLUMN role TEXT NOT NULL DEFAULT ''"},
 			{"turn_events", "work_json", "ALTER TABLE turn_events ADD COLUMN work_json TEXT"},
+			{"turns", "review_of_turn_id", "ALTER TABLE turns ADD COLUMN review_of_turn_id TEXT"},
+			{"turns", "resume_of_turn_id", "ALTER TABLE turns ADD COLUMN resume_of_turn_id TEXT"},
+			{"turn_events", "handoff_json", "ALTER TABLE turn_events ADD COLUMN handoff_json TEXT"},
+			{"turn_events", "deliverables_json", "ALTER TABLE turn_events ADD COLUMN deliverables_json TEXT"},
+			{"turn_events", "thread_status", "ALTER TABLE turn_events ADD COLUMN thread_status TEXT"},
+			{"turn_events", "thread_revision", "ALTER TABLE turn_events ADD COLUMN thread_revision INTEGER"},
+			{"threads", "auto_title_pending", "ALTER TABLE threads ADD COLUMN auto_title_pending INTEGER NOT NULL DEFAULT 0"},
+			{"threads", "thread_status", "ALTER TABLE threads ADD COLUMN thread_status TEXT"},
+			{"threads", "thread_revision", "ALTER TABLE threads ADD COLUMN thread_revision INTEGER NOT NULL DEFAULT 0"},
 		} {
 			var exists bool
 			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, migration.table, migration.column).Scan(&exists); err != nil {
@@ -135,6 +150,11 @@ func Open(filename string) (*Store, error) {
 					return err
 				}
 			}
+		}
+		if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS turn_resume ON turns(resume_of_turn_id) WHERE resume_of_turn_id IS NOT NULL;
+ UPDATE threads SET thread_status=` + rootStatusSQL + `, thread_revision=1
+ WHERE thread_revision=0 AND EXISTS(SELECT 1 FROM turns WHERE thread_id=threads.id AND parent_turn_id IS NULL)`); err != nil {
+			return err
 		}
 		// Older control stores kept JSON overrides under quota/<user ID>.
 		// Remove migrated keys in this transaction so a reset survives reopening.
@@ -181,19 +201,25 @@ func changed(res sql.Result, err error) error {
 }
 
 type Thread struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Status    contract.TurnStatus `json:"status,omitempty"`
+	Revision  int64               `json:"revision,omitempty"`
+	ID        string              `json:"id"`
+	Title     string              `json:"title"`
+	UpdatedAt time.Time           `json:"updated_at"`
 }
 
 func (s *Store) CreateThread(ctx context.Context, userID, title string) (Thread, error) {
-	t := Thread{uuid.NewString(), title, time.Now().UTC()}
-	_, err := s.db.ExecContext(ctx, "INSERT INTO threads(id,user_id,title,created_at,updated_at) VALUES(?,?,?,?,?)", t.ID, userID, title, t.UpdatedAt, t.UpdatedAt)
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "New thread"
+	}
+	t := Thread{ID: uuid.NewString(), Title: title, UpdatedAt: time.Now().UTC()}
+	_, err := s.db.ExecContext(ctx, "INSERT INTO threads(id,user_id,title,created_at,updated_at,auto_title_pending) VALUES(?,?,?,?,?,?)", t.ID, userID, title, t.UpdatedAt, t.UpdatedAt, title == "New thread")
 	return t, err
 }
 
 func (s *Store) Threads(ctx context.Context, userID string) ([]Thread, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,title,updated_at FROM threads WHERE user_id=? ORDER BY updated_at DESC,rowid DESC", userID)
+	rows, err := s.db.QueryContext(ctx, "SELECT id,title,updated_at,COALESCE(thread_status,''),thread_revision FROM threads WHERE user_id=? ORDER BY updated_at DESC,rowid DESC", userID)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +227,7 @@ func (s *Store) Threads(ctx context.Context, userID string) ([]Thread, error) {
 	threads := []Thread{}
 	for rows.Next() {
 		var t Thread
-		if err = rows.Scan(&t.ID, &t.Title, &t.UpdatedAt); err != nil {
+		if err = rows.Scan(&t.ID, &t.Title, &t.UpdatedAt, &t.Status, &t.Revision); err != nil {
 			return nil, err
 		}
 		threads = append(threads, t)
@@ -211,16 +237,25 @@ func (s *Store) Threads(ctx context.Context, userID string) ([]Thread, error) {
 
 func (s *Store) Thread(ctx context.Context, userID, id string) (Thread, error) {
 	var t Thread
-	err := s.db.QueryRowContext(ctx, "SELECT id,title,updated_at FROM threads WHERE user_id=? AND id=?", userID, id).Scan(&t.ID, &t.Title, &t.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, "SELECT id,title,updated_at,COALESCE(thread_status,''),thread_revision FROM threads WHERE user_id=? AND id=?", userID, id).Scan(&t.ID, &t.Title, &t.UpdatedAt, &t.Status, &t.Revision)
 	return t, err
 }
 
 func (s *Store) RenameThread(ctx context.Context, userID, id, title string) error {
-	return changed(s.db.ExecContext(ctx, "UPDATE threads SET title=?,updated_at=? WHERE user_id=? AND id=?", title, time.Now().UTC(), userID, id))
+	return changed(s.db.ExecContext(ctx, "UPDATE threads SET title=?,auto_title_pending=0,updated_at=? WHERE user_id=? AND id=?", title, time.Now().UTC(), userID, id))
 }
 
 func (s *Store) DeleteThread(ctx context.Context, userID, id string) error {
-	return changed(s.db.ExecContext(ctx, "DELETE FROM threads WHERE user_id=? AND id=?", userID, id))
+	return s.write(ctx, func(tx *sql.Tx) error {
+		var active bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM turns WHERE user_id=? AND thread_id=? AND parent_turn_id IS NULL AND status IN ('pending','running'))`, userID, id).Scan(&active); err != nil {
+			return err
+		}
+		if active {
+			return ErrConflict
+		}
+		return changed(tx.ExecContext(ctx, "DELETE FROM threads WHERE user_id=? AND id=?", userID, id))
+	})
 }
 
 func (s *Store) CreateAttachment(ctx context.Context, a contract.AttachmentRef) error {

@@ -56,7 +56,7 @@ func TestPolicyEnforcement(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				forbidden := []string{"account-45", "upstream", "/srv", "stack trace", "TOPSECRET", "provider-id", "/workspace/private", "owner", "thread", "Working…"}
+				forbidden := []string{"account-45", "upstream", "/srv", "stack trace", "TOPSECRET", "provider-id", "/workspace/private", "owner", "provider_thread_id", "Working…"}
 				if !p.ShowExecutionDetails {
 					forbidden = append(forbidden, "codex", "chosen", "tool started", "bash", "detail", "engine", "model", "effort", "high", "operation", "parent_turn_id", `"work"`)
 				}
@@ -68,7 +68,7 @@ func TestPolicyEnforcement(t *testing.T) {
 			}
 			rest := Projector{}.Project(p, contract.ProjectionInput{Turn: &turn})
 			check("REST", rest)
-			if rest.CreatedAt != turn.CreatedAt || rest.TurnID != turn.ID || rest.Status != turn.Status || p.ShowExecutionDetails && (rest.Engine != turn.Engine || rest.Model != turn.Model || rest.Effort != turn.Effort) {
+			if rest.CreatedAt != turn.CreatedAt || rest.TurnID != turn.ID || rest.ThreadID != turn.ThreadID || rest.Status != turn.Status || p.ShowExecutionDetails && (rest.Engine != turn.Engine || rest.Model != turn.Model || rest.Effort != turn.Effort) {
 				t.Fatal(rest)
 			}
 			const prompt = "Review this\nAuthorization: Bearer example\nAPI_KEY=example\nReport back"
@@ -188,5 +188,38 @@ func TestTypedDenialProjection(t *testing.T) {
 	}
 	if got := Project(contract.ProductPolicy{}, contract.ProjectionInput{Err: testDenial{unknown}}); got.Error.Code != "request_failed" || got.Error.RetryAfterSeconds != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestRootHandoffProjection(t *testing.T) {
+	root := contract.Turn{ID: "root", RootTurnID: "root", ThreadID: "thread", UserID: "owner", ResumeOfTurnID: "previous", Status: contract.TurnWaitingForUser}
+	file := contract.AttachmentRef{ID: "id", UserID: root.UserID, ThreadID: root.ThreadID, Name: "dir/report.pdf", WorkspacePath: "/workspace/.uploads/report.pdf"}
+	foreign := file
+	foreign.ThreadID = "foreign"
+	ev := contract.TurnEvent{TurnID: root.ID, Kind: contract.EventStatus, Status: root.Status, ThreadStatus: contract.TurnRunning, ThreadRevision: 7,
+		Handoff:      &contract.HumanHandoffRequest{Reason: "Confirm", Instruction: "Open the desktop\nAuthorization: Bearer private", OpenDesktop: true},
+		Deliverables: []contract.DeliverableFile{{Path: "reports/output.pdf", Name: "/srv/hidden", Kind: "pdf"}, {Path: ".uploads/hidden"}, {Path: "../private"}, {Path: "/srv/hidden"}}}
+	in := contract.ProjectionInput{Turn: &root, Attachments: []contract.AttachmentRef{file, foreign}, Events: []contract.TurnEvent{ev}}
+	for _, details := range []bool{true, false} {
+		p := contract.ProductPolicy{ShowExecutionDetails: details}
+		out := Project(p, in)
+		if out.ThreadStatus != contract.TurnRunning || out.ThreadRevision != 7 || out.ResumeOfTurnID != "previous" || len(out.Attachments) != 1 || out.Attachments[0].Name != "report.pdf" {
+			t.Fatal(out)
+		}
+		got := out.Events[0]
+		if got.Handoff == nil || got.Handoff.Instruction != "Open the desktop\n[redacted]" || len(got.Deliverables) != 1 || got.Deliverables[0].Name != "output.pdf" {
+			t.Fatal(got)
+		}
+		raw, _ := json.Marshal(out)
+		for _, hidden := range []string{"owner", "workspace", "private", "hidden", "foreign"} {
+			if strings.Contains(string(raw), hidden) {
+				t.Fatal(string(raw))
+			}
+		}
+	}
+	root.ParentTurnID = "parent"
+	child := Project(contract.ProductPolicy{ShowExecutionDetails: true}, in)
+	if len(child.Attachments) != 0 || child.ResumeOfTurnID != "" || child.ThreadRevision != 0 || child.Events[0].Handoff != nil || len(child.Events[0].Deliverables) != 0 {
+		t.Fatal(child)
 	}
 }

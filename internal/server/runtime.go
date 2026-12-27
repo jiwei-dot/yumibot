@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
@@ -94,20 +95,45 @@ func (s *Server) withAutoOrder(resolve resolver) resolver {
 		if hint != "" || mode != "auto" {
 			return resolve(hint, mode)
 		}
-		cfg, err := s.db.RuntimeSettings(context.Background())
-		if err != nil {
-			return nil, "", err
+		return s.resolveAuto(context.Background(), resolve, "")
+	}
+}
+
+// Review auto-routing requires positive health information. Ordinary auto
+// routing retains the configured fallback when discovery is unavailable.
+func (s *Server) resolveAuto(ctx context.Context, resolve resolver, exclude contract.EngineKind) (contract.EngineRunner, string, error) {
+	cfg, err := s.db.RuntimeSettings(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	available := s.admin.availableEngines(ctx)
+	for _, name := range cfg.AutoEngineOrder {
+		kind := contract.EngineKind(name)
+		if kind == exclude || (available != nil || exclude != "") && !slices.Contains(available, kind) {
+			continue
 		}
-		available := s.admin.availableEngines(context.Background())
-		for _, name := range cfg.AutoEngineOrder {
-			// Fall back to configured order only if discovery itself failed.
-			if available != nil && !slices.Contains(available, contract.EngineKind(name)) {
-				continue
-			}
-			if runner, model, err := resolve("", name); err == nil {
-				return runner, model, nil
-			}
+		if runner, model, err := resolve("", name); err == nil && (exclude == "" || runner.Kind() == kind) {
+			return runner, model, nil
 		}
-		return nil, "", errors.New("no configured auto engine available")
+	}
+	if exclude != "" {
+		return nil, "", control.ErrInvalidRequest
+	}
+	return nil, "", errors.New("no configured auto engine available")
+}
+
+func (s *Server) reviewResolver(resolve resolver) func(context.Context, contract.EngineKind, string) (contract.EngineRunner, string, error) {
+	return func(ctx context.Context, source contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
+		if mode == "auto" {
+			return s.resolveAuto(ctx, resolve, source)
+		}
+		// The orchestrator already checked the exact model and effort against
+		// the live catalog. Also verify the engine returned by the registry.
+		name, _, _ := strings.Cut(mode, ":")
+		runner, model, err := resolve("", mode)
+		if err != nil || runner.Kind() == source || string(runner.Kind()) != name {
+			return nil, "", control.ErrInvalidRequest
+		}
+		return runner, model, nil
 	}
 }

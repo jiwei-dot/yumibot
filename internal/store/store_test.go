@@ -389,6 +389,10 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	if len(turns) != 1 || turns[0].ID != "next" {
 		t.Fatal(turns)
 	}
+	if err := s.DeleteThread(ctx, a.ID, th.ID); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "next", Sequence: 2, Kind: contract.EventStatus, Status: contract.TurnCanceled}))
 	must(t, s.DeleteThread(ctx, a.ID, th.ID))
 }
 
@@ -632,5 +636,149 @@ func TestQuotaUpgradeAndPresetRedemption(t *testing.T) {
 	must(t, err)
 	if q.Preset != contract.PresetAdmin {
 		t.Fatal(q)
+	}
+}
+
+func TestRootStatusRevisionAndTitle(t *testing.T) {
+	ctx := t.Context()
+	s := database(t)
+	u := user(t, s, "owner")
+	th, err := s.CreateThread(ctx, u.ID, "")
+	must(t, err)
+	root := contract.Turn{ID: "old", RootTurnID: "old", ThreadID: th.ID, UserID: u.ID, Status: contract.TurnPending}
+	must(t, s.CreateTurn(ctx, root, "  first \t\n"+strings.Repeat("界", 80)))
+	title := "first " + strings.Repeat("界", 54)
+	check := func(status contract.TurnStatus, rev int64) {
+		t.Helper()
+		got, err := s.Thread(ctx, u.ID, th.ID)
+		must(t, err)
+		list, err := s.Threads(ctx, u.ID)
+		must(t, err)
+		if got.Title != title || got.Status != status || got.Revision != rev || len(list) != 1 || list[0] != got {
+			t.Fatalf("got %+v, want %s revision %d", got, status, rev)
+		}
+	}
+	check(contract.TurnPending, 1)
+	status := func(id string, seq int64, state contract.TurnStatus) {
+		must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: id, Sequence: seq, Kind: contract.EventStatus, Status: state}))
+	}
+	status("old", 1, contract.TurnRunning)
+	check(contract.TurnRunning, 2)
+	child := root
+	child.ID, child.ParentTurnID = "child", "old"
+	must(t, s.CreateTurn(ctx, child, "private"))
+	status("child", 1, contract.TurnFailed)
+	check(contract.TurnRunning, 2)
+	next := root
+	next.ID, next.RootTurnID, next.Status = "new", "new", contract.TurnRunning
+	must(t, s.CreateTurn(ctx, next, "second"))
+	status("new", 1, contract.TurnRunning)
+	check(contract.TurnRunning, 3)
+	status("new", 2, contract.TurnWaitingForUser)
+	check(contract.TurnRunning, 4)
+	status("old", 2, contract.TurnSucceeded)
+	check(contract.TurnWaitingForUser, 5)
+	in, err := s.Event(ctx, u.ID, th.ID, "new", 2)
+	must(t, err)
+	if in.Events[0].ThreadStatus != contract.TurnRunning || in.Events[0].ThreadRevision != 4 {
+		t.Fatal(in)
+	}
+	for _, name := range []string{"New thread", "explicit"} {
+		th, err := s.CreateThread(ctx, u.ID, name)
+		must(t, err)
+		if name == "New thread" {
+			must(t, s.RenameThread(ctx, u.ID, th.ID, name))
+		}
+		root.ThreadID, root.ID, root.RootTurnID = th.ID, name, name
+		must(t, s.CreateTurn(ctx, root, "replacement"))
+		got, err := s.Thread(ctx, u.ID, th.ID)
+		must(t, err)
+		if got.Title != name {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestResumeUniquenessAndAttachmentRollback(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "resume.db")
+	s, err := Open(path)
+	must(t, err)
+	defer s.Close()
+	u := user(t, s, "owner")
+	th, err := s.CreateThread(ctx, u.ID, "")
+	must(t, err)
+	source := contract.Turn{ID: "source", RootTurnID: "source", ThreadID: th.ID, UserID: u.ID, Status: contract.TurnWaitingForUser}
+	must(t, s.CreateTurn(ctx, source, "first"))
+	other, err := s.CreateThread(ctx, u.ID, "other")
+	must(t, err)
+	must(t, s.CreateAttachment(ctx, contract.AttachmentRef{ID: "foreign", ThreadID: other.ID, UserID: u.ID, WorkspacePath: "/workspace/.uploads/private"}))
+	resume := source
+	resume.ID, resume.RootTurnID, resume.ResumeOfTurnID, resume.Status = "a", "a", "source", contract.TurnRunning
+	if err := s.CreateTurn(ctx, resume, "bad", "foreign"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	second, err := Open(path)
+	must(t, err)
+	defer second.Close()
+	results := make(chan error, 2)
+	for i, db := range []*Store{s, second} {
+		turn := resume
+		turn.ID = fmt.Sprint(i)
+		turn.RootTurnID = turn.ID
+		go func() { results <- db.CreateTurn(ctx, turn, "continue") }()
+	}
+	first, last := <-results, <-results
+	if first != nil {
+		first, last = last, first
+	}
+	if first != nil || !errors.Is(last, ErrConflict) {
+		t.Fatal(first, last)
+	}
+	rows, err := s.Turns(ctx, u.ID, th.ID)
+	must(t, err)
+	if len(rows) != 2 || rows[1].ResumeOfTurnID != "source" || rows[1].Prompt != "continue" {
+		t.Fatal(rows)
+	}
+}
+
+func TestThreadMetadataUpgrade(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	s, err := Open(path)
+	must(t, err)
+	u := user(t, s, "owner")
+	th, err := s.CreateThread(ctx, u.ID, "legacy")
+	must(t, err)
+	root := contract.Turn{ID: "r", RootTurnID: "r", ThreadID: th.ID, UserID: u.ID, Engine: contract.EngineCodex, Status: contract.TurnSucceeded}
+	must(t, s.CreateTurn(ctx, root, "hello"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: root.ID, Sequence: 1, Kind: contract.EventAnswer, Text: "answer"}))
+	_, err = s.db.Exec(`DROP TABLE turn_attachments;
+ DROP INDEX turn_resume;
+ ALTER TABLE turns DROP COLUMN resume_of_turn_id;
+ ALTER TABLE turns DROP COLUMN review_of_turn_id;
+ ALTER TABLE turn_events DROP COLUMN handoff_json;
+ ALTER TABLE turn_events DROP COLUMN deliverables_json;
+ ALTER TABLE turn_events DROP COLUMN thread_status;
+ ALTER TABLE turn_events DROP COLUMN thread_revision;
+ ALTER TABLE threads DROP COLUMN auto_title_pending;
+ ALTER TABLE threads DROP COLUMN thread_status;
+ ALTER TABLE threads DROP COLUMN thread_revision;`)
+	must(t, err)
+	must(t, s.Close())
+	for range 2 {
+		s, err = Open(path)
+		must(t, err)
+		got, err := s.Thread(ctx, u.ID, th.ID)
+		must(t, err)
+		if got.Revision != 1 || got.Status != root.Status || got.Title != "legacy" {
+			t.Fatal(got)
+		}
+		old, err := s.Turn(ctx, u.ID, th.ID, root.ID)
+		must(t, err)
+		if len(old.Events) != 1 || old.Events[0].Text != "answer" {
+			t.Fatal(old)
+		}
+		must(t, s.Close())
 	}
 }
