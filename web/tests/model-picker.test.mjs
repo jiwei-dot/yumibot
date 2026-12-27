@@ -115,6 +115,36 @@ test("mounted model picker", async t => {
     assert.equal(action("High").getAttribute("aria-pressed"), "true")
   })
 
+  await t.test("DeepSeek appears in the live catalog and sends each advertised thinking level", async t => {
+    const { sent, render } = await mount(t)
+    const efforts = ["off", "low", "high", "max"]
+    const dsh = { engine: "dsh", name: "DeepSeek Harness", available: true, models: [
+      { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", efforts, default_effort: "high" },
+      { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash" },
+    ] }
+    await open()
+    assert.equal(byName("DeepSeek"), null)
+    await render({ model_catalog: [codex, dsh] })
+    const provider = byName("Model providers").querySelector('[aria-label="DeepSeek"]')
+    const icon = provider.querySelector('svg[fill="currentColor"] path').getAttribute("d")
+    assert.ok(icon)
+    await press(provider)
+    assert.ok(byName("DeepSeek V4 Flash"))
+    assert.equal(byName("GPT-5.3 Codex"), null)
+    await press(byName("DeepSeek V4 Pro"))
+    const levels = ["Off", "Low", "High", "Max"]
+    assert.deepEqual([...byName("Thinking Level").querySelectorAll("button")].map(b => b.textContent), levels)
+    assert.equal(action("High").getAttribute("aria-pressed"), "true")
+    for (const [index, effort] of efforts.entries()) {
+      if (index) await open()
+      await press(action(levels[index]))
+      assert.equal(trigger().textContent, "DeepSeek V4 Pro" + levels[index])
+      assert.equal(trigger().querySelector("svg path").getAttribute("d"), icon)
+      await send("hello")
+      assert.deepEqual(sent.at(-1), { prompt: "hello", model: "dsh:deepseek-v4-pro", effort })
+    }
+  })
+
   await t.test("favorites are scoped to the user and intersected with the live catalog", async t => {
     const { render } = await mount(t)
     await open()

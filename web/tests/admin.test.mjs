@@ -215,13 +215,6 @@ test("mounted settings", async t => {
 
   await t.test("Antigravity offers Google sign-in and saves a Gemini key with the collapsed reserve", async t => {
     const sent = await mount(t, Response.json({ error: { message: "sensitive" } }, { status: 400 }))
-    const nav = container.querySelector('nav[aria-label="Providers"]')
-    const choices = nav.querySelectorAll("button")
-    assert.equal(choices.length, 4)
-    for (const [index, name] of ["Claude Code", "Codex", "Grok", "Antigravity"].entries()) {
-      assert.ok(choices[index].textContent.startsWith(name))
-    }
-    assert.doesNotMatch(nav.textContent, /Gemini API/)
     await click("Antigravity")
     assert.deepEqual([...container.querySelectorAll("[role=tab]")].map(tab => tab.textContent), ["Subscription", "API key"])
     assert.ok(button("Sign in with Google"))
@@ -248,6 +241,22 @@ test("mounted settings", async t => {
     assert.equal(container.querySelector("[role=alert]").textContent, error.message)
   })
 
+  await t.test("DeepSeek saves an API key with its default base URL", async t => {
+    const account = { id: "key", engine_family: "dsh", auth_kind: "api_key", status: "healthy" }
+    const sent = await mount(t, null, { pools: [] }, { accounts: [account] })
+    await click("DeepSeek")
+    await act(async () => button("API key").dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true })))
+    await input(find('input[name="secret"]'), "test-key")
+    await click("Save key")
+    const [method, url, saved] = sent[4]
+    assert.deepEqual([method, url], ["POST", "/api/admin/accounts"])
+    assert.equal(saved.engine_family, "dsh")
+    assert.equal(saved.auth_kind, "api_key")
+    assert.equal(saved.base_url, "https://api.deepseek.com")
+    assert.deepEqual(saved.credential, { api_key: "test-key" })
+    assert.ok(byName("Account actions"))
+  })
+
   const search = async query => {
     await key(document.activeElement, "/")
     const field = byName("Search settings")
@@ -267,6 +276,35 @@ test("mounted settings", async t => {
     await act(async () => app.render(createElement(ThemeProvider, null, createElement(AdminSettings, { close, reload, allowSelection: false }))))
     return { sent, close, reload }
   }
+
+  await t.test("Settings lists five providers and connects DeepSeek by PKCE with the full loopback URL", async t => {
+    const flow = { flow_id: "flow", mode: "pkce", callback_kind: "url", authorize_url: "https://example.org/login" }
+    const account = { id: "connected", engine_family: "dsh", auth_kind: "oauth_subscription", status: "healthy" }
+    const pools = [{ id: "p", name: "Default" }]
+    const { sent } = await shell(t, { pools }, { accounts: [] }, runtime, flow,
+      { account_id: account.id, engine_family: "dsh", status: "healthy" }, { pools }, { accounts: [account] })
+    await press(byName("Providers"))
+    const nav = find('nav[aria-label="Providers"]')
+    const choices = nav.querySelectorAll("button")
+    const names = ["Claude Code", "Codex", "Grok", "Antigravity", "DeepSeek"]
+    assert.equal(choices.length, names.length)
+    for (const [index, name] of names.entries()) {
+      assert.ok(choices[index].textContent.startsWith(name))
+      assert.ok(choices[index].querySelector('svg[fill="currentColor"] path'))
+    }
+    assert.doesNotMatch(nav.textContent, /Gemini API/)
+    assert.match(choices[4].textContent, /DeepSeek Harness/)
+    await press(choices[4])
+    await press(action("Sign in with DeepSeek"))
+    assert.deepEqual(sent[3], ["POST", "/api/admin/oauth/start", { pool_id: "p", engine_family: "dsh", mode: "pkce" }])
+    assert.equal(find('a[target="_blank"]').href, flow.authorize_url)
+    const callback_url = "http://127.0.0.1:1455/auth/callback?state=returned&code=a%2Bb"
+    await input(byName("Paste the redirect URL after signing in"), callback_url)
+    await press(action("Connect"))
+    assert.deepEqual(sent[4], ["POST", "/api/admin/oauth/complete", { flow_id: "flow", callback_url }])
+    assert.match(choices[4].textContent, /1 connected/)
+    assert.ok(fetch.mock.calls.some(call => call.arguments[0] === "/api/admin/providers/dsh/models?refresh=1"))
+  })
 
   await t.test("General theme persists and Escape dismisses nested layers before Settings", async t => {
     const { close, sent } = await shell(t)
@@ -341,11 +379,11 @@ test("mounted settings", async t => {
     await press(byName("Providers"))
     assert.equal(action("Account pools").getAttribute("aria-expanded"), "false")
     assert.match(routing(), /Auto currently routes to Codex/)
-    assert.deepEqual(orderRows().map(row => row.textContent), ["1Claude Code", "2Codex", "3Grok", "4Antigravity"])
+    assert.deepEqual(orderRows().map(row => row.textContent), ["1Claude Code", "2Codex", "3Grok", "4Antigravity", "5DeepSeek"])
     assert.deepEqual(orderRows().map(row => row.querySelector('[role="img"]').getAttribute("aria-label")),
-      ["Not connected", "Connected", "Not connected", "Not connected"])
+      ["Not connected", "Connected", "Not connected", "Not connected", "Not connected"])
     assert.ok(byName("Move Claude Code up").disabled)
-    assert.ok(byName("Move Antigravity down").disabled)
+    assert.ok(byName("Move DeepSeek down").disabled)
     assert.equal(action("Apply changes"), undefined)
     assert.equal(action("Reset"), undefined)
     await press(byName("Move Claude Code down"))
@@ -358,21 +396,28 @@ test("mounted settings", async t => {
     await press(byName("Move Antigravity up"))
     await press(action("Apply changes"))
     assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
-      ...runtime, auto_engine_order: ["codex", "claude", "antigravity", "grok"],
+      ...runtime, auto_engine_order: ["codex", "claude", "antigravity", "grok", "dsh"],
     }])
     assert.equal(action("Apply changes"), undefined)
     assert.equal(action("Reset"), undefined)
   })
 
-  await t.test("a connected provider omitted from a legacy order becomes eligible on save", async t => {
-    const accounts = [{ id: "a", engine_family: "codex", status: "healthy" }]
-    await shell(t, { pools: [] }, { accounts }, { ...runtime, auto_engine_order: ["claude"] })
+  await t.test("a saved four-engine order appends DeepSeek for editing and routes to it only after save", async t => {
+    const accounts = [{ id: "a", engine_family: "dsh", status: "healthy" }]
+    const legacy = { ...runtime, auto_engine_order: ["grok", "claude", "antigravity", "codex"] }
+    const { sent } = await shell(t, { pools: [] }, { accounts }, legacy)
     await press(byName("Providers"))
+    assert.deepEqual(orderRows().map(row => row.textContent), ["1Grok", "2Claude Code", "3Antigravity", "4Codex", "5DeepSeek"])
     assert.match(routing(), /No connected provider is in the saved order/)
     assert.equal(action("Apply changes"), undefined)
-    await press(byName("Move Codex up"))
+    await press(byName("Move DeepSeek up"))
+    assert.match(routing(), /No connected provider is in the saved order/)
+    assert.ok(sent.every(([method]) => method === "GET"))
     await press(action("Apply changes"))
-    assert.match(routing(), /Auto currently routes to Codex/)
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
+      ...legacy, auto_engine_order: ["grok", "claude", "antigravity", "dsh", "codex"],
+    }])
+    assert.match(routing(), /Auto currently routes to DeepSeek/)
   })
 
   await t.test("legacy Gemini entries merge and the active route changes only after a successful save", async t => {
@@ -383,7 +428,7 @@ test("mounted settings", async t => {
     const legacy = { ...runtime, auto_engine_order: ["gemini", "codex", "antigravity"] }
     const { sent } = await shell(t, { pools: [] }, { accounts }, legacy, Response.json({}, { status: 400 }))
     await press(byName("Providers"))
-    assert.deepEqual(orderRows().map(row => row.textContent), ["1Antigravity", "2Codex", "3Claude Code", "4Grok"])
+    assert.deepEqual(orderRows().map(row => row.textContent), ["1Antigravity", "2Codex", "3Claude Code", "4Grok", "5DeepSeek"])
     assert.match(routing(), /Auto currently routes to Antigravity/)
     await press(byName("Move Codex up"))
     assert.match(routing(), /Auto currently routes to Antigravity/)
@@ -392,7 +437,7 @@ test("mounted settings", async t => {
     assert.match(routing(), /Auto currently routes to Antigravity/)
     await press(action("Apply changes"))
     assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
-      ...runtime, auto_engine_order: ["codex", "antigravity", "claude", "grok"],
+      ...runtime, auto_engine_order: ["codex", "antigravity", "claude", "grok", "dsh"],
     }])
     assert.match(routing(), /Auto currently routes to Codex/)
   })
