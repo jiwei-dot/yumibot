@@ -1,7 +1,6 @@
 package netguard
 
 import (
-	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
@@ -112,19 +111,17 @@ func (g *Guard) Configure(hosts []string, raw string, persist func() error) erro
 	return nil
 }
 
-// Tunnel to a checked numeric address, even with SOCKS. Keep the original
-// hostname for Host, SNI and certificate verification. Separate connection
-// pools prevent two origins sharing an IP from sharing a TLS connection.
+// Tunnel connects to an already-allowlisted public hostname through the
+// operator-configured proxy so the proxy performs remote DNS resolution
+// (avoiding local fake-IP / split-DNS environments such as 198.18.0.0/15).
+// Destination allowlist and TLS ServerName verification remain strictly enforced.
 func (g *Guard) tunnel(r *http.Request, proxy *url.URL) (*http.Response, error) {
 	host := r.URL.Hostname()
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	ips, err := g.resolve(ctx, host)
-	cancel()
-	if err != nil {
+	if ip, err := netip.ParseAddr(host); err == nil && !public(ip) {
 		if r.Body != nil {
 			r.Body.Close()
 		}
-		return nil, err
+		return nil, ErrDestination
 	}
 	n := g.network
 	n.Lock()
@@ -151,8 +148,5 @@ func (g *Guard) tunnel(r *http.Request, proxy *url.URL) (*http.Response, error) 
 		n.tunnels[host] = t
 	}
 	n.Unlock()
-	pinned := r.Clone(r.Context())
-	pinned.Host = r.URL.Host
-	pinned.URL.Host = net.JoinHostPort(ips[0].Unmap().String(), "443")
-	return t.RoundTrip(pinned)
+	return t.RoundTrip(r)
 }

@@ -67,7 +67,7 @@ func TestRedirectAndLimit(t *testing.T) {
 	}
 }
 
-func TestProxyTunnelPinsPublicIP(t *testing.T) {
+func TestProxyTunnelAllowsHostAndBlocksUnlisted(t *testing.T) {
 	g := New()
 	g.SetExtraHosts([]string{"up.example"})
 	proxyCalls := make(chan string, 5)
@@ -91,10 +91,7 @@ func TestProxyTunnelPinsPublicIP(t *testing.T) {
 			t.Fatal("accepted", host)
 		}
 	}
-	g.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("10.0.0.1")}, nil
-	}
-	for _, raw := range []string{"https://up.example", "http://up.example", "https://evil.example", "https://127.0.0.1"} {
+	for _, raw := range []string{"http://up.example", "https://evil.example", "https://127.0.0.1", "https://198.18.0.14"} {
 		if _, err := g.Client().Get(raw); !errors.Is(err, ErrDestination) {
 			t.Fatal(raw, err)
 		}
@@ -102,11 +99,13 @@ func TestProxyTunnelPinsPublicIP(t *testing.T) {
 	if len(proxyCalls) != 0 {
 		t.Fatal("invalid host reached proxy")
 	}
+	// Even if local DNS returns a fake-IP (198.18.0.14), the allowlisted host
+	// tunnels by hostname so the operator proxy resolves DNS remotely.
 	g.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+		return []netip.Addr{netip.MustParseAddr("198.18.0.14")}, nil
 	}
-	if _, err := g.Client().Get("https://up.example"); err == nil || len(proxyCalls) != 1 || <-proxyCalls != "CONNECT 8.8.8.8:443" {
-		t.Fatal("CONNECT did not pin IP", err)
+	if _, err := g.Client().Get("https://up.example"); err == nil || len(proxyCalls) != 1 || <-proxyCalls != "CONNECT up.example:443" {
+		t.Fatal("CONNECT did not forward allowlisted hostname", err)
 	}
 	if err := g.SetOutboundProxy(""); err != nil {
 		t.Fatal(err)
