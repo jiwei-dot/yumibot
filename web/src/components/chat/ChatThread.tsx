@@ -56,7 +56,7 @@ export function ChatThread({ config, id, onCreated, openProviders }: Props) {
           {chat.loading && <LoaderCircle aria-label="Loading chat" className="m-auto size-5 animate-spin text-muted-foreground" />}
           {chat.failed && <Button className="mx-auto" variant="outline" onClick={chat.refresh}>Reload chat</Button>}
           {groups.map(({ turn, subagents }) => (
-            <AssistantTurn key={turn.turn_id} turn={turn} details={details} subagents={subagents} />
+            <AssistantTurn threadId={id} key={turn.turn_id} turn={turn} details={details} subagents={subagents} />
           ))}
           {empty && (
             <div className="mt-auto text-center">
