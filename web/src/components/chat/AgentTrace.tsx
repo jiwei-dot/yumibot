@@ -74,11 +74,10 @@ interface Props {
   events?: ProjectedEvent[]
   onSelectSubagent: (turnId: string) => void
   inspecting?: boolean
-  inline?: boolean
 }
 
-function WorkLog({ view, events, onSelectSubagent, inspecting, inline }: Props) {
-  const [open, setOpen] = useState(!!inline || !!inspecting)
+function WorkLog({ view, events, onSelectSubagent, inspecting }: Props) {
+  const [open, setOpen] = useState(!!inspecting)
   const { live, subagents, currentActivity, startedAt, finishedAt } = view
   const rows = timeline(view, events).map(step => "turn_id" in step
     ? <SubagentRow key={`child-${step.turn_id}`} turn={step} onSelectSubagent={onSelectSubagent} />
@@ -86,7 +85,7 @@ function WorkLog({ view, events, onSelectSubagent, inspecting, inline }: Props) 
   const start = Date.parse(startedAt ?? "")
   const end = Date.parse(finishedAt ?? "")
   const duration = end >= start ? `Worked for ${seconds(start, end)}s · ` : ""
-  const label = inline ? "Steps" : live ? <Elapsed start={start} /> :
+  const label = live ? <Elapsed start={start} /> :
     `${duration}${rows.length} ${rows.length === 1 ? "step" : "steps"}`
   const Chevron = open ? ChevronDown : ChevronRight
   const hideActivity = currentActivity && subagents.length > 0 && delegationTool(currentActivity)
@@ -106,12 +105,12 @@ function WorkLog({ view, events, onSelectSubagent, inspecting, inline }: Props) 
 }
 
 export function AgentTrace({ details, ...props }: Props & { details: boolean }) {
-  const { view, inline } = props
+  const { view } = props
   if (!details) {
     return view.live && !view.answer.trim()
       ? <p role="status" className="shimmer w-fit max-w-full truncate text-sm">Working…</p> : null
   }
-  if ((!view.live || inline) && !view.workItems.length && !view.subagents.length) return null
+  if (!view.live && !view.workItems.length && !view.subagents.length) return null
   // Reset completed root traces, keeping the inspector's focus target available.
-  return <WorkLog key={inline ? "steps" : view.live ? "live" : "finished"} {...props} />
+  return <WorkLog key={view.live ? "live" : "finished"} {...props} />
 }
