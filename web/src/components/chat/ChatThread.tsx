@@ -1,0 +1,84 @@
+import { useLayoutEffect, useRef, useState } from "react"
+import { ArrowDown, LoaderCircle, Orbit } from "lucide-react"
+import { groupTurns } from "@/api/events"
+import type { Bootstrap, Thread } from "@/api/types"
+import { Button } from "@/components/ui/button"
+import { AssistantTurn } from "./AssistantTurn"
+import { Composer } from "./Composer"
+import { useConversation } from "./useConversation"
+
+interface Props {
+  config: Bootstrap
+  id?: string
+  openProviders: (trigger: HTMLElement) => void
+  onCreated: (thread: Thread) => void
+}
+
+export function ChatThread({ config, id, onCreated, openProviders }: Props) {
+  const details = config.policy.show_execution_details
+  const chat = useConversation(id, onCreated, details)
+  const groups = groupTurns(chat.turns)
+  const viewport = useRef<HTMLDivElement>(null)
+  const content = useRef<HTMLDivElement>(null)
+  const sticky = useRef(true)
+  const [away, setAway] = useState(false)
+
+  function scrollDown() {
+    const el = viewport.current
+    if (el) el.scrollTop = el.scrollHeight
+  }
+
+  function trackPosition() {
+    const el = viewport.current
+    if (!el) return
+    sticky.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
+    setAway(!sticky.current)
+  }
+
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(() => {
+      if (sticky.current) scrollDown()
+      else trackPosition()
+    })
+    observer.observe(content.current!)
+    observer.observe(viewport.current!)
+    return () => observer.disconnect()
+  }, [])
+
+  const empty = !groups.length && !chat.loading && !chat.failed
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div ref={viewport} className="min-h-0 flex-1 overflow-y-auto" onClickCapture={e => {
+        // Keep the trigger in view when the user opens a log or a long command.
+        if ((e.target as Element).closest('[data-slot="trace"] button[aria-expanded="false"]')) sticky.current = false
+      }} onScroll={trackPosition}>
+        <div ref={content} className="mx-auto flex min-h-full max-w-3xl flex-col gap-7 px-5 py-6 sm:px-8">
+          {chat.loading && <LoaderCircle aria-label="Loading chat" className="m-auto size-5 animate-spin text-muted-foreground" />}
+          {chat.failed && <Button className="mx-auto" variant="outline" onClick={chat.refresh}>Reload chat</Button>}
+          {groups.map(({ turn, subagents }) => (
+            <AssistantTurn key={turn.turn_id} turn={turn} details={details} subagents={subagents} />
+          ))}
+          {empty && (
+            <div className="mt-auto text-center">
+              <Orbit className="mx-auto mb-3 size-8 text-brand" strokeWidth={1.5} />
+              <h1 className="text-xl font-semibold tracking-tight">What can I help with?</h1>
+              <p className="mt-1.5 text-xs text-muted-foreground">Research a topic, edit a file, or use your cloud computer.</p>
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="relative mx-auto w-full max-w-3xl px-4 pb-6 sm:px-8">
+        {away && <Button variant="outline" size="icon-sm" className="absolute -top-12 left-1/2 -translate-x-1/2 rounded-full shadow-sm"
+          aria-label="Jump to latest" onClick={scrollDown}><ArrowDown /></Button>}
+        {chat.offline && <p role="status" className="mb-2 text-center text-xs text-muted-foreground">Reconnecting…</p>}
+        {!chat.loading && <Composer config={config} openProviders={openProviders} running={!!chat.running} onUpload={chat.upload}
+          onStop={chat.stop} onSend={async input => {
+            await chat.send(input)
+            sticky.current = true
+            scrollDown()
+          }} />}
+      </div>
+      {empty && <div className="flex-1" />}
+    </div>
+  )
+}

@@ -8,11 +8,10 @@ data/
 # 构建产物
 bin/
 /sandboxd
-/guest-agent
-docker/guest-agent
+/gatewayd
+/turn-runner
 web/node_modules/
 web/dist/
-internal/server/dist/
 deploy/zeno.env
 
 # 临时输出

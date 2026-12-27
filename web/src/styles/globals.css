@@ -1,0 +1,85 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@source "../../node_modules/streamdown/dist/*.js";
+@source "../../node_modules/@streamdown/code/dist/*.js";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --color-sidebar-row-selected: var(--sidebar-row-selected);
+  --color-sidebar: var(--sidebar);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-popover: var(--card);
+  --color-popover-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: white;
+  --color-secondary: var(--muted);
+  --color-secondary-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--subtle);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--primary);
+  --color-destructive: var(--danger);
+  --color-brand: var(--brand);
+  --color-switch-track: var(--switch-track);
+  --animate-shimmer: shimmer 2.4s linear infinite;
+}
+
+:root {
+  color-scheme: light;
+  --background: oklch(0.992 0 0);
+  --sidebar: oklch(0.978 0.002 265);
+  --card: #ffffff;
+  --foreground: oklch(0.235 0.009 265);
+  --muted: oklch(0.938 0.005 265);
+  --subtle: oklch(0.485 0.016 265);
+  --accent: oklch(0.913 0.007 265);
+  --border: oklch(0.91 0.004 265);
+  --input: oklch(0.84 0.006 265);
+  --primary: oklch(0.488 0.217 264);
+  --sidebar-row-selected: oklch(0.945 0.025 275);
+  --danger: oklch(0.54 0.201 26);
+  --switch-track: oklch(0.82 0.006 265);
+  --brand: oklch(0.56 0.135 43);
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #000000;
+  --sidebar: oklch(0.145 0.004 265);
+  --card: oklch(0.17 0.004 265);
+  --foreground: oklch(0.948 0.003 265);
+  --muted: oklch(0.275 0.007 265);
+  --subtle: oklch(0.731 0.013 265);
+  --accent: oklch(0.311 0.009 265);
+  --border: oklch(1 0 0 / 8%);
+  --input: oklch(1 0 0 / 11%);
+  --primary: oklch(0.571 0.21 264);
+  --sidebar-row-selected: oklch(1 0 0 / 8%);
+  --danger: oklch(0.735 0.159 24);
+  --switch-track: oklch(0.42 0.009 265);
+  --brand: oklch(0.77 0.126 48);
+}
+
+@layer base {
+  * { @apply border-border outline-ring/50; }
+  body { @apply bg-background text-[13px] leading-5 text-foreground antialiased; }
+  button:enabled, [role="button"]:not([aria-disabled]) { cursor: pointer; }
+  ::selection { background: color-mix(in oklch, var(--brand) 24%, transparent); }
+}
+
+@keyframes shimmer {
+  from { background-position: 150% center; }
+  to { background-position: -50% center; }
+}
+
+@utility shimmer {
+  @apply bg-clip-text text-transparent motion-safe:animate-shimmer;
+  background-image: linear-gradient(110deg, var(--subtle) 38%, var(--foreground) 50%, var(--subtle) 62%);
+  background-size: 240% 100%;
+}

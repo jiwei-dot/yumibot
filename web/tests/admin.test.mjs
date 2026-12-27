@@ -1,0 +1,761 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act, createElement } from "react"
+import { mounted } from "./mounted.mjs"
+import { admin, oauthCompletion } from "../src/api/client.ts"
+
+function mockRequests(t, responses) {
+  const sent = []
+  t.mock.method(globalThis, "fetch", async (url, { method, body }) => {
+    // Account and routing fixtures have their own request sequences.
+    const catalog = url.match(/^\/api\/admin\/providers\/(\w+)\/models(?:\?refresh=1)?$/)
+    if (catalog && method === "GET") return Response.json({ engine: catalog[1], name: catalog[1], revision: 1, models: [] })
+    sent.push([method, url, body && JSON.parse(body)])
+    const response = responses.shift()
+    if (response instanceof Response || response instanceof Promise) return response
+    return response ? Response.json(response) : new Response(null, { status: 204 })
+  })
+  return sent
+}
+
+test("settings read flat DTOs and write only operator-owned fields", async t => {
+  const quota = { daily_api_micros: 20e6, root_turn_api_micros: 5e6, requests_per_minute: 60 }
+  const network = { outbound_proxy: "", allowed_hosts: ["api.example.com"] }
+  const runtime = { skills_dir: "", memory_mb: 2048, cpus: 1.25, idle_pause_minutes: 5,
+    idle_stop_minutes: 20, auto_engine_order: ["grok", "codex"] }
+  const sent = mockRequests(t, [quota, null, { ...network, default_hosts: ["api.x.ai"] }, null, runtime, null])
+  await admin.saveDefaultQuota(await admin.defaultQuota())
+  await admin.saveNetwork(await admin.network())
+  await admin.saveRuntime(await admin.runtime())
+  await admin.quota("a+b", quota)
+  assert.deepEqual(sent, [
+    ["GET", "/api/admin/quotas/default", undefined], ["PUT", "/api/admin/quotas/default", quota],
+    ["GET", "/api/admin/network", undefined], ["PUT", "/api/admin/network", network],
+    ["GET", "/api/admin/runtime", undefined], ["PUT", "/api/admin/runtime", runtime],
+    ["PUT", "/api/admin/quotas/a%2Bb", quota],
+  ])
+})
+
+test("OAuth passes the untouched callback URL, binds raw codes to state, and omits codes for devices", async t => {
+  const request = { pool_id: "pool", engine_family: "codex", mode: "pkce" }
+  const flow = { flow_id: "id", mode: "pkce", state: "original" }
+  const callback_url = "http://localhost:1455/auth/callback?state=returned&code=a%2Bb"
+  const account = { account_id: "account", engine_family: "codex", status: "healthy" }
+  const sent = mockRequests(t, [flow, account])
+  const started = await admin.startOAuth(request)
+  assert.deepEqual(await admin.completeOAuth(oauthCompletion(started, callback_url)), account)
+  assert.deepEqual(sent, [
+    ["POST", "/api/admin/oauth/start", request],
+    ["POST", "/api/admin/oauth/complete", { flow_id: "id", callback_url }],
+  ])
+  assert.deepEqual(oauthCompletion(flow, " raw "), { flow_id: "id", code: "raw", state: "original" })
+  assert.deepEqual(oauthCompletion({ ...flow, mode: "device" }, "ignored"), { flow_id: "id" })
+})
+
+test("account probes use a bodyless POST and return the gateway verdict", async t => {
+  const verdict = { ok: false, status_code: 403, latency_ms: 142, message: "Forbidden" }
+  const sent = mockRequests(t, [verdict])
+  assert.deepEqual(await admin.testAccount("a+b"), verdict)
+  assert.deepEqual(sent, [["POST", "/api/admin/accounts/a%2Bb/test", undefined]])
+})
+
+test("credential-bearing endpoints never echo rejected payloads in errors", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: { message: "sensitive" } }, { status: 400 }))
+  for (const operation of [admin.startOAuth, admin.completeOAuth, admin.saveAccount]) {
+    await assert.rejects(operation({}), error => !error.message.includes("sensitive"))
+  }
+})
+
+test("each permission PUT preserves other switches and sends only policy", async t => {
+  const policy = { allow_model_selection: true, show_execution_details: false, allow_multi_agent: true }
+  const settings = { policy, allowed_models: ["manual"] }
+  const sent = mockRequests(t, [settings])
+  const current = await admin.policy()
+  for (const key of Object.keys(policy)) {
+    const next = { ...current, policy: { ...current.policy, [key]: !current.policy[key] } }
+    await admin.savePolicy(next)
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/policy", {
+      policy: { ...policy, [key]: !policy[key] },
+    }])
+  }
+})
+
+test("OAuth shows projected diagnostics and suppresses unrecognized errors", async t => {
+  let error = { code: "network_unreachable", message: "Gateway could not reach the provider's sign-in server. If this machine needs a proxy, configure Outbound proxy in System & Network." }
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error }, { status: 400 }))
+  await assert.rejects(admin.completeOAuth({}), e => e.message === error.message.replace("System & Network", "Settings → Network"))
+  error = { code: "missing_client_secret", message: "This provider's OAuth client requires a Client Secret. Add it under Advanced or use an API key." }
+  await assert.rejects(admin.startOAuth({}), e => e.message === error.message)
+  await assert.rejects(admin.saveAccount({}), e => e.message !== error.message)
+  error = { code: "unknown", message: "sensitive" }
+  await assert.rejects(admin.completeOAuth({}), e => !e.message.includes("sensitive"))
+})
+
+test("mounted settings", async t => {
+  const { window, createRoot, server, input, find, byName, action, press, key } = await mounted(t)
+  const { ProviderHub } = await server.ssrLoadModule("/src/components/admin/ProviderHub.tsx")
+  const { default: AdminSettings } = await server.ssrLoadModule("/src/components/admin/AdminSettings.tsx")
+  const { ThemeProvider } = await server.ssrLoadModule("/src/components/layout/Theme.tsx")
+  const container = document.getElementById("root")
+  const button = name => [...container.querySelectorAll("button")].find(b => b.textContent.startsWith(name))
+  const click = name => act(async () => button(name).click())
+  const tick = (t, ms) => act(async () => t.mock.timers.tick(ms))
+
+  const runtime = { memory_mb: 2048, cpus: 2, idle_pause_minutes: 10, idle_stop_minutes: 30,
+    skills_dir: "/shared", auto_engine_order: ["claude", "codex", "grok", "antigravity"] }
+
+  async function mount(t, ...responses) {
+    const sent = mockRequests(t, [{ pools: [] }, { accounts: [] }, runtime, null, ...responses])
+    const app = createRoot(container)
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(ProviderHub, { allowSelection: true, reload: async () => {} })))
+    return sent
+  }
+
+  const device = { flow_id: "flow", mode: "device", verification_uri: "https://example.org/device",
+    user_code: "ABCD-1234", interval_seconds: 1 }
+  for (const [engine, name, label] of [
+    ["codex", "Codex", "Continue with ChatGPT"], ["grok", "Grok", "Sign in with Grok"],
+  ]) {
+    await t.test(name + " polls pending HTTP 202 at the updated interval, then stops", async t => {
+      const pending = Response.json({ status: "pending", interval_seconds: 7 }, { status: 202 })
+      const account = { id: "connected", status: "healthy", engine_family: engine, auth_kind: "oauth_subscription" }
+      const sent = await mount(t, device, pending, { ...account, account_id: account.id }, { pools: [] }, { accounts: [account] })
+      t.mock.timers.enable({ apis: ["setTimeout"] })
+      await click(name)
+      await click(label)
+      const pool = sent[3][2]
+      assert.equal(pool.name, "Default")
+      assert.deepEqual(sent[3], ["POST", "/api/admin/pools", pool])
+      assert.deepEqual(sent[4], ["POST", "/api/admin/oauth/start", { pool_id: pool.id, engine_family: engine, mode: "device" }])
+      assert.equal(container.querySelector("code").textContent, device.user_code)
+      assert.equal(container.querySelector("a").href, device.verification_uri)
+      await tick(t, 2999)
+      assert.equal(sent.length, 5)
+      await tick(t, 1)
+      assert.match(container.textContent, /Waiting for browser confirmation/)
+      assert.equal(container.querySelector("[role=alert]"), null)
+      await tick(t, 6999)
+      assert.equal(sent.length, 6)
+      await tick(t, 1)
+      const poll = ["POST", "/api/admin/oauth/complete", { flow_id: "flow" }]
+      assert.deepEqual(sent.slice(5, 7), [poll, poll])
+      assert.ok(container.querySelector('[aria-label="Account actions"]'))
+      assert.doesNotMatch(container.textContent, /Priority |Default|OAuth|PKCE/)
+      assert.ok(button(label))
+      assert.ok(container.textContent.includes(`Auto currently routes to ${name}`))
+      await tick(t, 30000)
+      assert.equal(sent.length, 9)
+      assert.ok(fetch.mock.calls.some(call => call.arguments[0] === `/api/admin/providers/${engine}/models?refresh=1`))
+    })
+  }
+
+  for (const [engine, mode, label] of [["claude", "pkce", "Sign in with Claude"], ["antigravity", "code", "Sign in with Google"]]) {
+    await t.test(engine + " accepts a hosted code or a full callback URL", async t => {
+      const flow = { mode, flow_id: "flow", callback_kind: "code", state: "original", authorize_url: "https://example.org/login" }
+      const invalid = Response.json({ error: { code: "callback_invalid", message: "Check the code." } }, { status: 400 })
+      const sent = await mount(t, flow, invalid, { status: "healthy", account_id: "saved" }, { pools: [] }, { accounts: [] })
+      if (engine === "antigravity") await click("Antigravity")
+      await click(label)
+      assert.deepEqual(sent[4], ["POST", "/api/admin/oauth/start", { pool_id: sent[3][2].id, engine_family: engine, mode }])
+      assert.doesNotMatch(container.textContent, /ERR_CONNECTION_REFUSED|Client ID|Client Secret/)
+      assert.equal(container.querySelector("a").href, flow.authorize_url)
+      const field = container.querySelector('input[placeholder="Paste the code shown after signing in"]')
+      field.value = "  fixture-code#state "
+      await click("Connect")
+      assert.deepEqual(sent[5], ["POST", "/api/admin/oauth/complete",
+        { flow_id: "flow", code: "fixture-code#state", state: "original" }])
+      assert.equal(container.querySelector("[role=alert]").textContent, "Check the code.")
+      const callback_url = "https://example.org/callback?state=returned&code=a%2Bb"
+      field.value = callback_url
+      await click("Connect")
+      assert.deepEqual(sent[6], ["POST", "/api/admin/oauth/complete", { flow_id: "flow", callback_url }])
+    })
+  }
+
+  await t.test("device polling stops on cancellation, provider change and terminal errors", async t => {
+    const error = { code: "rate_limited", message: "Wait a moment and try again." }
+    const sent = await mount(t, device, device, device, Response.json({ error }, { status: 429 }))
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    await click("Codex")
+    await click("Continue with ChatGPT")
+    await click("Cancel")
+    await tick(t, 10000)
+    assert.equal(sent.length, 5)
+    await click("Continue with ChatGPT")
+    await click("Grok")
+    await tick(t, 10000)
+    assert.equal(sent.length, 6)
+    await click("Sign in with Grok")
+    await tick(t, 3000)
+    assert.equal(container.querySelector("[role=alert]").textContent, error.message)
+    assert.doesNotMatch(container.textContent, /Waiting for browser/)
+    await tick(t, 30000)
+    assert.equal(sent.length, 8)
+  })
+
+  await t.test("switching to API Key aborts an in-flight device request and ignores its late result", async t => {
+    const response = Promise.withResolvers()
+    const sent = await mount(t, device, response.promise)
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    await click("Codex")
+    await click("Continue with ChatGPT")
+    await tick(t, 3000)
+    const { signal } = fetch.mock.calls.at(-1).arguments[1]
+    assert.equal(signal.aborted, false)
+    await tick(t, 30000)
+    assert.equal(sent.length, 6)
+    await act(async () => button("API key").dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true })))
+    assert.equal(signal.aborted, true)
+    await act(async () => response.resolve(Response.json({ status: "healthy", account_id: "late" })))
+    await tick(t, 30000)
+    assert.equal(sent.length, 6)
+    assert.ok(button("Save key"))
+  })
+
+  await t.test("Antigravity offers Google sign-in and saves a Gemini key with the collapsed reserve", async t => {
+    const sent = await mount(t, Response.json({ error: { message: "sensitive" } }, { status: 400 }))
+    const nav = container.querySelector('nav[aria-label="Providers"]')
+    const choices = nav.querySelectorAll("button")
+    assert.equal(choices.length, 4)
+    for (const [index, name] of ["Claude Code", "Codex", "Grok", "Antigravity"].entries()) {
+      assert.ok(choices[index].textContent.startsWith(name))
+    }
+    assert.doesNotMatch(nav.textContent, /Gemini API/)
+    await click("Antigravity")
+    assert.deepEqual([...container.querySelectorAll("[role=tab]")].map(tab => tab.textContent), ["Subscription", "API key"])
+    assert.ok(button("Sign in with Google"))
+    await act(async () => button("API key").dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true })))
+    assert.equal(container.querySelectorAll("input[type=password]").length, 1)
+    assert.equal(button("Advanced").getAttribute("aria-expanded"), "false")
+    assert.ok(button("Save key").disabled)
+    await input(container.querySelector("input[type=password]"), "test-key")
+    await click("Save key")
+    const [method, url, account] = sent.at(-1)
+    assert.deepEqual([method, url], ["POST", "/api/admin/accounts"])
+    assert.equal(account.metadata.reserve_micros, 500000)
+    assert.equal(account.credential.api_key, "test-key")
+    assert.equal(account.engine_family, "antigravity")
+    assert.equal(account.auth_kind, "api_key")
+    assert.equal(account.base_url, "https://generativelanguage.googleapis.com")
+    assert.doesNotMatch(container.querySelector("[role=alert]").textContent, /sensitive|test-key/)
+  })
+  await t.test("Antigravity projects its unavailable diagnostic", async t => {
+    const error = { code: "antigravity_unavailable", message: "Antigravity CLI is not configured on this gateway host." }
+    await mount(t, Response.json({ error }, { status: 400 }))
+    await click("Antigravity")
+    await click("Sign in with Google")
+    assert.equal(container.querySelector("[role=alert]").textContent, error.message)
+  })
+
+  const search = async query => {
+    await key(document.activeElement, "/")
+    const field = byName("Search settings")
+    assert.equal(document.activeElement, field)
+    await input(field, query)
+    await key(field, "Enter")
+  }
+  const quota = { daily_api_micros: 20e6, root_turn_api_micros: 5e6, requests_per_minute: 60 }
+  const network = { outbound_proxy: "", allowed_hosts: [], default_hosts: ["api.example.com"] }
+
+  async function shell(t, ...responses) {
+    const sent = mockRequests(t, responses)
+    const app = createRoot(container)
+    const close = t.mock.fn()
+    const reload = t.mock.fn(async () => {})
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(ThemeProvider, null, createElement(AdminSettings, { close, reload, allowSelection: false }))))
+    return { sent, close, reload }
+  }
+
+  await t.test("General theme persists and Escape dismisses nested layers before Settings", async t => {
+    const { close, sent } = await shell(t)
+    assert.match(find('[data-slot="settings-header"]').textContent, /General/)
+    assert.match(find("#theme").textContent, /System/)
+    await key(find("#theme"), "Enter")
+    assert.ok(find("[role=listbox]"))
+    await key(document.activeElement, "Escape")
+    assert.equal(close.mock.callCount(), 0)
+    assert.equal(find("[role=listbox]"), null)
+    await key(find("#theme"), "Enter")
+    const dark = [...document.querySelectorAll("[role=option]")].find(option => option.textContent === "Dark")
+    await key(dark, "Enter")
+    assert.equal(localStorage.getItem("yumibot.theme"), "dark")
+    assert.ok(document.documentElement.classList.contains("dark"))
+    await key(find("#theme"), "/", { isComposing: true })
+    assert.notEqual(document.activeElement, byName("Search settings"))
+    await key(find("#theme"), "/")
+    await input(byName("Search settings"), "theme")
+    await key(document.activeElement, "Escape")
+    assert.equal(byName("Search settings").value, "")
+    assert.equal(close.mock.callCount(), 0)
+    await key(document.activeElement, "Escape")
+    assert.equal(close.mock.callCount(), 1)
+    assert.equal(sent.length, 0)
+  })
+
+  await t.test("search focuses rows after async load and expands advanced settings", async t => {
+    const { sent } = await shell(t, network, runtime, quota, { users: [] }, { pools: [] }, { accounts: [] }, runtime)
+    for (const [term, label] of [["proxy", "Outbound proxy"], ["skills", "Skills folder"], ["budget", "Daily API budget"], ["pools", "Account pools"]]) {
+      await search(term)
+      assert.ok(document.activeElement.textContent.includes(label), label)
+      assert.equal(action("Apply changes"), undefined)
+      assert.equal(byName("Search settings").value, "")
+    }
+    assert.ok(action("Add pool"))
+    await search("base URL")
+    assert.equal(action("Advanced").getAttribute("aria-expanded"), "true")
+    assert.ok(document.activeElement.querySelector('input[name="priority"]'))
+    await search("Gemini API key")
+    assert.equal(document.activeElement, find('input[name="secret"]'))
+    assert.ok(action("Save key").disabled)
+    assert.ok(sent.every(([method]) => method === "GET"))
+  })
+
+  await t.test("Gemini and routing searches navigate to the matching Providers controls", async t => {
+    const inventory = [{ pools: [] }, { accounts: [] }, runtime]
+    await shell(t, ...inventory, ...inventory)
+    await search("gemini")
+    assert.equal(byName("Providers").getAttribute("aria-current"), "page")
+    assert.match(document.activeElement.textContent, /^Antigravity/)
+    assert.ok(action("Sign in with Google"))
+    await press(byName("General"))
+    for (const term of ["default", "auto", "order", "routing", "fallback", "priority"]) {
+      await search(term)
+      assert.equal(byName("Providers").getAttribute("aria-current"), "page")
+      assert.equal(document.activeElement.querySelector("h2").textContent, "Auto routing")
+    }
+    assert.match(document.activeElement.textContent, /Connect at least one provider above to enable Auto routing/)
+  })
+
+  const orderRows = () => [...byName("Auto provider order").querySelectorAll("li")]
+  const routing = () => byName("Auto provider order").closest("section").textContent
+
+  await t.test("Providers skips unhealthy accounts and saves only the reordered engines", async t => {
+    const accounts = [
+      { id: "a", engine_family: "claude", status: "unhealthy" },
+      { id: "b", engine_family: "claude", status: "disabled" },
+      { id: "c", engine_family: "codex", status: "healthy" },
+    ]
+    const { sent } = await shell(t, { pools: [] }, { accounts }, runtime)
+    await press(byName("Providers"))
+    assert.equal(action("Account pools").getAttribute("aria-expanded"), "false")
+    assert.match(routing(), /Auto currently routes to Codex/)
+    assert.deepEqual(orderRows().map(row => row.textContent), ["1Claude Code", "2Codex", "3Grok", "4Antigravity"])
+    assert.deepEqual(orderRows().map(row => row.querySelector('[role="img"]').getAttribute("aria-label")),
+      ["Not connected", "Connected", "Not connected", "Not connected"])
+    assert.ok(byName("Move Claude Code up").disabled)
+    assert.ok(byName("Move Antigravity down").disabled)
+    assert.equal(action("Apply changes"), undefined)
+    assert.equal(action("Reset"), undefined)
+    await press(byName("Move Claude Code down"))
+    assert.equal(orderRows()[0].textContent, "1Codex")
+    await press(action("Reset"))
+    assert.equal(orderRows()[0].textContent, "1Claude Code")
+    assert.equal(action("Apply changes"), undefined)
+    assert.ok(sent.every(([method]) => method === "GET"))
+    await press(byName("Move Codex up"))
+    await press(byName("Move Antigravity up"))
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
+      ...runtime, auto_engine_order: ["codex", "claude", "antigravity", "grok"],
+    }])
+    assert.equal(action("Apply changes"), undefined)
+    assert.equal(action("Reset"), undefined)
+  })
+
+  await t.test("a connected provider omitted from a legacy order becomes eligible on save", async t => {
+    const accounts = [{ id: "a", engine_family: "codex", status: "healthy" }]
+    await shell(t, { pools: [] }, { accounts }, { ...runtime, auto_engine_order: ["claude"] })
+    await press(byName("Providers"))
+    assert.match(routing(), /No connected provider is in the saved order/)
+    assert.equal(action("Apply changes"), undefined)
+    await press(byName("Move Codex up"))
+    await press(action("Apply changes"))
+    assert.match(routing(), /Auto currently routes to Codex/)
+  })
+
+  await t.test("legacy Gemini entries merge and the active route changes only after a successful save", async t => {
+    const accounts = [
+      { id: "a", engine_family: "gemini", status: "healthy", auth_kind: "api_key" },
+      { id: "b", engine_family: "codex", status: "healthy" },
+    ]
+    const legacy = { ...runtime, auto_engine_order: ["gemini", "codex", "antigravity"] }
+    const { sent } = await shell(t, { pools: [] }, { accounts }, legacy, Response.json({}, { status: 400 }))
+    await press(byName("Providers"))
+    assert.deepEqual(orderRows().map(row => row.textContent), ["1Antigravity", "2Codex", "3Claude Code", "4Grok"])
+    assert.match(routing(), /Auto currently routes to Antigravity/)
+    await press(byName("Move Codex up"))
+    assert.match(routing(), /Auto currently routes to Antigravity/)
+    await press(action("Apply changes"))
+    assert.match(find('[data-slot="settings-page"]').textContent, /Not saved/)
+    assert.match(routing(), /Auto currently routes to Antigravity/)
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
+      ...runtime, auto_engine_order: ["codex", "antigravity", "claude", "grok"],
+    }])
+    assert.match(routing(), /Auto currently routes to Codex/)
+  })
+
+  await t.test("Runtime edits cloud limits and collapsed skills without changing the saved order", async t => {
+    const custom = { ...runtime, auto_engine_order: ["grok", "codex"] }
+    const { sent } = await shell(t, custom)
+    await press(byName("Runtime"))
+    assert.equal(byName("Auto provider order"), null)
+    assert.equal(action("Apply changes"), undefined)
+    assert.equal(action("Advanced").getAttribute("aria-expanded"), "false")
+    await input(find("#memory"), "4")
+    await press(action("Advanced"))
+    await input(find("#skills"), "/skills")
+    await press(action("Advanced"))
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", { ...custom, memory_mb: 4096, skills_dir: "/skills" }])
+    assert.equal(action("Apply changes"), undefined)
+  })
+
+  await t.test("quota inheritance distinguishes explicit zero, missing flag and reset without writes on expand", async t => {
+    const zero = { daily_api_micros: 0, root_turn_api_micros: 0, requests_per_minute: 0 }
+    const users = [
+      { id: "a", username: "Ann", quota: zero, has_quota_override: false },
+      { id: "b+", username: "Ben", quota: zero, has_quota_override: true },
+      { id: "c", username: "Cal", quota: zero },
+    ]
+    const { sent } = await shell(t, quota, { users })
+    await press(byName("Users & quotas"))
+    const row = name => [...document.querySelectorAll("button")].find(b => b.textContent.startsWith(name))
+    assert.match(row("Ann").textContent, /Uses default limits/)
+    assert.match(row("Ben").textContent, /\$0 \/ day · \$0 \/ task · 0 req \/ min/)
+    assert.match(row("Cal").textContent, /Default or zero limits/)
+    assert.equal(action("Apply changes"), undefined)
+    await press(row("Cal"))
+    assert.equal(action("Reset to defaults"), undefined)
+    await press(row("Cal"))
+    await input(find("input[name=daily]"), "12")
+    await press(action("Reset"))
+    assert.equal(find("input[name=daily]").value, "20")
+    await press(row("Ann"))
+    assert.equal(document.querySelectorAll("input[name=daily]")[1].value, "20")
+    assert.equal(action("Apply personal limits"), undefined)
+    assert.equal(action("Reset to defaults"), undefined)
+    await press(row("Ben"))
+    assert.equal(sent.length, 2)
+    await press(action("Reset to defaults"))
+    assert.deepEqual(sent.at(-1), ["DELETE", "/api/admin/quotas/b%2B", undefined])
+    assert.match(row("Ben").textContent, /Uses default limits/)
+    await input(document.querySelectorAll("input[name=daily]")[1], "7")
+    await press(action("Apply personal limits"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/quotas/a", { ...quota, daily_api_micros: 7e6 }])
+    assert.equal(action("Apply personal limits"), undefined)
+  })
+
+  await t.test("network submits normalized domains without built-ins and only when changed", async t => {
+    const { sent } = await shell(t, network)
+    await press(byName("Network"))
+    assert.equal(action("Apply changes"), undefined)
+    await search("default domains")
+    assert.match(document.activeElement.textContent, /api.example.com/)
+    await input(find("#hosts"), "one.example, one.example\ntwo.example")
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/network", {
+      outbound_proxy: "", allowed_hosts: ["one.example", "two.example"],
+    }])
+    assert.equal(action("Apply changes"), undefined)
+  })
+
+  await t.test("usage retains totals while refreshing and paginates in place", async t => {
+    const totals = { cost_micros: 15e6, input_tokens: 2, output_tokens: 3 }
+    const attempts = Array.from({ length: 51 }, (_, id) => ({ id, engine: "claude", status: "ok", ...totals }))
+    const next = Promise.withResolvers()
+    await shell(t, { usage: { ...totals, attempts } }, next.promise, Response.json({}, { status: 503 }))
+    await press(byName("Usage"))
+    assert.equal(document.querySelectorAll("tbody tr").length, 50)
+    assert.match(find("tbody").textContent, /Claude Code/)
+    await press(action("Show 50 more"))
+    assert.equal(document.querySelectorAll("tbody tr").length, 51)
+    await press(byName("Refresh usage"))
+    assert.match(find('[data-slot="settings-page"]').textContent, /\$15/)
+    assert.ok(byName("Refresh usage").disabled)
+    await act(async () => next.resolve(Response.json({ usage: { ...totals, cost_micros: 20e6 } })))
+    assert.match(find('[data-slot="settings-page"]').textContent, /\$20/)
+    await press(byName("Refresh usage"))
+    assert.match(find('[data-slot="settings-page"]').textContent, /\$20/)
+    assert.equal(byName("Refresh usage").disabled, false)
+  })
+
+  await t.test("Access contains only three switches and rolls back failed optimistic changes", async t => {
+    const policy = { allow_model_selection: false, show_execution_details: false, allow_multi_agent: true }
+    const pending = Promise.withResolvers()
+    const { sent, reload } = await shell(t, { policy, allowed_models: ["existing"] }, pending.promise)
+    await press(byName("Access"))
+    assert.equal(find("#allowed-models"), null)
+    await press(find("#allow_model_selection"))
+    assert.equal(document.querySelectorAll('[role="switch"]').length, 3)
+    assert.equal(find("textarea"), null)
+    assert.equal(find("#allow_model_selection").getAttribute("aria-checked"), "true")
+    assert.ok(find("#allow_model_selection").disabled)
+    assert.match(find('[data-slot="settings-page"]').textContent, /Saving…/)
+    await act(async () => pending.resolve(Response.json({}, { status: 400 })))
+    assert.equal(find("#allowed-models"), null)
+    assert.equal(reload.mock.callCount(), 0)
+    assert.match(find('[data-slot="settings-page"]').textContent, /Not saved/)
+    await press(find("#allow_model_selection"))
+    assert.equal(action("Save models"), undefined)
+    assert.equal(find("textarea"), null)
+    assert.equal(reload.mock.callCount(), 1)
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/policy", {
+      policy: { ...policy, allow_model_selection: true },
+    }])
+  })
+
+  await t.test("models searches open Providers and Escape cancels inline creation", async t => {
+    const { close } = await shell(t, { pools: [] }, { accounts: [] }, runtime)
+    for (const term of ["models", "custom model"]) {
+      await search(term)
+      assert.equal(byName("Providers").getAttribute("aria-current"), "page")
+      assert.equal(document.activeElement, byName("Models"))
+    }
+    assert.match(byName("Models").textContent, /Model selection is currently off in Access/)
+    await press(action("Add custom model"))
+    await key(byName("Model ID"), "Escape")
+    assert.equal(byName("Model ID"), null)
+    assert.equal(close.mock.callCount(), 0)
+  })
+
+  const { ProviderModelsSection } = await server.ssrLoadModule("/src/components/admin/ProviderModelsSection.tsx")
+  const modelsPath = "/api/admin/providers/codex/models"
+  const catalog = { engine: "codex", name: "Codex", revision: 7, available: false, models: [
+    { id: "gpt-new", name: "New model", fast_mode: true },
+    { id: "gpt-old", name: "Old model", legacy: true },
+    { id: "test", name: "Custom model", custom: true },
+  ] }
+  const custom = [{ id: "test", name: "Custom model" }]
+  const checked = name => byName(name).getAttribute("aria-checked") === "true"
+
+  async function modelEditor(t, ...responses) {
+    let current = catalog
+    const sent = []
+    const reload = t.mock.fn(async () => {})
+    t.mock.method(globalThis, "fetch", async (url, { method, body }) => {
+      const data = body && JSON.parse(body)
+      sent.push([method, url, data])
+      if (method === "GET") return Response.json(current)
+      const response = await responses.shift()
+      if (response instanceof Response) return response
+      if (response?.conflict) {
+        current = response.conflict
+        return Response.json({}, { status: 409 })
+      }
+      const models = [
+        ...current.models.filter(row => !row.custom),
+        ...data.custom_models.map(row => ({ ...row, name: row.name ?? row.id, custom: true })),
+      ].map(row => ({ ...row, hidden: data.hidden_models.includes(row.id) }))
+      current = { ...current, models: models.reverse(), revision: current.revision + 1 }
+      return Response.json(current)
+    })
+    const app = createRoot(container)
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(ProviderModelsSection, { engine: "codex", reload, allowSelection: false })))
+    assert.deepEqual(sent, [["GET", modelsPath, undefined]])
+    return { sent, reload }
+  }
+
+  await t.test("model filters match names and IDs, bulk edits preserve other rows and stable order", async t => {
+    const { sent, reload } = await modelEditor(t)
+    const filter = byName("Filter models")
+    const order = () => [...container.querySelectorAll("[role=switch]")].map(row => row.getAttribute("aria-label"))
+    const names = ["New model", "Old model", "Custom model"]
+    assert.deepEqual(order(), names)
+    assert.match(container.textContent, /Fast mode.*Legacy.*Custom/)
+    await input(filter, "GPT-")
+    assert.deepEqual(order(), names.slice(0, 2))
+    await press(action("Hide matches"))
+    assert.deepEqual(sent.at(-1), ["PUT", modelsPath, {
+      revision: 7, hidden_models: ["gpt-new", "gpt-old"], custom_models: custom,
+    }])
+    assert.match(container.textContent, /3 models · 2 hidden/)
+    await input(filter, "Old model")
+    assert.deepEqual(order(), ["Old model"])
+    await press(action("Show matches"))
+    assert.deepEqual(sent.at(-1)[2].hidden_models, ["gpt-new"])
+    await input(filter, "")
+    assert.deepEqual(order(), names)
+    await press(action("Hide all"))
+    assert.deepEqual(sent.at(-1)[2].hidden_models, ["gpt-new", "gpt-old", "test"])
+    await press(action("Show all"))
+    assert.deepEqual(sent.at(-1)[2].hidden_models, [])
+    assert.equal(reload.mock.callCount(), 4)
+  })
+
+  await t.test("rapid switches are optimistic, serialize revisions and roll back only failed writes", async t => {
+    const first = Promise.withResolvers()
+    const second = Promise.withResolvers()
+    const { sent, reload } = await modelEditor(t, first.promise, second.promise)
+    await press(byName("New model"))
+    await press(byName("Old model"))
+    assert.ok(!checked("New model") && !checked("Old model"))
+    assert.equal(sent.length, 2)
+    assert.deepEqual(sent[1][2], { revision: 7, hidden_models: ["gpt-new"], custom_models: custom })
+    await act(async () => first.resolve())
+    assert.deepEqual(sent[2][2], { revision: 8, hidden_models: ["gpt-new", "gpt-old"], custom_models: custom })
+    assert.ok(!checked("New model") && !checked("Old model"))
+    await act(async () => second.resolve(Response.json({ error: { message: "Save failed" } }, { status: 500 })))
+    assert.ok(!checked("New model") && checked("Old model"))
+    assert.equal(find("[role=alert]").textContent, "Save failed")
+    assert.equal(reload.mock.callCount(), 1)
+  })
+
+  await t.test("stale revisions refetch the server catalog before another save", async t => {
+    const { sent } = await modelEditor(t, { conflict: {
+      ...catalog, revision: 15, models: [{ id: "remote", name: "Remote model" }],
+    } })
+    await press(byName("New model"))
+    assert.deepEqual(sent.at(-1), ["GET", modelsPath, undefined])
+    assert.equal(byName("New model"), null)
+    assert.ok(checked("Remote model"))
+    assert.match(find("[role=alert]").textContent, /changed elsewhere/)
+    await press(byName("Remote model"))
+    assert.deepEqual(sent.at(-1)[2], { revision: 15, hidden_models: ["remote"], custom_models: [] })
+    assert.equal(find("[role=alert]"), null)
+  })
+
+  await t.test("custom models validate IDs inline, submit on Enter and delete without metadata", async t => {
+    const { sent, reload } = await modelEditor(t)
+    await press(action("Add custom model"))
+    const id = byName("Model ID")
+    for (const invalid of ["bad id", "codex:bad", "-bad", "a".repeat(129)]) {
+      await input(id, invalid)
+      await key(id, "Enter")
+      assert.match(find("[role=alert]").textContent, /1–128 characters/)
+    }
+    await input(id, "gpt-new")
+    await press(action("Add model"))
+    assert.match(find("[role=alert]").textContent, /already exists/)
+    assert.equal(sent.length, 1)
+    await input(id, "  my-model  ")
+    await input(byName("Display name"), "  Personal  ")
+    await key(id, "Enter", { isComposing: true })
+    assert.equal(sent.length, 1)
+    await key(byName("Display name"), "Enter")
+    assert.equal(byName("Model ID"), null)
+    assert.deepEqual(sent.at(-1)[2], {
+      revision: 7, hidden_models: [], custom_models: [...custom, { id: "my-model", name: "Personal" }],
+    })
+    assert.ok(checked("Personal"))
+    await press(byName("Delete Personal"))
+    assert.equal(byName("Personal"), null)
+    assert.deepEqual(sent.at(-1)[2], { revision: 8, hidden_models: [], custom_models: custom })
+    assert.equal(reload.mock.callCount(), 2)
+    await press(action("Add custom model"))
+    await input(byName("Model ID"), "vendor/custom")
+    await key(byName("Model ID"), "Enter")
+    assert.deepEqual(sent.at(-1)[2].custom_models, [...custom, { id: "vendor/custom" }])
+  })
+
+  await t.test("Antigravity validates provider-specific custom model syntax before saving", async t => {
+    const { sent } = await shell(t, { pools: [] }, { accounts: [] }, runtime)
+    await search("gemini")
+    await press(action("Add custom model"))
+    await input(byName("Model ID"), "vendor/custom")
+    await press(action("Add model"))
+    assert.match(find("[role=alert]").textContent, /Antigravity IDs/)
+    assert.ok(sent.every(([method]) => method === "GET"))
+  })
+
+  await t.test("account menu probes inline and nested edit or delete can be dismissed independently", async t => {
+    const account = { id: "12345678-secret", pool_id: "p", status: "healthy", priority: 0, engine_family: "claude",
+      auth_kind: "oauth_subscription", metadata: { label: "Team" }, base_url: "https://example.org" }
+    const { sent, close, reload } = await shell(t, { pools: [{ id: "p", name: "Default" }] }, { accounts: [account] }, runtime,
+      { ok: true, latency_ms: 142 }, null, { pools: [] }, { accounts: [] })
+    await press(byName("Providers"))
+    const page = find('[data-slot="settings-page"]')
+    assert.doesNotMatch(page.textContent, /12345678|Priority |Default|OAuth|PKCE/)
+    assert.match(page.textContent, /Team/)
+    const menu = async label => {
+      await key(byName("Account actions"), "Enter")
+      await press([...document.querySelectorAll("[role=menuitem]")].find(node => node.textContent === label))
+    }
+    await menu("Test connection")
+    assert.match(page.textContent, /Connected · 142 ms/)
+    await menu("Edit account")
+    assert.equal(document.querySelectorAll('[role="dialog"]').length, 2)
+    assert.ok(action("Save changes").disabled)
+    const secret = find('input[name="secret"]')
+    assert.equal(secret.type, "password")
+    await input(secret, "temporary")
+    assert.equal(action("Save changes").disabled, false)
+    await input(secret, "")
+    assert.equal(action("Save changes").disabled, true)
+    await key(find("#account-status"), "Enter")
+    const disabled = [...document.querySelectorAll("[role=option]")].find(option => option.textContent === "Disabled")
+    await key(disabled, "Enter")
+    assert.equal(action("Save changes").disabled, false)
+    await key(secret, "Escape")
+    assert.equal(document.querySelectorAll('[role="dialog"]').length, 1)
+    assert.equal(close.mock.callCount(), 0)
+    await menu("Delete account")
+    assert.equal(sent.length, 4)
+    await press(action("Delete"))
+    assert.equal(reload.mock.callCount(), 1)
+    assert.match(routing(), /Connect at least one provider/)
+    assert.deepEqual(sent[4], ["DELETE", "/api/admin/accounts?id=12345678-secret", undefined])
+    assert.equal(byName("Account actions"), null)
+    assert.ok(fetch.mock.calls.some(call => call.arguments[0] === "/api/admin/providers/claude/models?refresh=1"))
+  })
+
+  await t.test("leaving Providers aborts an in-flight sign-in and ignores any late response", async t => {
+    const pending = Promise.withResolvers()
+    const { sent } = await shell(t, { pools: [{ id: "p" }] }, { accounts: [] }, runtime, pending.promise)
+    await search("codex")
+    await press(action("Continue with ChatGPT"))
+    const { signal } = fetch.mock.calls.at(-1).arguments[1]
+    assert.equal(signal.aborted, false)
+    await press(byName("General"))
+    assert.equal(signal.aborted, true)
+    await act(async () => pending.resolve(Response.json(device)))
+    assert.equal(sent.length, 4)
+    assert.equal(find("code"), null)
+  })
+
+  await t.test("chat draft and keyboard focus survive Settings and the mobile sidebar closes before opening", async t => {
+    const { AppShell } = await server.ssrLoadModule("/src/components/layout/AppShell.tsx")
+    mockRequests(t, [{ threads: [] }])
+    const app = createRoot(container)
+    const config = { user: { role: "admin", username: "Admin" }, policy: {}, sandbox: { state: "paused" } }
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(AppShell, { config })))
+    const draft = byName("Message")
+    await input(draft, "unfinished message")
+    draft.focus()
+    await key(draft, ",", { ctrlKey: true })
+    assert.ok(byName("Close settings"))
+    await key(document.activeElement, "Escape")
+    assert.equal(document.activeElement, draft)
+    assert.equal(byName("Message").value, "unfinished message")
+    await press(byName("Toggle sidebar"))
+    const gear = find('button[aria-label="Settings"]')
+    assert.match(gear.title, /^Settings \((Ctrl\+|⌘),\)$/)
+    await press(gear)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(find('[data-slot="sheet-content"]'), null)
+    assert.ok(byName("Close settings"))
+    await press(byName("Close settings"))
+    assert.equal(document.activeElement, byName("Toggle sidebar"))
+    assert.equal(byName("Message").value, "unfinished message")
+  })
+
+  await t.test("non-admins retain the theme toggle without access to Settings", async t => {
+    const { AppShell } = await server.ssrLoadModule("/src/components/layout/AppShell.tsx")
+    mockRequests(t, [{ threads: [] }])
+    const app = createRoot(container)
+    const config = { user: { role: "user", username: "Member" }, policy: {}, sandbox: { state: "paused" } }
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(ThemeProvider, null, createElement(AppShell, { config }))))
+    await key(byName("Message"), ",", { metaKey: true })
+    assert.equal(byName("Close settings"), null)
+    await press(byName("Toggle sidebar"))
+    assert.equal(find('button[aria-label="Settings"]'), null)
+    const before = localStorage.getItem("yumibot.theme")
+    await press(find('button[aria-label^="Theme:"]'))
+    assert.notEqual(localStorage.getItem("yumibot.theme"), before)
+  })
+})

@@ -1,329 +1,300 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/rand"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/config"
-	"github.com/jiwei/agent-sandbox/internal/model"
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/control"
 )
 
-// ContainerStatus reports live Docker state and bound loopback ports.
-type ContainerStatus struct {
-	Exists    bool
-	State     model.SandboxState
-	AgentPort int
-	VNCPort   int
+// DockerBin runs Docker subcommands, returning stdout. Implementations must
+// support concurrent callers and must never log arguments or environment.
+type DockerBin interface {
+	Run(ctx context.Context, args ...string) ([]byte, error)
 }
 
-// Runtime abstracts Docker + guest-agent operations for clean unit testing.
-type Runtime interface {
-	Inspect(ctx context.Context, name string) (ContainerStatus, error)
-	CreateAndStart(ctx context.Context, name, workspaceDir, homeDir string) (agentPort, vncPort int, err error)
-	StartExisting(ctx context.Context, name string) (agentPort, vncPort int, err error)
-	Pause(ctx context.Context, name string) error
-	Unpause(ctx context.Context, name string) error
-	Stop(ctx context.Context, name string) error
-	Remove(ctx context.Context, name string) error
-	WaitReady(ctx context.Context, agentURL string) error
-	SyncTime(ctx context.Context, agentURL string) error
-	Exec(ctx context.Context, agentURL string, req model.ExecRequest) (*model.ExecResult, error)
-	ReadFile(ctx context.Context, agentURL string, req model.FileReadRequest) (*model.FileReadResult, error)
-	WriteFile(ctx context.Context, agentURL string, req model.FileWriteRequest) error
-	ListFiles(ctx context.Context, agentURL, dir string) ([]model.FileEntry, error)
-	BrowserAction(ctx context.Context, agentURL string, req model.BrowserActionRequest) (*model.BrowserActionResult, error)
-	DesktopAction(ctx context.Context, agentURL string, req model.DesktopActionRequest) (*model.DesktopActionResult, error)
-	Screenshot(ctx context.Context, agentURL string) ([]byte, error)
-}
+type dockerCLI struct{}
 
-// DockerRuntime implements Runtime against local Docker and guest-agent HTTP.
-type DockerRuntime struct {
-	cfg  config.Config
-	http *http.Client
-}
-
-func NewDockerRuntime(cfg config.Config) *DockerRuntime {
-	return &DockerRuntime{
-		cfg:  cfg,
-		http: &http.Client{Timeout: 60 * time.Second},
+func (dockerCLI) Run(ctx context.Context, args ...string) ([]byte, error) {
+	// Pass env values to Docker via inheritance, keeping them out of ps.
+	env := os.Environ()
+	for i, arg := range args {
+		if i > 0 && args[i-1] == "--env" {
+			env = append(env, arg)
+			args[i], _, _ = strings.Cut(arg, "=")
+		}
 	}
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Env = env
+	return cmd.Output()
 }
 
-func (d *DockerRuntime) Inspect(ctx context.Context, name string) (ContainerStatus, error) {
-	out, err := exec.CommandContext(
-		ctx, "docker", "inspect",
-		"--format", "{{.State.Status}}|{{.State.Paused}}|{{with (index .NetworkSettings.Ports \"18080/tcp\")}}{{(index . 0).HostPort}}{{end}}|{{with (index .NetworkSettings.Ports \"5900/tcp\")}}{{(index . 0).HostPort}}{{end}}",
-		name,
-	).CombinedOutput()
+func (m *Manager) run(ctx context.Context, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	out, err := m.cfg.DockerBin.Run(ctx, args...)
 	if err != nil {
-		txt := string(out)
-		if strings.Contains(strings.ToLower(txt), "no such") {
-			return ContainerStatus{Exists: false, State: model.StateStopped}, nil
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
-		return ContainerStatus{}, fmt.Errorf("docker inspect %s: %w (%s)", name, err, strings.TrimSpace(txt))
+		return "", fmt.Errorf("docker %s failed", args[0])
 	}
-
-	parts := strings.Split(strings.TrimSpace(string(out)), "|")
-	if len(parts) != 4 {
-		return ContainerStatus{}, fmt.Errorf("unexpected inspect output: %q", string(out))
-	}
-	agentPort, _ := strconv.Atoi(parts[2])
-	vncPort, _ := strconv.Atoi(parts[3])
-
-	var state model.SandboxState
-	switch {
-	case parts[1] == "true" || parts[0] == "paused":
-		state = model.StatePaused
-	case parts[0] == "running":
-		state = model.StateRunning
-	default:
-		state = model.StateStopped
-	}
-	return ContainerStatus{
-		Exists:    true,
-		State:     state,
-		AgentPort: agentPort,
-		VNCPort:   vncPort,
-	}, nil
+	return strings.TrimSpace(string(out)), nil
 }
 
-func (d *DockerRuntime) CreateAndStart(ctx context.Context, name, workspaceDir, homeDir string) (int, int, error) {
-	if err := os.MkdirAll(workspaceDir, 0o777); err != nil {
-		return 0, 0, err
-	}
-	if err := os.MkdirAll(homeDir, 0o777); err != nil {
-		return 0, 0, err
-	}
-	readme := filepath.Join(workspaceDir, "README.txt")
-	if _, err := os.Stat(readme); os.IsNotExist(err) {
-		_ = os.WriteFile(readme, []byte("Zeno Cloud Computer Workspace\n"), 0o644)
-	}
-	_ = exec.CommandContext(ctx, "docker", "rm", "-f", name).Run()
-
-	args := []string{
-		"run", "-d",
-		"--name", name,
-		"--shm-size=512m",
-		"-m", fmt.Sprintf("%dm", d.cfg.MemoryMB),
-		"--cpus", d.cfg.CPUs,
-		"-v", fmt.Sprintf("%s:/workspace", workspaceDir),
-		"-v", fmt.Sprintf("%s:/home/ubuntu", homeDir),
-		"-p", "127.0.0.1:0:18080",
-		"-p", "127.0.0.1:0:5900",
-		d.cfg.DesktopImage,
-	}
-	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
-		return 0, 0, fmt.Errorf("docker run %s: %w (%s)", name, err, strings.TrimSpace(string(out)))
-	}
-	return d.waitPortsAndReady(ctx, name, true)
-}
-
-func (d *DockerRuntime) StartExisting(ctx context.Context, name string) (int, int, error) {
-	if out, err := exec.CommandContext(ctx, "docker", "start", name).CombinedOutput(); err != nil {
-		return 0, 0, fmt.Errorf("docker start %s: %w (%s)", name, err, strings.TrimSpace(string(out)))
-	}
-	return d.waitPortsAndReady(ctx, name, false)
-}
-
-func (d *DockerRuntime) waitPortsAndReady(ctx context.Context, name string, removeOnFail bool) (int, int, error) {
-	st, err := d.Inspect(ctx, name)
+// Query state without retrieving Config.Env. Never replace a container that
+// merely happens to have the expected name.
+func (m *Manager) refresh(ctx context.Context, d *desktop) error {
+	out, err := m.run(ctx, "ps", "-a", "--filter", "name=^/"+regexp.QuoteMeta(d.name())+"$",
+		"--format", `{{.Label "yumibot.user"}} {{.State}}`)
 	if err != nil {
-		if removeOnFail {
-			_ = d.Remove(context.Background(), name)
+		return err
+	}
+	state := contract.SandboxStopped
+	if out != "" {
+		owner, status, _ := strings.Cut(out, " ")
+		if owner != d.user {
+			return errors.New("sandbox ownership mismatch")
 		}
-		return 0, 0, err
-	}
-	if st.AgentPort == 0 || st.VNCPort == 0 {
-		if removeOnFail {
-			_ = d.Remove(context.Background(), name)
+		switch status {
+		case "running":
+			state = contract.SandboxRunning
+		case "paused":
+			state = contract.SandboxPaused
+		case "created", "exited", "dead":
+		default:
+			return errors.New("unexpected sandbox state")
 		}
-		return 0, 0, fmt.Errorf("container %s did not expose agent/vnc ports", name)
 	}
-
-	agentURL := fmt.Sprintf("http://127.0.0.1:%d", st.AgentPort)
-	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if err := d.WaitReady(readyCtx, agentURL); err != nil {
-		if removeOnFail {
-			_ = d.Remove(context.Background(), name)
-		}
-		return 0, 0, err
-	}
-	_ = d.SyncTime(readyCtx, agentURL)
-	return st.AgentPort, st.VNCPort, nil
-}
-
-func (d *DockerRuntime) Pause(ctx context.Context, name string) error {
-	if out, err := exec.CommandContext(ctx, "docker", "pause", name).CombinedOutput(); err != nil {
-		return fmt.Errorf("docker pause %s: %w (%s)", name, err, strings.TrimSpace(string(out)))
-	}
+	d.exists, d.state = out != "", state
 	return nil
 }
 
-func (d *DockerRuntime) Unpause(ctx context.Context, name string) error {
-	if out, err := exec.CommandContext(ctx, "docker", "unpause", name).CombinedOutput(); err != nil {
-		return fmt.Errorf("docker unpause %s: %w (%s)", name, err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-func (d *DockerRuntime) Stop(ctx context.Context, name string) error {
-	// Ensure paused containers can handle SIGTERM cleanly before stopping.
-	_ = exec.CommandContext(ctx, "docker", "unpause", name).Run()
-	if out, err := exec.CommandContext(ctx, "docker", "stop", "-t", "5", name).CombinedOutput(); err != nil {
-		if strings.Contains(strings.ToLower(string(out)), "no such") {
-			return nil
+func (m *Manager) wake(ctx context.Context, d *desktop, reset bool) error {
+	if d.activeRefs > 0 {
+		if reset {
+			return errors.New("sandbox is active")
 		}
-		return fmt.Errorf("docker stop %s: %w (%s)", name, err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-func (d *DockerRuntime) Remove(ctx context.Context, name string) error {
-	if out, err := exec.CommandContext(ctx, "docker", "rm", "-f", name).CombinedOutput(); err != nil {
-		if strings.Contains(strings.ToLower(string(out)), "no such") {
-			return nil
+		if d.state != contract.SandboxRunning {
+			return errors.New("active sandbox unavailable")
 		}
-		return fmt.Errorf("docker rm %s: %w (%s)", name, err, strings.TrimSpace(string(out)))
+		return ctx.Err()
 	}
-	return nil
-}
-
-func (d *DockerRuntime) WaitReady(ctx context.Context, agentURL string) error {
-	ticker := time.NewTicker(150 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, agentURL+"/health", nil)
-		if err == nil {
-			resp, err := d.http.Do(req)
-			if err == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					return nil
-				}
+	if err := m.refresh(ctx, d); err != nil {
+		return err
+	}
+	if reset || d.runner == nil || d.state == contract.SandboxStopped {
+		// On a cold start (including controller restart), rotate both secrets.
+		if d.exists {
+			if _, err := m.run(ctx, "rm", "-f", d.name()); err != nil {
+				return err
 			}
+			d.exists, d.state = false, contract.SandboxStopped
 		}
+		d.runner, d.password, d.vncAddr = nil, "", ""
+		if err := m.start(ctx, d); err != nil {
+			if d.exists {
+				// Docker accepted the run, but publishing ports or starting
+				// the runner failed. Clean up even if the caller disconnected.
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				if _, removeErr := m.run(cleanup, "rm", "-f", d.name()); removeErr != nil {
+					return errors.Join(err, removeErr)
+				}
+				d.exists, d.state = false, contract.SandboxStopped
+			}
+			return err
+		}
+	} else if d.state == contract.SandboxPaused {
+		if _, err := m.run(ctx, "unpause", d.name()); err != nil {
+			return err
+		}
+		d.state = contract.SandboxRunning
+	}
+	d.lastUsed = m.now()
+	return nil
+}
+
+func (m *Manager) stop(ctx context.Context, d *desktop) error {
+	if _, err := m.run(ctx, "stop", d.name()); err != nil {
+		return err
+	}
+	d.state, d.runner, d.password, d.vncAddr = contract.SandboxStopped, nil, "", ""
+	return nil
+}
+
+func (m *Manager) network(ctx context.Context, name string) error {
+	const icc = "com.docker.network.bridge.enable_icc"
+	out, err := m.run(ctx, "network", "inspect", "--format", `{{.Driver}} {{index .Options "`+icc+`"}}`, name)
+	if err != nil {
+		_, err = m.run(ctx, "network", "create", "--driver", "bridge", "--opt", icc+"=false", name)
+		return err
+	}
+	if out != "bridge false" {
+		return errors.New("unsafe sandbox network")
+	}
+	return nil
+}
+
+func (m *Manager) start(ctx context.Context, d *desktop) error {
+	cfg := m.snapshot()
+	mounts, err := m.mounts(d.user, cfg.SkillsDir)
+	if err != nil {
+		return err
+	}
+	network := "yumibot-net-" + d.user
+	if err := m.network(ctx, network); err != nil {
+		return err
+	}
+	token, password := rand.Text()+rand.Text(), rand.Text()
+	args := []string{"run", "-d", "--name", d.name(), "--hostname", "yumibot-desktop", "--label", "yumibot.user=" + d.user, "--network", network,
+		"--user", "ubuntu", "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL",
+		"--pids-limit", strconv.Itoa(cfg.PidsLimit), "--memory", strconv.Itoa(cfg.MemoryMB) + "m", "--shm-size", "512m",
+		"--cpus", strconv.FormatFloat(cfg.CPUs, 'f', -1, 64),
+		"--log-driver", "json-file", "--log-opt", "max-size=" + cfg.LogMaxSize, "--log-opt", "max-file=" + cfg.LogMaxFile,
+		"-p", "127.0.0.1:0:8080", "-p", "127.0.0.1:0:5900",
+		"--env", "RUNNER_TOKEN=" + token, "--env", "VNC_PASSWORD=" + password}
+	for _, host := range []string{cfg.GatewayHost, cfg.DelegateHost} {
+		if host != "" {
+			args = append(args, "--add-host", host+":host-gateway")
+		}
+	}
+	args = append(args, mounts...)
+	args = append(args, cfg.Image)
+	if _, err := m.run(ctx, args...); err != nil {
+		return err
+	}
+	d.exists, d.state = true, contract.SandboxRunning
+	addr, err := m.port(ctx, d.name(), "8080")
+	if err != nil {
+		return err
+	}
+	vnc, err := m.port(ctx, d.name(), "5900")
+	if err != nil {
+		return err
+	}
+	client := control.NewRunnerClient("http://"+addr, token)
+	// Docker returns before Xvfb and the runner have bound their sockets.
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	for client.Health(ctx) != nil {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("guest-agent %s not ready: %w", agentURL, ctx.Err())
-		case <-ticker.C:
+			return fmt.Errorf("sandbox startup: %w", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	d.runner, d.vncAddr, d.password = client, vnc, password
+	return nil
 }
 
-func (d *DockerRuntime) SyncTime(ctx context.Context, agentURL string) error {
-	return d.postJSON(ctx, agentURL+"/time/sync", map[string]int64{"unix_nano": time.Now().UnixNano()}, nil)
-}
-
-func (d *DockerRuntime) Exec(ctx context.Context, agentURL string, req model.ExecRequest) (*model.ExecResult, error) {
-	var res model.ExecResult
-	if err := d.postJSON(ctx, agentURL+"/exec", req, &res); err != nil {
-		return nil, err
-	}
-	return &res, nil
-}
-
-func (d *DockerRuntime) ReadFile(ctx context.Context, agentURL string, req model.FileReadRequest) (*model.FileReadResult, error) {
-	var res model.FileReadResult
-	if err := d.postJSON(ctx, agentURL+"/files/read", req, &res); err != nil {
-		return nil, err
-	}
-	return &res, nil
-}
-
-func (d *DockerRuntime) WriteFile(ctx context.Context, agentURL string, req model.FileWriteRequest) error {
-	return d.postJSON(ctx, agentURL+"/files/write", req, nil)
-}
-
-func (d *DockerRuntime) ListFiles(ctx context.Context, agentURL, dir string) ([]model.FileEntry, error) {
-	u := fmt.Sprintf("%s/files/list?path=%s", agentURL, url.QueryEscape(dir))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+func (m *Manager) port(ctx context.Context, name, port string) (string, error) {
+	addr, err := m.run(ctx, "port", name, port+"/tcp")
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	resp, err := d.http.Do(req)
-	if err != nil {
-		return nil, err
+	host, p, err := net.SplitHostPort(addr)
+	n, parseErr := strconv.ParseUint(p, 10, 16)
+	if err != nil || host != "127.0.0.1" || parseErr != nil || n == 0 {
+		return "", errors.New("invalid sandbox port binding")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("guest list files %d: %s", resp.StatusCode, string(body))
-	}
-	var out struct {
-		Entries []model.FileEntry `json:"entries"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
-	}
-	return out.Entries, nil
+	return addr, nil
 }
 
-func (d *DockerRuntime) BrowserAction(ctx context.Context, agentURL string, req model.BrowserActionRequest) (*model.BrowserActionResult, error) {
-	var res model.BrowserActionResult
-	if err := d.postJSON(ctx, agentURL+"/browser/action", req, &res); err != nil {
-		return nil, err
+// Only the two leaf directories are guest-writable. Their parents are
+// host-controlled. Reject substituted links before handing paths to Docker.
+func (m *Manager) prepareDirs(user string) error {
+	root := m.cfg.DataDir
+	if m.WorkspaceDir(user) == "" || contains("/mnt/c", root) || strings.Contains(root, ":") {
+		return errors.New("unsafe sandbox data path")
 	}
-	return &res, nil
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+	if err := checkDir(root); err != nil {
+		return err
+	}
+	base := filepath.Join(root, "users", user)
+	for _, dir := range []string{filepath.Join(root, "users"), base, filepath.Join(base, "workspace"), filepath.Join(base, "home")} {
+		if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return errors.New("invalid sandbox directory")
+		}
+	}
+	return nil
 }
 
-func (d *DockerRuntime) DesktopAction(ctx context.Context, agentURL string, req model.DesktopActionRequest) (*model.DesktopActionResult, error) {
-	var res model.DesktopActionResult
-	if err := d.postJSON(ctx, agentURL+"/desktop/action", req, &res); err != nil {
+func (m *Manager) mounts(user, skills string) ([]string, error) {
+	if err := m.prepareDirs(user); err != nil {
 		return nil, err
 	}
-	return &res, nil
+	root := m.cfg.DataDir
+	base := filepath.Join(root, "users", user)
+	mounts := []string{"-v", m.WorkspaceDir(user) + ":/workspace", "-v", filepath.Join(base, "home") + ":/home/ubuntu"}
+	if err := m.ValidateSkillsDir(skills); err != nil {
+		return nil, err
+	}
+	if skills != "" {
+		mounts = append(mounts, "-v", skills+":/opt/yumibot/skills:ro")
+	}
+	return mounts, nil
 }
 
-func (d *DockerRuntime) Screenshot(ctx context.Context, agentURL string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, agentURL+"/screenshot", nil)
-	if err != nil {
-		return nil, err
+// ValidateSkillsDir is called on both admin writes and cold starts. Docker
+// resolves bind sources on the daemon host, so deployments can pin a root
+// mounted at the same absolute path inside sandboxd.
+func (m *Manager) ValidateSkillsDir(dir string) error {
+	if dir == "" {
+		return nil
 	}
-	resp, err := d.http.Do(req)
-	if err != nil {
-		return nil, err
+	if !filepath.IsAbs(dir) || strings.Contains(dir, "..") || (m.cfg.SkillsRoot != "" && !contains(m.cfg.SkillsRoot, dir)) {
+		return errors.New("unsafe skills directory")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("guest screenshot %d: %s", resp.StatusCode, string(body))
+	if err := checkDir(dir); err != nil {
+		return err
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-}
-
-func (d *DockerRuntime) postJSON(ctx context.Context, target string, payload, out any) error {
-	raw, err := json.Marshal(payload)
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
-	if err != nil {
-		return err
+	for _, protected := range []string{home, m.cfg.DataDir, "/var/run/docker.sock", "/run/docker.sock"} {
+		if contains(dir, protected) {
+			return errors.New("unsafe skills directory")
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := d.http.Do(req)
-	if err != nil {
-		return err
+	if contains(m.cfg.DataDir, dir) {
+		return errors.New("skills cannot be user data")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("guest %s status %d: %s", target, resp.StatusCode, string(body))
+	return nil
+}
+
+func contains(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func checkDir(dir string) error {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || resolved != dir || strings.Contains(dir, ":") || contains("/mnt/c", dir) {
+		return errors.New("unsafe mount path")
 	}
-	if out != nil {
-		return json.NewDecoder(resp.Body).Decode(out)
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return errors.New("invalid mount directory")
 	}
 	return nil
 }

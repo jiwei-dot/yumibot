@@ -1,179 +1,153 @@
-import { normalizeItem } from "./stream";
 import type {
-  Attachment,
-  EngineProfile,
-  FileContent,
-  FileEntry,
-  HostStatus,
-  ProfileWrite,
-  PublicConfig,
-  Sandbox,
-  Thread,
-  ThreadItem,
-  User,
-} from "./types";
+  Account, AccountTest, Attachment, Bootstrap, ConnectedAccount, Directory, Engine, NetworkSettings, ProviderCatalog,
+  OAuthComplete, OAuthStartResult, OAuthStart, Pool, Quota, RuntimeSettings, Sandbox, Thread, Turn, TurnInput, Usage, User,
+} from "./types"
 
-export class ApiError extends Error {
-  readonly status: number;
+const encode = encodeURIComponent
+const oauthDiagnostics = new Set([
+  "antigravity_unavailable", "flow_not_found", "flow_expired", "callback_invalid", "callback_mismatch", "oauth_denied",
+  "network_unreachable", "missing_client_secret", "invalid_grant", "invalid_client", "provider_rejected", "upstream_blocked", "rate_limited",
+])
 
-  constructor(status: number, message: string) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
+export class RequestError extends Error {
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
   }
 }
 
-export function errorMessage(err: unknown): string {
-  if (err instanceof ApiError) return err.message;
-  if (err instanceof Error && err.message) return err.message;
-  return "Something went wrong";
-}
-
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (init.body != null && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
-  }
-  let res: Response;
-  try {
-    res = await fetch(path, { ...init, headers, credentials: "include" });
-  } catch {
-    throw new ApiError(0, "Cannot reach the server");
-  }
-  const text = await res.text();
-  let data: unknown = null;
-  if (text) {
-    try {
-      data = JSON.parse(text) as unknown;
-    } catch {
-      data = null;
-    }
-  }
+async function request<T = void>(path: string, method = "GET", data?: unknown, signal?: AbortSignal): Promise<T> {
+  const multipart = data instanceof FormData
+  const res = await fetch("/api" + path, {
+    method, signal,
+    headers: data && !multipart ? { "Content-Type": "application/json" } : undefined,
+    body: multipart ? data : JSON.stringify(data),
+  })
+  const payload = await res.text()
   if (!res.ok) {
-    let message = res.statusText || "Request failed";
-    if (isRecord(data) && typeof data.error === "string" && data.error) {
-      message = data.error;
-    } else if (text && data == null) {
-      message = text;
+    if (res.status === 401 && !path.startsWith("/auth/")) {
+      window.dispatchEvent(new Event("session-expired"))
     }
-    throw new ApiError(res.status, message);
+    let message = "Couldn’t complete that request. Please try again."
+    try {
+      const error = JSON.parse(payload).error
+      const signIn = path === "/admin/oauth/start" || path === "/admin/oauth/complete"
+      if (typeof error?.message === "string" && !path.startsWith("/admin/accounts")
+        && (!signIn || oauthDiagnostics.has(error.code))) {
+        message = signIn ? error.message.replaceAll("System & Network", "Settings → Network") : error.message
+      }
+    } catch { /* Never expose raw server errors. */ }
+    throw new RequestError(message, res.status)
   }
-  return data as T;
+  if (!payload) return undefined as T
+  try {
+    return JSON.parse(payload)
+  } catch {
+    throw new Error("Couldn’t read the server response. Please try again.")
+  }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
+type Credentials = { email: string; password: string }
 
 export const api = {
-  publicConfig: () => request<PublicConfig>("/api/public"),
-
-  me: () => request<{ user: User | null }>("/api/auth/me"),
-
-  sendCode: (email: string) =>
-    request<{ ok: boolean }>("/api/auth/send-code", {
-      method: "POST",
-      body: JSON.stringify({ email }),
-    }),
-
-  register: (body: { email: string; username: string; password: string; code?: string }) =>
-    request<{ user: User }>("/api/auth/register", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  login: (identifier: string, password: string) =>
-    request<{ user: User }>("/api/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ identifier, password }),
-    }),
-
-  logout: () => request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
-
-  listProfiles: () => request<{ profiles: EngineProfile[] }>("/api/profiles"),
-
-  adminProfiles: () =>
-    request<{ profiles: EngineProfile[]; host_status: HostStatus }>("/api/admin/profiles"),
-
-  saveProfile: (id: string, body: ProfileWrite) =>
-    request<{ profile: EngineProfile }>(`/api/admin/profiles/${encodeURIComponent(id)}`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-
-  deleteProfile: (id: string) =>
-    request<{ ok: boolean }>(`/api/admin/profiles/${encodeURIComponent(id)}`, { method: "DELETE" }),
-
-  sandbox: () => request<{ sandbox: Sandbox }>("/api/sandbox"),
-
-  wake: () => request<{ sandbox: Sandbox }>("/api/sandbox/wake", { method: "POST" }),
-
-  freeze: () => request<{ sandbox: Sandbox }>("/api/sandbox/freeze", { method: "POST" }),
-
-  stop: () => request<{ sandbox: Sandbox }>("/api/sandbox/stop", { method: "POST" }),
-
-  reset: () => request<{ sandbox: Sandbox }>("/api/sandbox/reset", { method: "POST" }),
-
-  takeover: (active: boolean) =>
-    request<{ sandbox: Sandbox }>("/api/sandbox/takeover", {
-      method: "POST",
-      body: JSON.stringify({ active }),
-    }),
-
-  files: (path: string) =>
-    request<{ entries: FileEntry[] }>(`/api/sandbox/files?path=${encodeURIComponent(path)}`),
-
-  file: (path: string) =>
-    request<FileContent>(`/api/sandbox/file?path=${encodeURIComponent(path)}`),
-
-  listThreads: () => request<{ threads: Thread[] }>("/api/threads"),
-
-  createThread: (body: { title?: string; profile_id?: string }) =>
-    request<{ thread: Thread }>("/api/threads", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  getThread: async (id: string) => {
-    const res = await request<{ thread: Thread; items: ThreadItem[] | null; running: boolean }>(
-      `/api/threads/${encodeURIComponent(id)}`,
-    );
-    return {
-      thread: res.thread,
-      items: (res.items ?? []).map(normalizeItem),
-      running: res.running,
-    };
+  login: (data: Credentials) => request("/auth/login", "POST", data),
+  register: (data: Credentials & { username: string }) => request("/auth/register", "POST", data),
+  logout: () => request("/auth/logout", "POST"),
+  me: () => request<{ user: User }>("/auth/me"),
+  bootstrap: () => request<Bootstrap>("/bootstrap"),
+  threads: () => request<{ threads: Thread[] }>("/threads"),
+  create: (title?: string) => request<{ thread: Thread }>("/threads", "POST", { title }),
+  remove: (id: string) => request("/threads/" + encode(id), "DELETE"),
+  history: (id: string) => request<{ thread: Thread; turns: Turn[] }>("/threads/" + encode(id)),
+  upload: async (id: string, file: File) => {
+    const form = new FormData()
+    form.set("file", file)
+    const result = await request<{ attachment: Attachment }>(`/threads/${encode(id)}/attachments`, "POST", form)
+    return result.attachment
   },
+  send: (id: string, input: TurnInput) =>
+    request<{ turn: Turn }>(`/threads/${encode(id)}/turns`, "POST", input),
+  cancel: (id: string) => request(`/turns/${encode(id)}/cancel`, "POST"),
+  sandbox: () => request<{ sandbox: Sandbox }>("/sandbox").then(result => result.sandbox),
+  wake: () => request("/sandbox/wake", "POST"),
+  reset: () => request("/sandbox/reset", "POST"),
+  files: (path: string) => request<Directory>("/sandbox/files?path=" + encode(path)),
+  download: (path: string) => "/api/sandbox/download?path=" + encode(path),
+  preview: (path: string) => "/api/sandbox/preview?path=" + encode(path),
+}
 
-  updateThread: (id: string, body: { title?: string; profile_id?: string }) =>
-    request<{ thread: Thread }>(`/api/threads/${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      body: JSON.stringify(body),
+type Settings = Pick<Bootstrap, "policy">
+type Credential = { api_key: string } | { access_token: string; refresh_token?: string }
+
+export function oauthCompletion(flow: OAuthStartResult, input: string): OAuthComplete {
+  const flow_id = flow.flow_id
+  if (flow.mode === "device") return { flow_id }
+  const code = input.trim()
+  if (/^https?:\/\//i.test(code)) return { flow_id, callback_url: code }
+  return { flow_id, code, state: flow.state }
+}
+
+export const admin = {
+  policy: () => request<Settings>("/admin/policy"),
+  savePolicy: ({ policy }: Settings) => request("/admin/policy", "PUT", { policy }),
+  providerModels: (engine: Engine, refresh?: boolean) =>
+    request<ProviderCatalog>(`/admin/providers/${encode(engine)}/models${refresh ? "?refresh=1" : ""}`),
+  saveProviderModels: ({ engine, revision, models }: ProviderCatalog) =>
+    request<ProviderCatalog>(`/admin/providers/${engine}/models`, "PUT", {
+      revision: revision ?? 0,
+      hidden_models: models.filter(model => model.hidden).map(model => model.id),
+      custom_models: models.filter(model => model.custom).map(({ id, name }) => ({ id, name: name === id ? undefined : name })),
     }),
-
-  deleteThread: (id: string) =>
-    request<{ ok: boolean }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" }),
-
-  upload: (id: string, file: File) => {
-    const body = new FormData();
-    body.append("file", file);
-    return request<{ attachment: Attachment }>(`/api/threads/${encodeURIComponent(id)}/attachments`, {
-      method: "POST",
-      body,
-    });
+  users: () => request<{ users: User[] }>("/admin/users"),
+  quota: (id: string, data: Quota) => request("/admin/quotas/" + encode(id), "PUT", data),
+  resetQuota: (id: string) => request("/admin/quotas/" + encode(id), "DELETE"),
+  defaultQuota: () => request<Quota>("/admin/quotas/default"),
+  saveDefaultQuota: (data: Quota) => request("/admin/quotas/default", "PUT", data),
+  network: () => request<NetworkSettings>("/admin/network"),
+  saveNetwork: ({ outbound_proxy, allowed_hosts }: Omit<NetworkSettings, "default_hosts">) =>
+    request("/admin/network", "PUT", { outbound_proxy, allowed_hosts }),
+  runtime: () => request<RuntimeSettings>("/admin/runtime"),
+  saveRuntime: (data: RuntimeSettings) => request("/admin/runtime", "PUT", data),
+  startOAuth: (data: OAuthStart, signal?: AbortSignal) =>
+    request<OAuthStartResult>("/admin/oauth/start", "POST", data, signal),
+  async completeOAuth(data: OAuthComplete, signal?: AbortSignal) {
+    const result = await request<ConnectedAccount>("/admin/oauth/complete", "POST", data, signal)
+    if (result?.status === "pending" || (result?.status === "healthy" && result.account_id)) return result
+    throw new Error("Authorization failed. Start a new sign-in.")
   },
+  testAccount: (id: string) => request<AccountTest>(`/admin/accounts/${encode(id)}/test`, "POST"),
+  usage: () => request<{ usage: Usage }>("/admin/usage").then(result => result.usage),
+  pools: () => request<{ pools: Pool[] }>("/admin/pools").then(result => result.pools),
+  accounts: () => request<{ accounts: Account[] }>("/admin/accounts").then(result => result.accounts),
+  savePool: (data: Pool, edit: boolean) => request("/admin/pools", edit ? "PUT" : "POST", data),
+  saveAccount: (data: Account & { credential?: Credential }, edit: boolean) =>
+    request("/admin/accounts", edit ? "PUT" : "POST", data),
+  remove: (kind: "pools" | "accounts", id: string) =>
+    request(`/admin/${kind}?id=${encode(id)}`, "DELETE"),
+}
 
-  startTurn: async (
-    id: string,
-    body: { message: string; profile_id?: string; attachments?: Attachment[] },
-  ) => {
-    const res = await request<{ turn_id: string; user_item: ThreadItem }>(
-      `/api/threads/${encodeURIComponent(id)}/turns`,
-      { method: "POST", body: JSON.stringify(body) },
-    );
-    return { turn_id: res.turn_id, user_item: normalizeItem(res.user_item) };
-  },
+// Schedule each poll after the previous response so requests never overlap.
+export function pollDevice(flow: OAuthStartResult, connected: () => void, failed: (message: string) => void) {
+  const controller = new AbortController()
+  const { signal } = controller
+  let interval = flow.interval_seconds ?? 5
+  let timer = setTimeout(poll, Math.max(3, interval) * 1000)
 
-  abort: (id: string) =>
-    request<{ ok: boolean }>(`/api/threads/${encodeURIComponent(id)}/abort`, { method: "POST" }),
-};
+  async function poll() {
+    try {
+      const result = await admin.completeOAuth({ flow_id: flow.flow_id }, signal)
+      if (signal.aborted) return
+      if (result.status !== "pending") return connected()
+      interval = result.interval_seconds ?? interval
+      timer = setTimeout(poll, Math.max(3, interval) * 1000)
+    } catch (error) {
+      if (!signal.aborted) failed(error instanceof Error ? error.message : "Couldn’t confirm sign-in.")
+    }
+  }
+
+  return () => {
+    clearTimeout(timer)
+    controller.abort()
+  }
+}

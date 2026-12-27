@@ -1,0 +1,424 @@
+package control
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
+	"github.com/jiwei/agent-sandbox/internal/policy"
+)
+
+// TurnStore persists the original prompt (without handoff) and ordered events.
+// AppendEvent must atomically apply status changes to the turn row.
+type TurnStore interface {
+	CreateTurn(context.Context, contract.Turn, string) error
+	AppendEvent(context.Context, contract.TurnEvent) error
+}
+
+type Config struct {
+	Store                   TurnStore
+	Gateway                 contract.GatewayControlClient
+	Policy                  func() contract.ProductPolicy
+	AllowedModels           []string // Optional operator restrictions for server catalog composition.
+	ModelCatalog            func(context.Context) ([]modelcatalog.ProviderCatalog, error)
+	GatewayURL, DelegateURL string
+	LeaseTTLSeconds         int64
+	// Acquire holds sandbox activity and returns its authenticated runner and release function.
+	Acquire func(ctx context.Context, userID, sandboxID string) (contract.TurnRunnerClient, func(), error)
+	// Resolve maps an allowed model or "auto" and optional child hint to a configured engine and model.
+	Resolve func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error)
+	// History loads the target engine's checkpoint before inserting the new prompt.
+	History func(context.Context, contract.Turn) (Handoff, error)
+	// Emit receives only C5 projections. It must be safe for concurrent turns.
+	Emit func(userID, threadID string, update contract.ProjectedResponse)
+}
+
+type Orchestrator struct {
+	cfg   Config
+	tasks sync.Map // turn ID -> *task, including completed children until root exit
+}
+
+func NewOrchestrator(cfg Config) *Orchestrator {
+	if cfg.LeaseTTLSeconds <= 0 {
+		cfg.LeaseTTLSeconds = 1800
+	}
+	return &Orchestrator{cfg: cfg}
+}
+
+// RootRequest identity is supplied by the authenticated control plane.
+type RootRequest struct {
+	UserID, SandboxID, ThreadID string
+	Prompt, Model               string
+	EnginePrompt                string // Optional input with resolved attachments, never persisted.
+	Effort                      string `json:"effort,omitempty"`
+}
+
+type turnPrompt struct {
+	display, engine string
+}
+
+var (
+	ErrForbidden      = errors.New("turn access denied")
+	ErrInvalidRequest = errors.New("invalid turn request")
+)
+
+type task struct {
+	turn    contract.Turn // immutable running identity
+	parent  *task
+	runner  contract.TurnRunnerClient
+	release func()
+	// A shared read lock admits concurrent launches. Stopping any subtree
+	// briefly takes the write lock to close admission before revocation.
+	gate       *sync.RWMutex
+	children   sync.Map // ID -> *task
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopOnce   sync.Once
+	done       chan struct{}
+	result     contract.DelegateResult // published by closing done
+	err        error
+	sequence   int64
+	leaseToken string // scrub opaque bearer echoes before persistence
+}
+
+// Re-read the catalog after Acquire too: provisioning, visibility and policy
+// can all change while a sandbox is starting.
+func (o *Orchestrator) validateSelection(ctx context.Context, p contract.ProductPolicy, model, effort string) (string, error) {
+	var catalog []modelcatalog.ProviderCatalog
+	if p.AllowModelSelection && model != "" && model != "auto" && o.cfg.ModelCatalog != nil {
+		var err error
+		catalog, err = o.cfg.ModelCatalog(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
+	return policy.ValidateModelSelection(p, catalog, model, effort)
+}
+
+// StartRootTurn returns after C2 accepts the run. The run outlives the request.
+func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (contract.Turn, error) {
+	if req.UserID == "" || req.SandboxID == "" || req.ThreadID == "" || strings.TrimSpace(req.Prompt) == "" {
+		return contract.Turn{}, ErrInvalidRequest
+	}
+	mode, err := o.validateSelection(ctx, o.cfg.Policy(), req.Model, req.Effort)
+	if err != nil {
+		return contract.Turn{}, err
+	}
+	runner, release, err := o.cfg.Acquire(ctx, req.UserID, req.SandboxID)
+	if err != nil {
+		return contract.Turn{}, err
+	}
+	id := uuid.NewString()
+	t := &task{
+		turn: contract.Turn{
+			ID: id, RootTurnID: id, UserID: req.UserID, SandboxID: req.SandboxID,
+			ThreadID: req.ThreadID, RequestedMode: mode, Effort: req.Effort,
+		},
+		runner: runner, release: release, gate: &sync.RWMutex{},
+	}
+	if req.EnginePrompt == "" {
+		req.EnginePrompt = req.Prompt
+	}
+	if err := o.start(ctx, t, turnPrompt{display: req.Prompt, engine: req.EnginePrompt}, ""); err != nil {
+		return contract.Turn{}, err
+	}
+	return t.turn, nil
+}
+
+func (o *Orchestrator) start(ctx context.Context, t *task, prompt turnPrompt, hint contract.EngineKind) error {
+	t.gate.RLock()
+	engine, err := o.launch(ctx, t, prompt, hint)
+	t.gate.RUnlock()
+	if err != nil {
+		if t.done != nil {
+			o.finish(t, contract.TurnFailed, "", err)
+		} else if t.release != nil {
+			t.release()
+		}
+		return err
+	}
+	go o.consume(t, engine)
+	return nil
+}
+
+func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt, hint contract.EngineKind) (contract.EngineRunner, error) {
+	p := o.cfg.Policy()
+	base := context.Background()
+	if t.parent != nil {
+		if !p.AllowMultiAgent || t.parent.ctx.Err() != nil {
+			return nil, ErrForbidden
+		}
+		base = t.parent.ctx
+		// A cancellation must interrupt even a C1/C2 request still in flight.
+		launchCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(base, cancel)
+		defer stop()
+		ctx = launchCtx
+	} else if _, err := o.validateSelection(ctx, p, t.turn.RequestedMode, t.turn.Effort); err != nil {
+		return nil, err
+	}
+	engine, model, err := o.cfg.Resolve(hint, t.turn.RequestedMode)
+	if err != nil {
+		return nil, err
+	}
+	t.turn.Engine, t.turn.Model, t.turn.Status = engine.Kind(), model, contract.TurnRunning
+	t.turn.CreatedAt = time.Now().UTC()
+	turn := t.turn
+	var history Handoff
+	if t.parent == nil && o.cfg.History != nil {
+		history, err = o.cfg.History(ctx, turn)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err = o.cfg.Store.CreateTurn(ctx, turn, prompt.display); err != nil {
+		return nil, err
+	}
+	t.ctx, t.cancel = context.WithCancel(base)
+	t.done = make(chan struct{})
+	if t.parent != nil {
+		t.parent.children.Store(turn.ID, t)
+	}
+	scopes := []contract.LeaseScope{contract.ScopeGatewayProxy}
+	var delegateURL string
+	if p.AllowMultiAgent {
+		scopes = append(scopes, contract.ScopeDelegateTask)
+		delegateURL = o.cfg.DelegateURL
+	}
+	lease, err := o.cfg.Gateway.IssueLease(ctx, contract.LeaseRequest{
+		UserID: turn.UserID, SandboxID: turn.SandboxID, ThreadID: turn.ThreadID,
+		TurnID: turn.ID, RootTurnID: turn.RootTurnID, ParentTurnID: turn.ParentTurnID,
+		Scopes: scopes, TTLSeconds: o.cfg.LeaseTTLSeconds,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if lease.Token == "" {
+		return nil, errors.New("empty turn lease")
+	}
+	t.leaseToken = lease.Token
+	session, input := BuildHandoff(history, prompt.engine)
+	spec, err := engine.BuildRunSpec(contract.RunBuildInput{
+		Turn: turn, Prompt: input, SessionID: session,
+		GatewayURL: o.cfg.GatewayURL, DelegateURL: delegateURL, Lease: lease,
+	})
+	if err != nil {
+		return nil, err
+	}
+	spec.TurnID, spec.ParentTurnID, spec.RootTurnID = turn.ID, turn.ParentTurnID, turn.RootTurnID
+	handle, err := t.runner.StartRun(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	if handle.TurnID != turn.ID {
+		return nil, errors.New("unexpected runner turn ID")
+	}
+	o.tasks.Store(turn.ID, t)
+	return engine, nil
+}
+
+func (o *Orchestrator) record(ctx context.Context, t *task, ev contract.TurnEvent) error {
+	ev.TurnID, ev.Sequence = t.turn.ID, t.sequence+1
+	if ev.Time.IsZero() {
+		ev.Time = time.Now().UTC()
+	}
+	if err := o.cfg.Store.AppendEvent(ctx, ev); err != nil {
+		return err
+	}
+	t.sequence = ev.Sequence
+	if o.cfg.Emit != nil {
+		turn := t.turn
+		if ev.Kind == contract.EventStatus {
+			turn.Status = ev.Status
+		}
+		out := policy.ProjectEvent(o.cfg.Policy(), turn, ev)
+		if len(out.Events) > 0 {
+			o.cfg.Emit(turn.UserID, turn.ThreadID, out)
+		}
+	}
+	return nil
+}
+
+// Copy work before scrubbing because the parser may reuse it for completion.
+func scrubEngineEvent(ev contract.TurnEvent, token string) contract.TurnEvent {
+	scrub := func(text string) string {
+		return strings.ReplaceAll(text, token, "[redacted]")
+	}
+	ev.Text = scrub(ev.Text)
+	if ev.Work != nil {
+		w := *ev.Work
+		w.ID, w.Name = scrub(w.ID), scrub(w.Name)
+		w.Kind, w.Phase = scrub(w.Kind), scrub(w.Phase)
+		// A parser may already have shortened a command mid-lease.
+		if utf8.RuneCountInString(w.Target) == contract.MaxWorkTargetRunes {
+			for n := min(len(token), len(w.Target)); n > 0; n-- {
+				if prefix, ok := strings.CutSuffix(w.Target, token[:n]); ok {
+					w.Target = prefix + "[redacted]"
+					break
+				}
+			}
+		}
+		w.Target = contract.BriefTarget(scrub(w.Target))
+		ev.Work = &w
+	}
+	return ev
+}
+
+func (o *Orchestrator) consume(t *task, engine contract.EngineRunner) {
+	var answer strings.Builder
+	err := o.record(t.ctx, t, contract.TurnEvent{Kind: contract.EventStatus, Status: contract.TurnRunning})
+	if err == nil {
+		for ev, parseErr := range engine.ParseStream(t.turn.ID, t.runner.StreamRun(t.ctx, t.turn.ID)) {
+			if parseErr != nil {
+				err = parseErr
+				break
+			}
+			if ev.Kind == contract.EventStatus {
+				// Only the orchestrator may publish terminal state after cleanup.
+				if ev.Status == contract.TurnFailed || ev.Status == contract.TurnCanceled {
+					err = errors.New("engine stopped")
+					break
+				}
+				if ev.ProviderThreadID == "" {
+					continue
+				}
+				// Preserve session checkpoints without prematurely ending the turn.
+				ev.Status = contract.TurnRunning
+			}
+			if ev.Kind == contract.EventError {
+				err = errors.New("engine failure")
+				break
+			}
+			ev = scrubEngineEvent(ev, t.leaseToken)
+			if err = o.record(t.ctx, t, ev); err != nil {
+				break
+			}
+			if ev.Kind == contract.EventAnswer {
+				answer.WriteString(ev.Text)
+			}
+		}
+	}
+	status := contract.TurnSucceeded
+	if err != nil {
+		status = contract.TurnFailed
+	}
+	o.finish(t, status, answer.String(), err)
+}
+
+// CancelTurn checks ownership before interrupting either service.
+func (o *Orchestrator) CancelTurn(userID, turnID string) error {
+	v, ok := o.tasks.Load(turnID)
+	if !ok || v.(*task).turn.UserID != userID {
+		return ErrForbidden
+	}
+	return o.cancel(v.(*task))
+}
+
+func (o *Orchestrator) cancel(t *task) error {
+	o.stop(t, contract.TurnCanceled)
+	<-t.done
+	return t.err
+}
+
+// stop is shared by normal exit, startup failure and explicit cancellation.
+// Descendant contexts and both remote tree operations cover the same subtree.
+func (o *Orchestrator) stop(t *task, status contract.TurnStatus) {
+	t.stopOnce.Do(func() {
+		// Interrupt pending launches before waiting for their admission locks.
+		if status == contract.TurnCanceled {
+			t.cancel()
+		}
+		t.gate.Lock()
+		inherited := t.parent != nil && t.parent.ctx.Err() != nil
+		if inherited {
+			status = contract.TurnCanceled
+		}
+		kill := status != contract.TurnSucceeded
+		// Inspect live children before canceling their streams. Otherwise a
+		// fast stream exit could hide a still-running remote process.
+		t.children.Range(func(_, v any) bool {
+			select {
+			case <-v.(*task).done:
+			default:
+				kill = true
+			}
+			return !kill
+		})
+		t.cancel()
+		t.gate.Unlock()
+		t.result = contract.DelegateResult{TaskID: t.turn.ID, Status: status}
+		if inherited {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		revoked := make(chan error, 1)
+		go func() { revoked <- o.cfg.Gateway.RevokeTree(ctx, t.turn.ID) }()
+		if kill {
+			t.err = t.runner.KillTree(ctx, t.turn.ID)
+		}
+		t.err = errors.Join(t.err, <-revoked)
+	})
+}
+
+func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string, cause error) {
+	t.leaseToken = ""
+	o.stop(t, status)
+	t.children.Range(func(_, v any) bool { <-v.(*task).done; return true })
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if t.result.Status != contract.TurnCanceled {
+		t.err = errors.Join(t.err, cause)
+		if t.err != nil {
+			t.result.Status = contract.TurnFailed
+			t.result.Error = "Task failed."
+			t.err = errors.Join(t.err, o.record(ctx, t, contract.TurnEvent{Kind: contract.EventError, Text: t.result.Error}))
+		} else {
+			t.result.Answer = answer
+		}
+	}
+	t.err = errors.Join(t.err, o.record(ctx, t, contract.TurnEvent{Kind: contract.EventStatus, Status: t.result.Status}))
+	if t.parent == nil {
+		o.forget(t)
+		t.release()
+	}
+	close(t.done)
+}
+
+func (o *Orchestrator) forget(t *task) {
+	o.tasks.Delete(t.turn.ID)
+	t.children.Range(func(_, v any) bool { o.forget(v.(*task)); return true })
+}
+
+// Shutdown cancels active trees in parallel after admission has stopped. Wait
+// for terminal events and lease revocation before the caller closes the store.
+func (o *Orchestrator) Shutdown(ctx context.Context) error {
+	var roots []*task
+	o.tasks.Range(func(_, v any) bool {
+		if t := v.(*task); t.parent == nil {
+			roots = append(roots, t)
+		}
+		return true
+	})
+	results := make(chan error, len(roots))
+	for _, root := range roots {
+		go func() { results <- o.cancel(root) }()
+	}
+	var err error
+	for range roots {
+		select {
+		case e := <-results:
+			err = errors.Join(err, e)
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	return err
+}
