@@ -87,7 +87,7 @@ export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
         }} />
         <Button type="button" variant="ghost" size="icon-sm" className="rounded-full text-muted-foreground"
           aria-label="Attach files" title="Attach files" disabled={busy} onClick={() => picker.current?.click()}><Paperclip /></Button>
-        {models.length > 0 ? (
+        {models.length > 0 && (
           <Select value={selected ? `model:${selected}` : "auto"}
             onValueChange={value => setModel(value === "auto" ? "" : value.slice("model:".length))}>
             <SelectTrigger size="sm" aria-label="Model" className="max-w-[60%] border-0 text-muted-foreground shadow-none">
@@ -98,7 +98,7 @@ export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
               {models.map(name => <SelectItem key={name} value={`model:${name}`}>{name}</SelectItem>)}
             </SelectContent>
           </Select>
-        ) : <span className="text-xs text-muted-foreground">Auto</span>}
+        )}
         {running ? (
           <Button type="button" size="icon-sm" aria-label="Stop" disabled={busy} className="ml-auto rounded-full"
             onClick={() => {

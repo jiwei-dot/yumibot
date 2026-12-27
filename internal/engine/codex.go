@@ -14,13 +14,21 @@ type Codex struct{}
 func (Codex) Kind() contract.EngineKind { return contract.EngineCodex }
 
 func (Codex) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
-	spec, err := runSpec(in, "codex", "exec")
+	baseURL := strings.TrimRight(in.GatewayURL, "/") + "/openai/v1"
+	spec, err := runSpec(in, "codex",
+		"-c", `model_provider="yumibot"`,
+		"-c", `model_providers.yumibot.name="YumiBot"`,
+		"-c", "model_providers.yumibot.base_url="+strconv.Quote(baseURL),
+		"-c", `model_providers.yumibot.env_key="CODEX_API_KEY"`,
+		"-c", `model_providers.yumibot.wire_api="responses"`,
+		"-c", "model_providers.yumibot.supports_websockets=false",
+		"exec",
+	)
 	if err != nil {
 		return spec, err
 	}
 	spec.Stdin = in.Prompt
-	spec.Env["OPENAI_BASE_URL"] = strings.TrimRight(in.GatewayURL, "/") + "/openai/v1"
-	spec.Env["OPENAI_API_KEY"] = in.Lease.Token
+	spec.Env["CODEX_API_KEY"] = in.Lease.Token
 	if in.SessionID == "" {
 		spec.Args = append(spec.Args, "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
 			"--no-subagents", "--no-read-memories", "-C", "/workspace")

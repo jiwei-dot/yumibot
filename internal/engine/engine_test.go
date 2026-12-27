@@ -33,8 +33,15 @@ func TestBuildRunSpec(t *testing.T) {
 	}{
 		{Claude{}, "claude", []string{"-p", "--bare", "--verbose", "--output-format", "stream-json", "--include-partial-messages", "--dangerously-skip-permissions", "--model", "example"},
 			map[string]string{"ANTHROPIC_BASE_URL": "http://gateway:9000/anthropic", "ANTHROPIC_API_KEY": "turn-lease"}},
-		{Codex{}, "codex", []string{"exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--no-subagents", "--no-read-memories", "-C", "/workspace", "-m", "example", "-"},
-			map[string]string{"OPENAI_BASE_URL": "http://gateway:9000/openai/v1", "OPENAI_API_KEY": "turn-lease"}},
+		{Codex{}, "codex", []string{
+			"-c", `model_provider="yumibot"`,
+			"-c", `model_providers.yumibot.name="YumiBot"`,
+			"-c", `model_providers.yumibot.base_url="http://gateway:9000/openai/v1"`,
+			"-c", `model_providers.yumibot.env_key="CODEX_API_KEY"`,
+			"-c", `model_providers.yumibot.wire_api="responses"`,
+			"-c", "model_providers.yumibot.supports_websockets=false",
+			"exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--no-subagents", "--no-read-memories", "-C", "/workspace", "-m", "example", "-",
+		}, map[string]string{"CODEX_API_KEY": "turn-lease"}},
 		{Grok{}, "grok", []string{"-p", buildInput().Prompt, "--output-format", "stream-json", "--include-partial-messages", "--always-approve", "--sandbox", "disabled", "--no-memory", "--no-subagents", "--cwd", "/workspace", "-m", "example"},
 			map[string]string{"XAI_BASE_URL": "http://gateway:9000/xai/v1", "XAI_API_KEY": "turn-lease", "OPENAI_BASE_URL": "http://gateway:9000/xai/v1", "OPENAI_API_KEY": "turn-lease"}},
 		{Antigravity{}, "node", []string{"--input-type=module", "-e", geminiRequest},
@@ -86,7 +93,15 @@ func TestBuildRunSpec(t *testing.T) {
 					t.Fatal(config)
 				}
 			case contract.EngineCodex:
-				want := []string{"exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "-c", `mcp_servers.yumibot.url="http://control:8081/mcp"`, "-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`, "prior", "-"}
+				want := []string{
+					"-c", `model_provider="yumibot"`,
+					"-c", `model_providers.yumibot.name="YumiBot"`,
+					"-c", `model_providers.yumibot.base_url="http://gateway:9000/openai/v1"`,
+					"-c", `model_providers.yumibot.env_key="CODEX_API_KEY"`,
+					"-c", `model_providers.yumibot.wire_api="responses"`,
+					"-c", "model_providers.yumibot.supports_websockets=false",
+					"exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "-c", `mcp_servers.yumibot.url="http://control:8081/mcp"`, "-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`, "prior", "-",
+				}
 				if !slices.Equal(spec.Args, want) || spec.Stdin != in.Prompt || spec.Env["CODEX_MCP_TOKEN"] != "turn-lease" {
 					t.Fatal(spec)
 				}
