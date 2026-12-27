@@ -3,6 +3,7 @@ package policy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path"
 	"regexp"
@@ -21,7 +22,40 @@ func (Projector) Project(p contract.ProductPolicy, in contract.ProjectionInput) 
 	return Project(p, in)
 }
 
-var ErrModelNotAllowed = errors.New("model selection not allowed")
+var (
+	ErrModelNotAllowed     = errors.New("model selection not allowed")
+	ErrUserDisabled        = errors.New("user disabled")
+	ErrConcurrencyExceeded = errors.New("active root limit reached")
+)
+
+var denialMessages = map[string]string{
+	contract.ErrCodeQuotaWindowExceeded: "You’ve reached your usage limit. Try again when more budget becomes available.",
+	contract.ErrCodeQuotaRootExceeded:   "This task has reached its budget. Start a new task to continue.",
+	contract.ErrCodeRateLimited:         "You’re sending requests too quickly. Wait before trying again.",
+	contract.ErrCodeConcurrencyExceeded: "You already have the maximum number of active tasks running. Wait for a task to finish or stop it.",
+	contract.ErrCodeModelNotAllowed:     "This model is unavailable.",
+	contract.ErrCodeUserDisabled:        "Your account has been paused. Contact an administrator.",
+	contract.ErrCodeCapacityUnavailable: "No capacity is available right now. Please try again later.",
+}
+
+func projectDenial(d *contract.TurnDenial) *contract.ProjectedError {
+	if d == nil || denialMessages[d.Code] == "" {
+		return nil
+	}
+	return &contract.ProjectedError{Code: d.Code, Message: denialMessages[d.Code], RetryAfterSeconds: d.RetryAfterSeconds, NextReleaseAt: d.NextReleaseAt}
+}
+
+// Only the orchestrator writes error events. Persist the allowlisted fields
+// in the existing text column and reapply C5 on both live delivery and replay.
+const denialPrefix = "turn-denial/v1:"
+
+func DenialEvent(d *contract.TurnDenial) (contract.TurnEvent, bool) {
+	if projectDenial(d) == nil {
+		return contract.TurnEvent{}, false
+	}
+	data, err := json.Marshal(contract.TurnDenial{Code: d.Code, RetryAfterSeconds: d.RetryAfterSeconds, NextReleaseAt: d.NextReleaseAt})
+	return contract.TurnEvent{Kind: contract.EventError, Text: denialPrefix + string(data)}, err == nil
+}
 
 // ValidateModelSelection returns the requested mode, defaulting to server routing.
 func ValidateModelSelection(p contract.ProductPolicy, catalog []modelcatalog.ProviderCatalog, model, effort string) (string, error) {
@@ -110,6 +144,14 @@ func Project(p contract.ProductPolicy, in contract.ProjectionInput) contract.Pro
 					cause = context.Canceled
 				}
 				out.Error = projectError(p, cause)
+				if data, ok := strings.CutPrefix(ev.Text, denialPrefix); ok {
+					var d contract.TurnDenial
+					if json.Unmarshal([]byte(data), &d) == nil {
+						if pe := projectDenial(&d); pe != nil {
+							out.Error = pe
+						}
+					}
+				}
 				e.Text = out.Error.Message
 			default:
 				continue
@@ -135,14 +177,26 @@ func ProjectEvent(p contract.ProductPolicy, turn contract.Turn, ev contract.Turn
 // Never copy error strings or stack traces, even in detailed mode. Only
 // recognized causes may select a more specific public diagnostic.
 func projectError(p contract.ProductPolicy, err error) *contract.ProjectedError {
+	var denial interface{ TurnDenial() *contract.TurnDenial }
+	if errors.As(err, &denial) {
+		if pe := projectDenial(denial.TurnDenial()); pe != nil {
+			return pe
+		}
+	}
+	switch {
+	case errors.Is(err, ErrUserDisabled):
+		return projectDenial(&contract.TurnDenial{Code: contract.ErrCodeUserDisabled})
+	case errors.Is(err, ErrConcurrencyExceeded):
+		return projectDenial(&contract.TurnDenial{Code: contract.ErrCodeConcurrencyExceeded})
+	case errors.Is(err, ErrModelNotAllowed):
+		return projectDenial(&contract.TurnDenial{Code: contract.ErrCodeModelNotAllowed})
+	}
 	if p.ShowExecutionDetails {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
 			return &contract.ProjectedError{Code: "timeout", Message: "The operation timed out."}
 		case errors.Is(err, context.Canceled):
 			return &contract.ProjectedError{Code: "canceled", Message: "The operation was canceled."}
-		case errors.Is(err, ErrModelNotAllowed):
-			return &contract.ProjectedError{Code: "model_not_allowed", Message: "This model is unavailable."}
 		}
 	}
 	return &contract.ProjectedError{Code: "request_failed", Message: "The request could not be completed."}

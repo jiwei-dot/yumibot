@@ -143,12 +143,20 @@ func check(t *testing.T, err error) {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
+	return setupWithGateway(t, nil)
+}
+
+func setupWithGateway(t *testing.T, client contract.GatewayControlClient) *fixture {
+	t.Helper()
 	db, err := store.Open(":memory:")
 	check(t, err)
 	t.Cleanup(func() { db.Close() })
 	rt := &runtimeStub{dir: t.TempDir(), runs: make(chan contract.RunSpec, 10), released: make(chan struct{})}
 	gw := &gateway{}
-	srv := New(Config{Store: db, Sandbox: rt, Control: control.Config{Gateway: gw,
+	if client == nil {
+		client = gw
+	}
+	srv := New(Config{Store: db, Sandbox: rt, Control: control.Config{Gateway: client,
 		Acquire: func(ctx context.Context, user, box string) (contract.TurnRunnerClient, func(), error) {
 			if box != "box-"+user {
 				return nil, nil, errors.New("wrong sandbox")
@@ -381,8 +389,13 @@ func TestAdminQuotaOverrideAndReset(t *testing.T) {
 	path := "/api/admin/quotas/" + user.ID
 	var resets atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "DELETE" || r.URL.Path != "/control/quotas/"+user.ID || r.Header.Get("Authorization") != "Bearer control-key" {
+		if r.Method != "PUT" || r.URL.Path != "/control/quotas/"+user.ID || r.Header.Get("Authorization") != "Bearer control-key" {
 			t.Errorf("unexpected gateway request: %s %s", r.Method, r.URL.Path)
+		}
+		var got contract.UserQuota
+		want, _ := contract.PresetQuota(contract.PresetInvited)
+		if json.NewDecoder(r.Body).Decode(&got) != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("reset sent %+v", got)
 		}
 		if resets.Add(1) == 1 {
 			w.WriteHeader(503)
@@ -391,8 +404,7 @@ func TestAdminQuotaOverrideAndReset(t *testing.T) {
 		w.WriteHeader(204)
 	}))
 	defer upstream.Close()
-	f.admin = newAdminClient(upstream.URL, "control-key")
-	assertOverride := func(want bool) {
+	assertOverride := func(want bool, quota contract.UserQuota) {
 		t.Helper()
 		body := f.call(t, admin, "GET", "/api/admin/users", "", 200)
 		var result struct {
@@ -407,25 +419,31 @@ func TestAdminQuotaOverrideAndReset(t *testing.T) {
 			t.Fatal(body)
 		}
 		for _, u := range result.Users {
-			if u.HasQuotaOverride == nil || *u.HasQuotaOverride != (u.ID == user.ID && want) || u.Quota == nil || !reflect.DeepEqual(*u.Quota, contract.UserQuota{}) {
+			expected := contract.UserQuota{}
+			if u.ID == user.ID {
+				expected = quota
+			}
+			if u.HasQuotaOverride == nil || *u.HasQuotaOverride != (u.ID == user.ID && want) || u.Quota == nil || !reflect.DeepEqual(*u.Quota, expected) {
 				t.Fatalf("want user override %v: %s", want, body)
 			}
 		}
 	}
-	assertOverride(false)
+	invited, _ := contract.PresetQuota(contract.PresetInvited)
+	assertOverride(true, invited)
 	f.call(t, admin, "PUT", path, `{"daily_api_micros":0,"root_turn_api_micros":0,"requests_per_minute":0}`, 200)
 	if f.gw.quotaID != user.ID || !reflect.DeepEqual(f.gw.quota, contract.UserQuota{}) {
 		t.Fatal("zero quota not synced")
 	}
-	assertOverride(true)
+	assertOverride(true, contract.UserQuota{})
+	f.gateway = control.NewGatewayClient(upstream.URL, "control-key")
 	f.call(t, user, "DELETE", path, "", 403)
 	f.call(t, admin, "DELETE", "/api/admin/quotas/absent", "", 404)
 	f.call(t, admin, "DELETE", path, "", 502)
-	assertOverride(true)
+	assertOverride(true, contract.UserQuota{})
 	if body := f.call(t, admin, "DELETE", path, "", 204); body != "" {
 		t.Fatal(body)
 	}
-	assertOverride(false)
+	assertOverride(false, contract.UserQuota{})
 	f.call(t, admin, "DELETE", path, "", 204)
 	if resets.Load() != 3 {
 		t.Fatalf("got %d gateway resets, want 3", resets.Load())
@@ -1018,7 +1036,11 @@ func TestGatewayAdminRoutes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != tc.method || r.URL.RequestURI() != "/control/"+tc.path || r.Header.Get("Authorization") != "Bearer control-key" || r.Header.Get("Cookie") != "" {
+				target := tc.path
+				if tc.method == "PUT" && target == "quotas/default" {
+					target = "quotas/_default"
+				}
+				if r.Method != tc.method || r.URL.RequestURI() != "/control/"+target || r.Header.Get("Authorization") != "Bearer control-key" || r.Header.Get("Cookie") != "" {
 					t.Errorf("wrong C1 request %s %s", r.Method, r.URL)
 				}
 				body, err := io.ReadAll(r.Body)
@@ -1031,6 +1053,7 @@ func TestGatewayAdminRoutes(t *testing.T) {
 			}))
 			defer upstream.Close()
 			f.admin = newAdminClient(upstream.URL, "control-key")
+			f.gateway = control.NewGatewayClient(upstream.URL, "control-key")
 			w := request(t, f.public, a, tc.method, "/api/admin/"+tc.path+"?ignored=1", tc.body, tc.status)
 			if w.Header().Get("Set-Cookie") != "" || strings.TrimSpace(w.Body.String()) != tc.want {
 				t.Fatalf("unexpected browser response %s", w.Body.String())
@@ -1069,8 +1092,8 @@ func TestGatewayAdminErrors(t *testing.T) {
 	}{
 		{"PUT", "network", "null", 400}, {"PUT", "quotas/default", "null", 400},
 		{"GET", "network", "", 502}, {"PUT", "network", `{"unknown":1}`, 400},
-		{"GET", "quotas/default", "", 502}, {"PUT", "quotas/default", `{"daily_api_micros":-1}`, 400},
-		{"PUT", "quotas/default", `{"requests_per_minute":-1}`, 400},
+		{"GET", "quotas/default", "", 502}, {"PUT", "quotas/default", `{"daily_api_micros":-2}`, 400},
+		{"PUT", "quotas/default", `{"requests_per_minute":-2}`, 400},
 		{"POST", "oauth/start", `{"pool_id":"p","engine_family":"codex"}`, 502},
 		{"POST", "oauth/start", `null`, 400}, {"POST", "oauth/complete", `{}{}`, 400},
 		{"POST", "oauth/complete", `{"flow_id":"F","code":"private"}`, 400},
@@ -1178,4 +1201,262 @@ func TestWorkspaceAndAttachmentPreviews(t *testing.T) {
 	f.call(t, b, "GET", upload("spoof.png", html), "", 415)
 	f.call(t, b, "GET", "/api/sandbox/source?path=../page.html", "", 404)
 	f.call(t, b, "GET", "/api/sandbox/media?path=../movie.mp4", "", 404)
+}
+
+func TestInvitePoliciesAndDefaultQuota(t *testing.T) {
+	f := setup(t)
+	admin := f.register(t, "admin")
+	if admin.HasQuotaOverride || admin.Status != contract.UserActive || f.gw.quota.Preset != contract.PresetAdmin {
+		t.Fatal(admin, f.gw.quota)
+	}
+	const invites = "/api/admin/invites"
+	f.call(t, admin, "POST", invites, `{"quota_preset":"custom"}`, 400)
+	var user browser
+	for _, preset := range []contract.QuotaPreset{contract.PresetInvited, contract.PresetTrusted, contract.PresetAdmin} {
+		body := `{}`
+		if preset != contract.PresetInvited {
+			body = fmt.Sprintf(`{"quota_preset":%q}`, preset)
+		}
+		var minted struct {
+			Invite store.Invite
+			Code   string
+		}
+		check(t, json.Unmarshal([]byte(f.call(t, admin, "POST", invites, body, 201)), &minted))
+		if minted.Invite.QuotaPreset != preset {
+			t.Fatal(minted.Invite)
+		}
+		user = f.registerWithInvite(t, "new-"+string(preset), minted.Code)
+		want, _ := contract.PresetQuota(preset)
+		q, err := f.db.EffectiveQuota(t.Context(), user.ID)
+		check(t, err)
+		if user.Role != "user" || !user.HasQuotaOverride || !reflect.DeepEqual(q, want) || f.gw.quotaID != user.ID || !reflect.DeepEqual(f.gw.quota, want) {
+			t.Fatal(user, q, f.gw.quota)
+		}
+	}
+	contains(t, f.call(t, admin, "GET", invites, "", 200), true, `"quota_preset":"invited"`, `"quota_preset":"trusted"`, `"quota_preset":"admin"`)
+	const path = "/api/admin/quotas/default"
+	const body = `{"revision":9,"preset":"custom","rolling_5h_micros":-1,"rolling_7d_micros":100,"rolling_30d_micros":200,"root_budget_micros":0,"daily_api_micros":-1,"root_turn_api_micros":-1,"requests_per_minute":-1,"max_active_roots":3,"max_parallel_requests":2,"allow_api_fallback":true,"allowed_models":["codex:m"]}`
+	for _, target := range []string{path, "/api/admin/quotas/" + user.ID} {
+		for _, invalid := range []string{`{"rolling_5h_micros":-2}`, `{"max_active_roots":-3}`, `{"status":"unknown"}`, `{"preset":"unknown"}`} {
+			f.call(t, admin, "PUT", target, invalid, 400)
+		}
+	}
+	f.call(t, admin, "PUT", path, body, 204)
+	var want, got contract.UserQuota
+	check(t, json.Unmarshal([]byte(body), &want))
+	check(t, json.Unmarshal([]byte(f.call(t, admin, "GET", path, "", 200)), &got))
+	if !reflect.DeepEqual(got, want) || f.gw.quotaID != "_default" || !reflect.DeepEqual(f.gw.quota, want) {
+		t.Fatal(got, f.gw.quota)
+	}
+	f.call(t, admin, "DELETE", "/api/admin/quotas/"+user.ID, "", 204)
+	effective, err := f.db.EffectiveQuota(t.Context(), user.ID)
+	check(t, err)
+	want.Status = contract.UserActive
+	if !reflect.DeepEqual(want, effective) || !reflect.DeepEqual(want, f.gw.quota) {
+		t.Fatal(effective, f.gw.quota)
+	}
+}
+
+func TestSuspendUserCancelsAndClosesSockets(t *testing.T) {
+	f := setup(t)
+	f.availability(t, "codex")
+	admin, b := f.register(t, "admin"), f.register(t, "bob")
+	status := "/api/admin/users/" + b.ID + "/status"
+	const disable = `{"status":"disabled"}`
+	f.call(t, admin, "PUT", "/api/admin/users/"+admin.ID+"/status", disable, 400)
+	f.call(t, b, "PUT", status, disable, 403)
+	f.call(t, admin, "PUT", status, `{"status":"bad"}`, 400)
+	f.call(t, admin, "PUT", "/api/admin/users/missing/status", disable, 404)
+	th := f.create(t, b)
+	path := "/api/threads/" + th + "/turns"
+	events := f.dial(t, b, "/api/events")
+	client, peer := net.Pipe()
+	defer peer.Close()
+	f.rt.vnc = client
+	desktop := f.dial(t, b, "/api/sandbox/vnc")
+	f.call(t, b, "POST", path, `{"prompt":"work"}`, 202)
+	root := <-f.rt.runs
+	contains(t, readEvent(t, events), true, "running")
+	contains(t, f.call(t, b, "POST", path, `{"prompt":"more"}`, 429), true, "concurrency_exceeded", "maximum number of active tasks")
+	var snapshot contract.QuotaSnapshot
+	check(t, json.Unmarshal([]byte(f.call(t, b, "GET", "/api/usage/me", "", 200)), &snapshot))
+	if snapshot.ActiveRoots.Used != 1 || snapshot.ActiveRoots.Limit != 1 {
+		t.Fatal(snapshot)
+	}
+	var revoked atomic.Bool
+	var synced atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /control/users/" + b.ID + "/revoke":
+			revoked.Store(true)
+		case "PUT /control/quotas/" + b.ID:
+			var q contract.UserQuota
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil || q.Preset != contract.PresetInvited {
+				t.Error(q, err)
+			}
+			n := synced.Add(1)
+			if n == 1 && q.Status != contract.UserDisabled || n == 2 && q.Status != contract.UserActive {
+				t.Error(n, q)
+			}
+		default:
+			t.Error(r.URL)
+		}
+		w.WriteHeader(204)
+	}))
+	defer upstream.Close()
+	f.gateway = control.NewGatewayClient(upstream.URL, "test")
+	f.call(t, admin, "PUT", status, disable, 200)
+	if !revoked.Load() || synced.Load() != 1 || f.turns.ActiveRootCount(b.ID) != 0 {
+		t.Fatal("missing suspension cleanup")
+	}
+	turn, err := f.db.Turn(t.Context(), b.ID, th, root.TurnID)
+	check(t, err)
+	if turn.Status != contract.TurnCanceled {
+		t.Fatal(turn.Status)
+	}
+	for _, c := range []*websocket.Conn{events, desktop} {
+		check(t, c.SetReadDeadline(time.Now().Add(2*time.Second)))
+		_, _, err := c.ReadMessage()
+		var netErr net.Error
+		if err == nil || errors.As(err, &netErr) && netErr.Timeout() {
+			t.Fatalf("socket still active: %v", err)
+		}
+	}
+	select {
+	case <-f.rt.released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("VNC still held")
+	}
+	f.call(t, b, "GET", "/api/auth/me", "", 401)
+	const login = `{"email":"bob@example.org","password":"test-pass"}`
+	contains(t, f.call(t, b, "POST", "/api/auth/login", login, 403), true, "user_disabled", "Your account has been paused. Contact an administrator.")
+	f.call(t, admin, "PUT", status, `{"status":"active"}`, 200)
+	if synced.Load() != 2 {
+		t.Fatal("reactivation not synced")
+	}
+	f.call(t, b, "GET", "/api/auth/me", "", 401)
+	f.call(t, b, "POST", "/api/auth/login", login, 200)
+}
+
+func TestScopedUsageAndAdminFilters(t *testing.T) {
+	f := setup(t)
+	a, b := f.register(t, "admin"), f.register(t, "bob")
+	th := f.create(t, a)
+	root := contract.Turn{ID: "root", RootTurnID: "root", UserID: a.ID, ThreadID: th}
+	check(t, f.db.CreateTurn(t.Context(), root, "prompt"))
+	child := root
+	child.ID, child.ParentTurnID = "child", "root"
+	check(t, f.db.CreateTurn(t.Context(), child, "child"))
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/control/quotas/" + b.ID + "/snapshot":
+			if r.URL.RawQuery != "" {
+				t.Error(r.URL)
+			}
+			fmt.Fprint(w, `{"status":"disabled","preset":"invited","active_roots":{"used":111,"limit":222},"today":{"input_tokens":8},"windows":[{"kind":"rolling_5h","limit_micros":100,"pool_id":"private"}],"account_id":"private","provider_request_id":"private","user_id":"private"}`)
+		case "/control/usage/turns/root":
+			calls.Add(1)
+			if r.URL.Query().Get("user_id") != a.ID {
+				t.Error(r.URL)
+			}
+			fmt.Fprint(w, `{"root_turn_id":"root","attempts":2,"account_id":"private","pool_id":"private","provider_request_id":"private"}`)
+		case "/control/usage":
+			for k, v := range map[string]string{"engine": "codex", "model": "a+b", "limit": "8", "cursor": "a&b", "root_turn_id": "root", "turn_id": "child", "user_id": b.ID, "from": "2026-01-01T00:00:00Z", "until": "2026-02-01T00:00:00Z"} {
+				if r.URL.Query().Get(k) != v {
+					t.Error(k, r.URL)
+				}
+			}
+			fmt.Fprintf(w, `{"by_user":[{"key":%q,"attempts":3}],"next_cursor":"next"}`, b.ID)
+		default:
+			t.Error(r.URL)
+			w.WriteHeader(500)
+		}
+	}))
+	defer upstream.Close()
+	f.gateway = control.NewGatewayClient(upstream.URL, "internal")
+	const me = "/api/usage/me"
+	f.call(t, browser{}, "GET", me, "", 401)
+	got := f.call(t, b, "GET", me+"?user_id="+a.ID, "", 200)
+	contains(t, got, true, `"input_tokens":8`, `"status":"active"`, `"active_roots":{"used":0,"limit":1}`, "rolling_5h")
+	contains(t, got, false, "private", a.ID, "account_id", "pool_id", "provider_request_id")
+	const turn = me + "/turns/root"
+	f.call(t, b, "GET", turn+"?user_id="+a.ID, "", 404)
+	f.call(t, a, "GET", me+"/turns/child", "", 404)
+	got = f.call(t, a, "GET", turn+"?user_id="+b.ID, "", 200)
+	contains(t, got, true, `"attempts":2`)
+	contains(t, got, false, "private", "account_id", "pool_id", "provider_request_id")
+	if calls.Load() != 1 {
+		t.Fatal(calls.Load())
+	}
+	const usage = "/api/admin/usage"
+	f.call(t, a, "GET", usage+"?limit=-1", "", 400)
+	got = f.call(t, a, "GET", usage+"?engine=codex&model=a%2Bb&limit=8&cursor=a%26b&root_turn_id=root&turn_id=child&from=2026-01-01T00:00:00Z&until=2026-02-01T00:00:00Z&user_id="+b.ID, "", 200)
+	contains(t, got, true, "bob (bob@example.org)", `"next_cursor":"next"`)
+	contains(t, got, false, "password", "test-pass")
+}
+
+func TestPreLeaseSyncFailsClosedAndRetries(t *testing.T) {
+	f := setup(t)
+	f.availability(t, "codex")
+	f.register(t, "admin")
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q contract.UserQuota
+		if r.Method != "PUT" || json.NewDecoder(r.Body).Decode(&q) != nil || q.Preset != contract.PresetInvited {
+			t.Error(r.URL, q)
+		}
+		if attempts.Add(1) < 3 {
+			http.Error(w, "private", 503)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer upstream.Close()
+	f.gateway = control.NewGatewayClient(upstream.URL, "internal")
+	b := f.register(t, "user")
+	path := "/api/threads/" + f.create(t, b) + "/turns"
+	contains(t, f.call(t, b, "POST", path, `{"prompt":"first"}`, 502), false, "private")
+	if len(f.rt.runs) != 0 || f.turns.ActiveRootCount(b.ID) != 0 {
+		t.Fatal("admitted without quota")
+	}
+	f.call(t, b, "POST", path, `{"prompt":"second"}`, 202)
+	root := <-f.rt.runs
+	check(t, f.turns.CancelTurn(b.ID, root.TurnID))
+	if attempts.Load() != 3 {
+		t.Fatal(attempts.Load())
+	}
+}
+
+func TestGatewayDenialHTTPWebSocketAndReplay(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /control/quotas/{id}", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	mux.HandleFunc("POST /control/leases", func(w http.ResponseWriter, r *http.Request) {
+		var req contract.LeaseRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UserRole != "admin" || req.Engine != contract.EngineCodex {
+			t.Error(req, err)
+		}
+		http.Error(w, "private account-id CLI stderr", 403)
+	})
+	mux.HandleFunc("POST /control/leases/revoke-tree", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	mux.HandleFunc("GET /control/turns/{id}/denial", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"code":"quota_window_exceeded","retry_after_seconds":55,"next_release_at":"2027-01-01T00:00:00Z","window":"pool-private","account_id":"private"}`)
+	})
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+	f := setupWithGateway(t, control.NewGatewayClient(upstream.URL, "test"))
+	f.availability(t, "codex")
+	a := f.register(t, "admin")
+	path := "/api/threads/" + f.create(t, a)
+	conn := f.dial(t, a, "/api/events")
+	start := f.call(t, a, "POST", path+"/turns", `{"prompt":"run"}`, 429)
+	live := readEvent(t, conn)
+	history := f.call(t, a, "GET", path, "", 200)
+	for _, out := range []string{start, live, history} {
+		contains(t, out, true, `"code":"quota_window_exceeded"`, `"retry_after_seconds":55`, `"next_release_at":"2027-01-01T00:00:00Z"`)
+		contains(t, out, false, "private", "account-id", "stderr", "request_failed", "turn-denial/v1")
+	}
+	if len(f.rt.runs) != 0 || f.turns.ActiveRootCount(a.ID) != 0 {
+		t.Fatal("denied lease left a run or reservation")
+	}
 }

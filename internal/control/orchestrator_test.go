@@ -1054,3 +1054,145 @@ func TestTaskStatusCrossUser(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAtomicUserRootLimitAndLeasePolicy(t *testing.T) {
+	f := setupCatalog()
+	ctx := t.Context()
+	f.o.cfg.UserQuota = func(context.Context, string) (contract.UserQuota, error) {
+		return contract.UserQuota{Revision: 23, MaxActiveRoots: contract.IntPtr(1)}, nil
+	}
+	f.o.cfg.UserRole = func(context.Context, string) (string, error) { return "admin", nil }
+	req := rootRequest()
+	req.Model, req.Effort = "dsh:deepseek-v4-pro", "high"
+	errs := make(chan error, 12)
+	for range cap(errs) {
+		go func() { _, err := f.o.StartRootTurn(ctx, req); errs <- err }()
+	}
+	accepted := 0
+	for range cap(errs) {
+		if err := receive(t, errs); err == nil {
+			accepted++
+		} else if !errors.Is(err, ErrConcurrencyExceeded) {
+			t.Fatal(err)
+		}
+	}
+	if accepted != 1 || f.acquired.Load() != 1 || f.o.ActiveRootCount("owner") != 1 || f.o.ActiveRootCount("other") != 0 {
+		t.Fatal("incorrect admission")
+	}
+	root := receive(t, f.r.started)
+	result, err := f.o.Delegate(ctx, root.token(), contract.DelegateRequest{Prompt: "child", Mode: contract.DelegateModeAsync, Model: "antigravity:gemini-4-neon", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{root.spec.TurnID, result.TaskID} {
+		v, _ := f.g.issued.Load(id)
+		r := v.(contract.LeaseRequest)
+		if r.UserRole != "admin" || r.PolicyRevision != 23 || r.RootTurnID != root.spec.TurnID {
+			t.Fatal(r)
+		}
+		if id == result.TaskID {
+			if r.Engine != contract.EngineAntigravity || r.Model != "gemini-4-neon" || r.Effort != "low" {
+				t.Fatal(r)
+			}
+		} else if r.Engine != contract.EngineDSH || r.Model != "deepseek-v4-pro" || r.Effort != "high" {
+			t.Fatal(r)
+		}
+	}
+	receive(t, f.r.started)
+	if err = f.o.CancelUserTurns(ctx, "other"); err != nil || f.o.ActiveRootCount("owner") != 1 {
+		t.Fatal(err)
+	}
+	if err = f.o.CancelUserTurns(ctx, "owner"); err != nil || f.o.ActiveRootCount("owner") != 0 {
+		t.Fatal(err)
+	}
+	receive(t, f.released)
+	f.root(t).output <- "done"
+	receive(t, f.released)
+	if f.o.ActiveRootCount("owner") != 0 {
+		t.Fatal("completion leaked a slot")
+	}
+	f.r.startErr = errors.New("startup")
+	if _, err = f.o.StartRootTurn(ctx, req); !errors.Is(err, f.r.startErr) || f.o.ActiveRootCount("owner") != 0 {
+		t.Fatal(err)
+	}
+}
+
+func TestAdmissionDuringProvisioning(t *testing.T) {
+	f := setup(false)
+	ctx := t.Context()
+	q := contract.UserQuota{Status: contract.UserDisabled, MaxActiveRoots: contract.IntPtr(0)}
+	f.o.cfg.UserQuota = func(context.Context, string) (contract.UserQuota, error) { return q, nil }
+	if _, err := f.o.StartRootTurn(ctx, rootRequest()); !errors.Is(err, ErrUserDisabled) {
+		t.Fatal(err)
+	}
+	q.Status = contract.UserActive
+	if _, err := f.o.StartRootTurn(ctx, rootRequest()); !errors.Is(err, ErrConcurrencyExceeded) {
+		t.Fatal(err)
+	}
+	q.MaxActiveRoots = contract.IntPtr(-1)
+	started := make(chan struct{})
+	f.o.cfg.Acquire = func(ctx context.Context, _, _ string) (contract.TurnRunnerClient, func(), error) {
+		close(started)
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	result := make(chan error, 1)
+	go func() { _, err := f.o.StartRootTurn(ctx, rootRequest()); result <- err }()
+	receive(t, started)
+	if err := f.o.CancelUserTurns(ctx, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := receive(t, result); !errors.Is(err, context.Canceled) || f.o.ActiveRootCount("owner") != 0 {
+		t.Fatal(err)
+	}
+}
+
+type denialGateway struct {
+	*fakeGateway
+	contract.GatewayQuotaExt
+	d       *contract.TurnDenial
+	queried string
+}
+
+func (g *denialGateway) QueryTurnDenial(ctx context.Context, id string) (*contract.TurnDenial, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) > 2*time.Second || ctx.Err() != nil {
+		return nil, errors.New("invalid lookup context")
+	}
+	g.queried = id
+	return g.d, nil
+}
+
+func TestTrustedDenialOnFailure(t *testing.T) {
+	for _, startup := range []bool{false, true} {
+		f := setup(false)
+		d := &contract.TurnDenial{Code: contract.ErrCodeRateLimited, RetryAfterSeconds: 20, NextReleaseAt: time.Now().UTC().Add(time.Minute), Window: "account-private"}
+		g := &denialGateway{fakeGateway: f.g, d: d}
+		f.o.cfg.Gateway = g
+		if startup {
+			f.r.startErr = errors.New("private")
+			_, err := f.o.StartRootTurn(t.Context(), rootRequest())
+			var de *DenialError
+			if !errors.As(err, &de) || de.TurnDenial() != d {
+				t.Fatal(err)
+			}
+		} else {
+			f.root(t).output <- "error"
+		}
+		receive(t, f.released)
+		events := f.s.events[g.queried]
+		turn := f.s.turns[g.queried]
+		replay := policy.Project(contract.ProductPolicy{}, contract.ProjectionInput{Turn: &turn, Events: events})
+		if replay.Status != contract.TurnFailed || replay.Error == nil || replay.Error.Code != d.Code || replay.Error.RetryAfterSeconds != 20 || replay.Error.NextReleaseAt != d.NextReleaseAt {
+			t.Fatal(replay)
+		}
+		live := f.s.updates[len(f.s.updates)-2]
+		if live.Error == nil || *live.Error != *replay.Error {
+			t.Fatal(live)
+		}
+		data, _ := json.Marshal(events)
+		if strings.Contains(string(data), "private") || strings.Contains(string(data), "secret") {
+			t.Fatal(string(data))
+		}
+	}
+}

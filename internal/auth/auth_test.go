@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/store"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -114,5 +115,35 @@ func TestInvalidRegistration(t *testing.T) {
 		if !errors.Is(err, ErrInvalidRegistration) || len(w.Result().Cookies()) != 0 {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestDisabledLoginAndExistingSession(t *testing.T) {
+	s := service(t)
+	r := httptest.NewRequest("POST", "/", nil)
+	w := httptest.NewRecorder()
+	u, err := s.Register(w, r, "user@example.org", "user", "password", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.AddCookie(w.Result().Cookies()[0])
+	if err = s.db.SetUserStatus(t.Context(), u.ID, contract.UserDisabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Authenticate(r); !errors.Is(err, ErrUserDisabled) {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	if _, err = s.Login(w, r, u.Email, "password"); !errors.Is(err, ErrUserDisabled) || len(w.Result().Cookies()) != 0 {
+		t.Fatal(err)
+	}
+	if err = s.db.DeleteUserSessions(t.Context(), u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.db.SetUserStatus(t.Context(), u.ID, contract.UserActive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Authenticate(r); !errors.Is(err, ErrUnauthorized) {
+		t.Fatal(err)
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/policy"
 	"github.com/jiwei-dot/yumibot/internal/store"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -22,6 +24,7 @@ const (
 )
 
 var (
+	ErrUserDisabled        = policy.ErrUserDisabled
 	ErrInvalidInvite       = store.ErrInvalidInvite
 	ErrInvalidRegistration = errors.New("invalid registration")
 	ErrUnauthorized        = errors.New("invalid credentials or session")
@@ -69,6 +72,9 @@ func (s *Service) Login(w http.ResponseWriter, r *http.Request, email, password 
 	if err != nil {
 		return store.User{}, err
 	}
+	if u.Status == contract.UserDisabled {
+		return store.User{}, ErrUserDisabled
+	}
 	if len(password) > 72 || bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil {
 		return store.User{}, ErrUnauthorized
 	}
@@ -85,6 +91,9 @@ func (s *Service) issue(w http.ResponseWriter, r *http.Request, id string) error
 	c.MaxAge = int(lifetime.Seconds())
 	c.Expires = time.Now().UTC().Add(lifetime)
 	if err := s.db.CreateSession(r.Context(), id, c.Value, c.Expires); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUserDisabled
+		}
 		return err
 	}
 	http.SetCookie(w, c)
@@ -112,6 +121,9 @@ func (s *Service) Authenticate(r *http.Request) (store.User, error) {
 	u, err := s.db.SessionUser(r.Context(), c.Value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.User{}, ErrUnauthorized
+	}
+	if u.Status == contract.UserDisabled {
+		return store.User{}, ErrUserDisabled
 	}
 	return u, err
 }

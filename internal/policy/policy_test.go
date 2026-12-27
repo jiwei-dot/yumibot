@@ -152,3 +152,41 @@ func TestDetailedDiagnostics(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+type testDenial struct{ d *contract.TurnDenial }
+
+func (e testDenial) Error() string                    { return "account-private pool-private upstream stderr" }
+func (e testDenial) TurnDenial() *contract.TurnDenial { return e.d }
+
+func TestTypedDenialProjection(t *testing.T) {
+	turn := contract.Turn{ID: "t"}
+	for _, code := range []string{contract.ErrCodeQuotaWindowExceeded, contract.ErrCodeQuotaRootExceeded, contract.ErrCodeRateLimited, contract.ErrCodeConcurrencyExceeded, contract.ErrCodeModelNotAllowed, contract.ErrCodeUserDisabled, contract.ErrCodeCapacityUnavailable} {
+		t.Run(code, func(t *testing.T) {
+			d := &contract.TurnDenial{Code: code, Window: "pool-private", RetryAfterSeconds: 7, NextReleaseAt: time.Now().UTC().Add(time.Hour)}
+			ev, ok := DenialEvent(d)
+			if !ok || strings.Contains(ev.Text, "private") {
+				t.Fatal(ev)
+			}
+			ev.TurnID = turn.ID
+			for _, details := range []bool{false, true} {
+				p := contract.ProductPolicy{ShowExecutionDetails: details}
+				direct := Project(p, contract.ProjectionInput{Err: fmt.Errorf("upstream: %w", testDenial{d})})
+				replay := ProjectEvent(p, turn, ev)
+				if direct.Error == nil || direct.Error.Code != code || direct.Error.RetryAfterSeconds != 7 || direct.Error.NextReleaseAt != d.NextReleaseAt || direct.Error.Message == "" || !reflect.DeepEqual(direct.Error, replay.Error) || replay.Events[0].Text != direct.Error.Message {
+					t.Fatal(direct, replay)
+				}
+				raw, _ := json.Marshal(replay)
+				if strings.Contains(string(raw), "private") || strings.Contains(string(raw), "stderr") {
+					t.Fatal(string(raw))
+				}
+			}
+		})
+	}
+	unknown := &contract.TurnDenial{Code: "account-private", RetryAfterSeconds: 7}
+	if _, ok := DenialEvent(unknown); ok {
+		t.Fatal("unknown code accepted")
+	}
+	if got := Project(contract.ProductPolicy{}, contract.ProjectionInput{Err: testDenial{unknown}}); got.Error.Code != "request_failed" || got.Error.RetryAfterSeconds != 0 {
+		t.Fatal(got)
+	}
+}

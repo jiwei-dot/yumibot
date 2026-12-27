@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 )
@@ -22,7 +23,7 @@ func TestGatewayClient(t *testing.T) {
 			return
 		}
 		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && r.Method != http.MethodGet {
 			t.Error(err)
 			w.WriteHeader(400)
 			return
@@ -48,8 +49,8 @@ func TestGatewayClient(t *testing.T) {
 				t.Error(body)
 			}
 			w.WriteHeader(204)
-		case "POST /control/usage/query":
-			if body["user_id"] != "a/b" {
+		case "GET /control/usage":
+			if r.URL.Query().Get("user_id") != "a/b" {
 				t.Error(body)
 			}
 			fmt.Fprint(w, `{"input_tokens":5}`)
@@ -165,5 +166,69 @@ func TestRunnerClient(t *testing.T) {
 	}
 	if err := c.KillTree(ctx, "root"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestQuotaExtensionClient(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer internal" {
+			t.Error("authentication")
+		}
+		switch r.Method + " " + r.URL.EscapedPath() {
+		case "POST /control/users/a%2Fb/revoke":
+			w.WriteHeader(204)
+		case "GET /control/quotas/a%2Fb/snapshot":
+			fmt.Fprint(w, `{"today":{"input_tokens":4},"pool_id":"private"}`)
+		case "GET /control/usage/turns/root%2Fid":
+			if r.URL.Query().Get("user_id") != "a/b" {
+				t.Error(r.URL)
+			}
+			fmt.Fprint(w, `{"root_turn_id":"root/id","attempts":2}`)
+		case "GET /control/turns/x%2Fy/denial":
+			fmt.Fprint(w, `{"code":"rate_limited","retry_after_seconds":9}`)
+		case "GET /control/turns/none/denial":
+			w.WriteHeader(204)
+		case "GET /control/turns/absent/denial":
+			http.Error(w, "private", 404)
+		case "GET /control/turns/error/denial":
+			http.Error(w, "private", 500)
+		case "GET /control/usage":
+			for k, v := range map[string]string{"user_id": "a/b", "root_turn_id": "root/id", "turn_id": "t", "engine": "codex", "model": "a+b", "from": now.Format(time.RFC3339Nano), "until": now.Add(time.Second).Format(time.RFC3339Nano), "limit": "12", "cursor": "a&b"} {
+				if r.URL.Query().Get(k) != v {
+					t.Error(k, r.URL)
+				}
+			}
+			fmt.Fprint(w, `{"next_cursor":"next"}`)
+		default:
+			t.Error(r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer s.Close()
+	c := NewGatewayClient(s.URL, "internal")
+	if err := c.RevokeUser(ctx, "a/b"); err != nil {
+		t.Fatal(err)
+	}
+	if q, err := c.QueryQuotaSnapshot(ctx, "a/b"); err != nil || q.Today.InputTokens != 4 {
+		t.Fatal(q, err)
+	}
+	if q, err := c.QueryTurnUsage(ctx, "a/b", "root/id"); err != nil || q.Attempts != 2 {
+		t.Fatal(q, err)
+	}
+	if d, err := c.QueryTurnDenial(ctx, "x/y"); err != nil || d == nil || d.RetryAfterSeconds != 9 {
+		t.Fatal(d, err)
+	}
+	for _, id := range []string{"none", "absent"} {
+		if d, err := c.QueryTurnDenial(ctx, id); d != nil || err != nil {
+			t.Fatal(d, err)
+		}
+	}
+	if _, err := c.QueryTurnDenial(ctx, "error"); err == nil || strings.Contains(err.Error(), "private") {
+		t.Fatal(err)
+	}
+	if q, err := c.QueryUsage(ctx, contract.UsageFilter{UserID: "a/b", RootTurnID: "root/id", TurnID: "t", Engine: contract.EngineCodex, Model: "a+b", From: now, Until: now.Add(time.Second), Limit: 12, Cursor: "a&b"}); err != nil || q.NextCursor != "next" {
+		t.Fatal(q, err)
 	}
 }
