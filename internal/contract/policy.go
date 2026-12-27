@@ -112,7 +112,19 @@ type ProjectedFile struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
+const (
+	ErrCodeQuotaWindowExceeded = "quota_window_exceeded"
+	ErrCodeQuotaRootExceeded   = "quota_root_exceeded"
+	ErrCodeRateLimited         = "rate_limited"
+	ErrCodeConcurrencyExceeded = "concurrency_exceeded"
+	ErrCodeModelNotAllowed     = "model_not_allowed"
+	ErrCodeUserDisabled        = "user_disabled"
+	ErrCodeCapacityUnavailable = "capacity_unavailable"
+)
+
 type ProjectedError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code              string    `json:"code"`
+	Message           string    `json:"message"`
+	RetryAfterSeconds int       `json:"retry_after_seconds,omitempty"`
+	NextReleaseAt     time.Time `json:"next_release_at,omitempty,omitzero"`
 }

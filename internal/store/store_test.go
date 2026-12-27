@@ -205,7 +205,7 @@ func TestSettingsAndQuotas(t *testing.T) {
 	}
 	quota, err := s.Quota(ctx, a.ID)
 	must(t, err)
-	if quota != q {
+	if !reflect.DeepEqual(quota, q) {
 		t.Fatal(quota)
 	}
 	users, err := s.Users(ctx)
@@ -237,7 +237,7 @@ func TestZeroQuotaOverrideAndReset(t *testing.T) {
 		must(t, err)
 		expected := u
 		expected.HasQuotaOverride = want
-		if len(users) != 1 || users[0] != (UserQuota{User: expected}) || got != expected || login != expected || session != expected {
+		if len(users) != 1 || !reflect.DeepEqual(users[0], UserQuota{User: expected}) || got != expected || login != expected || session != expected {
 			t.Fatalf("want override %v, got list=%+v user=%+v login=%+v session=%+v", want, users, got, login, session)
 		}
 	}

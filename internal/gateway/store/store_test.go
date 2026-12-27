@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -114,7 +115,7 @@ func TestDefaultQuotaAndNetworkPersistence(t *testing.T) {
 	}
 	s := open()
 	want := contract.UserQuota{DailyAPIMicros: 20_000_000, RootTurnAPIMicros: 5_000_000, RequestsPerMinute: 60}
-	if got, err := s.DefaultQuota(); err != nil || got != want {
+	if got, err := s.DefaultQuota(); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatal(got, err)
 	}
 	reserve := func(user, id string) error {
@@ -153,7 +154,7 @@ func TestDefaultQuotaAndNetworkPersistence(t *testing.T) {
 	}
 	s.Close()
 	s = open()
-	if got, err := s.DefaultQuota(); err != nil || got != want {
+	if got, err := s.DefaultQuota(); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatal(got, err)
 	}
 	if got, err := s.Network(); err != nil || got.OutboundProxy != v.OutboundProxy || len(got.AllowedHosts) != 1 || got.AllowedHosts[0] != v.AllowedHosts[0] {

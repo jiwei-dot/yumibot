@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -406,14 +407,14 @@ func TestAdminQuotaOverrideAndReset(t *testing.T) {
 			t.Fatal(body)
 		}
 		for _, u := range result.Users {
-			if u.HasQuotaOverride == nil || *u.HasQuotaOverride != (u.ID == user.ID && want) || u.Quota == nil || *u.Quota != (contract.UserQuota{}) {
+			if u.HasQuotaOverride == nil || *u.HasQuotaOverride != (u.ID == user.ID && want) || u.Quota == nil || !reflect.DeepEqual(*u.Quota, contract.UserQuota{}) {
 				t.Fatalf("want user override %v: %s", want, body)
 			}
 		}
 	}
 	assertOverride(false)
 	f.call(t, admin, "PUT", path, `{"daily_api_micros":0,"root_turn_api_micros":0,"requests_per_minute":0}`, 200)
-	if f.gw.quotaID != user.ID || f.gw.quota != (contract.UserQuota{}) {
+	if f.gw.quotaID != user.ID || !reflect.DeepEqual(f.gw.quota, contract.UserQuota{}) {
 		t.Fatal("zero quota not synced")
 	}
 	assertOverride(true)
