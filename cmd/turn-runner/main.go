@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -77,21 +78,26 @@ enabled = true
 Authorization = "Bearer ${XAI_API_KEY}"
 `
 
-func prepareGrok(cmd *exec.Cmd, delegate bool) (func(), error) {
+// Keep checkpoints outside credential directories and per-run configuration.
+func linkSessions(dir, name string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	sessions := filepath.Join(home, ".local", "share", "yumibot", "grok-sessions")
+	sessions := filepath.Join(home, ".local", "share", "yumibot", name)
 	if err := os.MkdirAll(sessions, 0700); err != nil {
-		return nil, err
+		return err
 	}
+	return os.Symlink(sessions, filepath.Join(dir, "sessions"))
+}
+
+func prepareGrok(cmd *exec.Cmd, delegate bool) (func(), error) {
 	dir, err := os.MkdirTemp("", "yumibot-grok-")
 	if err != nil {
 		return nil, err
 	}
 	cleanup := func() { os.RemoveAll(dir) }
-	if err = os.Symlink(sessions, filepath.Join(dir, "sessions")); err == nil && delegate {
+	if err = linkSessions(dir, "grok-sessions"); err == nil && delegate {
 		err = os.WriteFile(filepath.Join(dir, "config.toml"), []byte(grokMCP), 0600)
 	}
 	if err != nil {
@@ -99,6 +105,76 @@ func prepareGrok(cmd *exec.Cmd, delegate bool) (func(), error) {
 		return nil, err
 	}
 	cmd.Env = append(cmd.Env, "GROK_HOME="+dir)
+	return cleanup, nil
+}
+
+// Keep the patch static. DSH evaluates the expressions in the child process.
+const dshPatch = `- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: !!js process.env.YUMIBOT_DSH_MODEL
+    reasoningEffort: !!js process.env.YUMIBOT_DSH_EFFORT
+- id: session-title-llm
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: tool-web
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+`
+
+const dshMCP = `- insert:
+    - id: mcp-yumibot
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: yumibot
+        transport: streamable-http
+        url: !!js process.env.YUMIBOT_MCP_URL
+        headers:
+          Authorization: !!js "'Bearer ' + process.env.DEEPSEEK_API_KEY"
+        startupTimeoutMs: 8000
+        toolCallTimeoutMs: 600000
+`
+
+func prepareDSH(cmd *exec.Cmd, spec contract.RunSpec) (func(), error) {
+	if len(cmd.Args) < 2 || cmd.Args[1] != "headless" {
+		return nil, fmt.Errorf("expected dsh headless")
+	}
+	dir, err := os.MkdirTemp("", "yumibot-dsh-")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	if spec.ParentTurnID == "" {
+		err = linkSessions(dir, "dsh-sessions")
+	} else {
+		err = os.Mkdir(filepath.Join(dir, "sessions"), 0700)
+	}
+	patch := dshPatch
+	if spec.Env["YUMIBOT_MCP_URL"] != "" {
+		patch += dshMCP
+	}
+	path := filepath.Join(dir, "runtime.yaml")
+	if err == nil {
+		err = os.WriteFile(path, []byte(patch), 0600)
+	}
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	cmd.Env = append(cmd.Env, "DSH_HOME="+dir)
+	cmd.Args = slices.Insert(cmd.Args, 2, "--patch", path)
 	return cleanup, nil
 }
 
@@ -126,12 +202,15 @@ func (s *runner) start(w http.ResponseWriter, r *http.Request) {
 	}
 	cmd.Stdout, cmd.Stderr = output{s, p, "stdout"}, output{s, p, "stderr"}
 	cleanup := func() {}
-	if spec.Command == "grok" {
+	switch spec.Command {
+	case "grok":
 		cleanup, err = prepareGrok(cmd, spec.Env["YUMIBOT_MCP_URL"] != "")
-		if err != nil {
-			http.Error(w, "cannot prepare command", http.StatusBadRequest)
-			return
-		}
+	case "dsh":
+		cleanup, err = prepareDSH(cmd, spec)
+	}
+	if err != nil {
+		http.Error(w, "cannot prepare command", http.StatusBadRequest)
+		return
 	}
 	s.mu.Lock()
 	if s.runs[id] != nil {

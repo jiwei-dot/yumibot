@@ -11,6 +11,7 @@ const (
 	EngineCodex       EngineKind = "codex"
 	EngineGrok        EngineKind = "grok"
 	EngineAntigravity EngineKind = "antigravity"
+	EngineDSH         EngineKind = "dsh"
 )
 
 type AuthKind string

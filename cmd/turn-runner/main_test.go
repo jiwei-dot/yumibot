@@ -284,3 +284,105 @@ fi
 		t.Fatal("failed launch left config files", files, err)
 	}
 }
+
+func TestIsolatedDSHConfig(t *testing.T) {
+	home, tmp, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("PATH", bin)
+	cli := filepath.Join(bin, "dsh")
+	const script = `#!/bin/sh
+set -eu
+test "$1" = headless && test "$2" = --patch || exit 1
+test "$3" = "$DSH_HOME/runtime.yaml"
+test "$4" = --json
+test "$(stat -c %a "$DSH_HOME")" = 700
+test "$(stat -c %a "$3")" = 600
+echo "$DSH_HOME"
+cat "$3"
+case "$5" in
+  --session-id)
+    test "$6" = prior && test "$7" = - || exit 1
+    test "$(cat "$DSH_HOME/sessions/checkpoint")" = saved ;;
+  -)
+    if test -n "${YUMIBOT_MCP_URL:-}"; then
+      test "$(readlink "$DSH_HOME/sessions")" = "$HOME/.local/share/yumibot/dsh-sessions"
+      echo saved > "$DSH_HOME/sessions/checkpoint"
+    else
+      test ! -L "$DSH_HOME/sessions"
+      test ! -e "$DSH_HOME/sessions/checkpoint"
+      echo child > "$DSH_HOME/sessions/checkpoint"
+    fi ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(cli, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := setup(t)
+	spec := contract.RunSpec{Command: "dsh", TurnID: "root", Args: []string{"headless", "--json", "-"},
+		Env: map[string]string{"YUMIBOT_MCP_URL": "http://control/mcp", "DEEPSEEK_API_KEY": "unique-fake-lease",
+			"YUMIBOT_DSH_MODEL": "custom-model", "YUMIBOT_DSH_EFFORT": "custom-effort"}}
+	run := func() string {
+		t.Helper()
+		c.start(t, spec)
+		chunks := c.collect(t, spec.TurnID)
+		var out strings.Builder
+		for _, chunk := range chunks {
+			out.Write(chunk.Data)
+		}
+		dir, patch, ok := strings.Cut(out.String(), "\n")
+		if !ok || filepath.Dir(dir) != tmp || *chunks[len(chunks)-1].ExitCode != 0 {
+			t.Fatal("unexpected DSH launch", spec.TurnID)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatal("DSH home retained", err)
+		}
+		for _, value := range spec.Env {
+			if value != "" && strings.Contains(patch, value) {
+				t.Fatal("environment value in DSH patch")
+			}
+		}
+		for _, ref := range []string{"model: !!js process.env.YUMIBOT_DSH_MODEL", "reasoningEffort: !!js process.env.YUMIBOT_DSH_EFFORT", "provider: deepseek-official"} {
+			if !strings.Contains(patch, ref) {
+				t.Fatal("missing DSH configuration", ref)
+			}
+		}
+		for _, id := range []string{"session-title-llm", "session-log-deepseek", "plugin-package-inventory-deepseek", "tool-workflow", "tool-agent-team", "tool-web", "tool-subagent", "tool-subagent-fork", "tool-subagent-control"} {
+			if !strings.Contains(patch, "- id: "+id+"\n  disabled: true") {
+				t.Fatal("plugin still enabled", id)
+			}
+		}
+		return patch
+	}
+	patch := run()
+	for _, ref := range []string{"mcp-yumibot", "transport: streamable-http", "url: !!js process.env.YUMIBOT_MCP_URL", `Authorization: !!js "'Bearer ' + process.env.DEEPSEEK_API_KEY"`} {
+		if !strings.Contains(patch, ref) {
+			t.Fatal("missing MCP configuration", ref)
+		}
+	}
+	spec.TurnID, spec.ParentTurnID = "child", "root"
+	delete(spec.Env, "YUMIBOT_MCP_URL")
+	if patch := run(); strings.Contains(patch, "mcp") || strings.Contains(patch, "DEEPSEEK_API_KEY") {
+		t.Fatal("MCP enabled without a delegate URL")
+	}
+	spec.TurnID, spec.ParentTurnID = "resume", ""
+	spec.Args = []string{"headless", "--json", "--session-id", "prior", "-"}
+	if strings.Contains(run(), "mcp") {
+		t.Fatal("old MCP policy persisted across resume")
+	}
+	// Both a duplicate and an exec failure occur after the patch is written.
+	body, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.request(t, "POST", "/runs", auth, bytes.NewReader(body), 409)
+	if err := os.Remove(cli); err != nil {
+		t.Fatal(err)
+	}
+	c.request(t, "POST", "/runs", auth, strings.NewReader(`{"turn_id":"missing","command":"dsh","args":["headless","-"]}`), 400)
+	c.request(t, "POST", "/runs", auth, strings.NewReader(`{"turn_id":"invalid","command":"dsh"}`), 400)
+	if files, err := os.ReadDir(tmp); err != nil || len(files) != 0 {
+		t.Fatal("failed launch left DSH files", files, err)
+	}
+}

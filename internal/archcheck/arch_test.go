@@ -228,9 +228,37 @@ func credentialPath(expr ast.Expr, pattern *regexp.Regexp) bool {
 	return found
 }
 
+var credentialDir = regexp.MustCompile(`\.(codex|claude|grok|dsh)\b`)
+
+func TestDSHCredentialDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		args   string
+		banned bool
+	}{
+		{`creds, "sessions"`, true},
+		{`"sessions", filepath.Join(home, ".dsh", "sessions")`, true},
+		{`filepath.Join(home, ".local", "share", "yumibot", "dsh-sessions"), "sessions"`, false},
+	} {
+		src := `package fixture
+import "os"
+func link() {
+	creds := filepath.Join(home, ".dsh")
+	os.Symlink(` + tc.args + `)
+}`
+		found := false
+		inspectCalls(t, "fixture.go", []byte(src), func(_ token.Position, call *ast.CallExpr, osFunc string) {
+			if osFunc == "Symlink" {
+				found = credentialPath(call, credentialDir)
+			}
+		})
+		if found != tc.banned {
+			t.Errorf("incorrect credential directory detection for %s", tc.args)
+		}
+	}
+}
+
 func TestZeroHackBan(t *testing.T) {
 	banned := regexp.MustCompile(`--disallowed[-]tools|NOPASSWD\s*:\s*ALL|\bx11vnc\b[^\n]*-nopw\b|\b0[oO]?_?7_?7_?7\b|host[_]login`)
-	credentialDir := regexp.MustCompile(`\.(codex|claude|grok)\b`)
 	scanSources(t, ".", func(path string, src []byte) {
 		// Shell and Docker commands may span several physical lines.
 		lines := bytes.ReplaceAll(src, []byte("\\\n"), []byte(" "))
