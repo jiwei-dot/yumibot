@@ -565,7 +565,7 @@ test("mounted settings", async t => {
     const order = () => [...container.querySelectorAll("[role=switch]")].map(row => row.getAttribute("aria-label"))
     const names = ["New model", "Old model", "Custom model"]
     assert.deepEqual(order(), names)
-    assert.match(container.textContent, /Fast.*Legacy.*Custom/)
+    assert.match(container.textContent, /Fast mode.*Legacy.*Custom/)
     await input(filter, "GPT-")
     assert.deepEqual(order(), names.slice(0, 2))
     await press(action("Hide matches"))

@@ -43,7 +43,7 @@ func TestBuildRunSpec(t *testing.T) {
 			"exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--no-subagents", "--no-read-memories", "-C", "/workspace", "-m", "example", "-",
 		}, map[string]string{"CODEX_API_KEY": "turn-lease"}},
 		{Grok{}, "grok", []string{"-p", buildInput().Prompt, "--output-format", "stream-json", "--include-partial-messages", "--always-approve", "--sandbox", "disabled", "--no-memory", "--no-subagents", "--cwd", "/workspace", "-m", "example"},
-			map[string]string{"XAI_BASE_URL": "http://gateway:9000/xai/v1", "XAI_API_KEY": "turn-lease", "OPENAI_BASE_URL": "http://gateway:9000/xai/v1", "OPENAI_API_KEY": "turn-lease"}},
+			map[string]string{"GROK_XAI_API_BASE_URL": "http://gateway:9000/xai/v1", "XAI_API_KEY": "turn-lease"}},
 		{Antigravity{}, "node", []string{"--input-type=module", "-e", geminiRequest},
 			map[string]string{"GEMINI_BASE_URL": "http://gateway:9000/gemini", "GEMINI_API_KEY": "turn-lease", "GEMINI_MODEL": "example"}},
 	} {

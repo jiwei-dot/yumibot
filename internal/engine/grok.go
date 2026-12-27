@@ -18,10 +18,8 @@ func (Grok) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 	if err != nil {
 		return spec, err
 	}
-	for _, prefix := range []string{"XAI", "OPENAI"} {
-		spec.Env[prefix+"_BASE_URL"] = strings.TrimRight(in.GatewayURL, "/") + "/xai/v1"
-		spec.Env[prefix+"_API_KEY"] = in.Lease.Token
-	}
+	spec.Env["GROK_XAI_API_BASE_URL"] = strings.TrimRight(in.GatewayURL, "/") + "/xai/v1"
+	spec.Env["XAI_API_KEY"] = in.Lease.Token
 	if in.Turn.Effort != "" {
 		spec.Args = append(spec.Args, "--reasoning-effort", in.Turn.Effort)
 	}

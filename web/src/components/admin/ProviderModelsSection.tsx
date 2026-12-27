@@ -73,7 +73,7 @@ export function ProviderModelsSection({ engine, allowSelection, reload, accountR
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-baseline gap-x-2">
                   <span className="font-medium wrap-anywhere">{model.name}</span>
-                  {[model.fast_mode && "Fast", model.custom && "Custom", model.legacy && "Legacy"].map(tag =>
+                  {[model.fast_mode && "Fast mode", model.custom && "Custom", model.legacy && "Legacy"].map(tag =>
                     tag && <span key={tag} className="text-xs text-muted-foreground">{tag}</span>)}
                 </div>
                 {model.name !== model.id && <p className="truncate text-xs text-muted-foreground" title={model.id}>{model.id}</p>}
