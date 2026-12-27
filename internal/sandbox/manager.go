@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
 )
 
 type Config struct {

@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 var ErrLease = errors.New("invalid or expired lease")

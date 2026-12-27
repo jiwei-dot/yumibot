@@ -23,13 +23,13 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	runners "github.com/jiwei/agent-sandbox/internal/engine"
-	"github.com/jiwei/agent-sandbox/internal/fsroot"
-	"github.com/jiwei/agent-sandbox/internal/policy"
-	"github.com/jiwei/agent-sandbox/internal/sandbox"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	runners "github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/fsroot"
+	"github.com/jiwei-dot/yumibot/internal/policy"
+	"github.com/jiwei-dot/yumibot/internal/sandbox"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 type runtimeStub struct {

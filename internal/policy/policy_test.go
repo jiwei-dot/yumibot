@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 )
 
 func TestPolicyEnforcement(t *testing.T) {

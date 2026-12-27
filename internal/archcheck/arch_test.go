@@ -20,7 +20,7 @@ import (
 
 const (
 	root   = "../.."
-	module = "github.com/jiwei/agent-sandbox/"
+	module = "github.com/jiwei-dot/yumibot/"
 )
 
 func goList(t *testing.T, args ...string) []byte {
@@ -293,6 +293,9 @@ func TestNoLegacyV2Artifacts(t *testing.T) {
 	for path, banned := range map[string][]string{
 		"scripts/smoke-check.sh": {"/healthz", "/readyz", "Zeno v2"},
 		"docker-compose.yml":     {"GATEWAY_GEMINI_"},
+		"cmd/sandboxd/main.go":   {"zeno.db"},
+		"internal/auth/auth.go":  {"zeno_session"},
+		"go.mod":                 {"agent-sandbox"},
 	} {
 		src, err := os.ReadFile(filepath.Join(root, path))
 		if err != nil {

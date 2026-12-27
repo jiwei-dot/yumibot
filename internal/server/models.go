@@ -6,10 +6,10 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 func (s *Server) providerCatalog(ctx context.Context, engine contract.EngineKind, discovered []modelcatalog.ModelOption) (modelcatalog.ProviderCatalog, error) {

@@ -17,7 +17,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
+	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
 )
 
 var destinations = []string{

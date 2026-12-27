@@ -5,8 +5,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 func (s *Server) listInvites(w http.ResponseWriter, r *http.Request, _ store.User) error {

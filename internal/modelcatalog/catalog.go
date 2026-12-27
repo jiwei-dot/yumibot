@@ -10,7 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/contract"
 )
 
 type ModelOption struct {

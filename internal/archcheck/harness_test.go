@@ -14,10 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/engine"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 func harnessSource(t *testing.T, path string) string {

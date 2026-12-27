@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/contract"
 )
 
 func TestCredentialHygiene(t *testing.T) {

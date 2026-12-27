@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	runners "github.com/jiwei/agent-sandbox/internal/engine"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
-	"github.com/jiwei/agent-sandbox/internal/policy"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	runners "github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/policy"
 )
 
 type memoryStore struct {

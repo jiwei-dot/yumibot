@@ -8,10 +8,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/sandbox"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/sandbox"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 // InitRuntime runs before admitting requests. An unavailable mount is checked

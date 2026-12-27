@@ -19,13 +19,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/acp"
-	"github.com/jiwei/agent-sandbox/internal/gateway/ledger"
-	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
-	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
-	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/acp"
+	"github.com/jiwei-dot/yumibot/internal/gateway/ledger"
+	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
+	"github.com/jiwei-dot/yumibot/internal/gateway/oauth"
+	"github.com/jiwei-dot/yumibot/internal/gateway/pool"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 type transport func(*http.Request) (*http.Response, error)

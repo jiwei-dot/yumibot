@@ -12,13 +12,13 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/jiwei/agent-sandbox/internal/auth"
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
-	"github.com/jiwei/agent-sandbox/internal/policy"
-	"github.com/jiwei/agent-sandbox/internal/sandbox"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/auth"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/policy"
+	"github.com/jiwei-dot/yumibot/internal/sandbox"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 // SandboxRuntime accepts authenticated user IDs. AcquireVNC returns the private

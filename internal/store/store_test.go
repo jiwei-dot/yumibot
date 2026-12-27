@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 )
 
 func must(t *testing.T, err error) {
@@ -27,7 +27,7 @@ func must(t *testing.T, err error) {
 }
 func database(t *testing.T) *Store {
 	t.Helper()
-	db, err := Open(filepath.Join(t.TempDir(), "zeno.db"))
+	db, err := Open(filepath.Join(t.TempDir(), "yumibot.db"))
 	must(t, err)
 	t.Cleanup(func() { must(t, db.Close()) })
 	return db
@@ -49,7 +49,7 @@ func user(t *testing.T, s *Store, name string) User {
 
 func TestConcurrentRegistration(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "zeno.db")
+	path := filepath.Join(t.TempDir(), "yumibot.db")
 	first, err := Open(path)
 	must(t, err)
 	defer first.Close()
@@ -174,7 +174,7 @@ func TestRegistrationAndSessions(t *testing.T) {
 }
 
 func TestSettingsAndQuotas(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "zeno.db")
+	path := filepath.Join(t.TempDir(), "yumibot.db")
 	s, err := Open(path)
 	must(t, err)
 	ctx := t.Context()
@@ -414,7 +414,7 @@ func TestEventRollback(t *testing.T) {
 
 func TestRuntimePersistence(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "zeno.db")
+	path := filepath.Join(t.TempDir(), "yumibot.db")
 	s, err := Open(path)
 	must(t, err)
 	got, err := s.RuntimeSettings(ctx)
@@ -519,7 +519,7 @@ func TestUpgradeTurnsWithoutEffort(t *testing.T) {
 
 func TestUpgradeWorkAndReplay(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "zeno.db")
+	path := filepath.Join(t.TempDir(), "yumibot.db")
 	s, err := Open(path)
 	must(t, err)
 	u := user(t, s, "alice")

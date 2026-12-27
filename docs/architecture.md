@@ -62,7 +62,7 @@
 ```mermaid
 flowchart LR
     U["朋友浏览器<br/>(HTTPS / WS / noVNC)"] --> EDGE["上海轻量云<br/>Caddy + frps"]
-    EDGE -- "frpc 加密隧道" --> CP["1. Control Plane (sandboxd)<br/>认证 / 会话历史 / Policy 投影 / 容器生命周期<br/>独占 zeno.db，零真实凭证"]
+    EDGE -- "frpc 加密隧道" --> CP["1. Control Plane (sandboxd)<br/>认证 / 会话历史 / Policy 投影 / 容器生命周期<br/>独占 yumibot.db，零真实凭证"]
 
     CP -- "认证控制（启停/拉起进程组/流式事件/强杀/VNC）" --> SB["3. User Sandbox（朋友专属云电脑）<br/>XFCE + Chrome + 原生 CLI + 极薄 turn-runner<br/>零真实凭证 / 无 sudo / 独立网络"]
     CP -- "内网认证 RPC（签发/级联撤销票据、额度同步）" --> GW["2. Account Gateway (gatewayd)<br/>唯一持证层，独占 gateway.db<br/>订阅 OAuth 池优先 → 429 换号 → API 兜底"]
@@ -77,7 +77,7 @@ flowchart LR
 
 ### 存储与进程边界（彻底避免多进程抢写 SQLite）
 
-- **控制面独占 `zeno.db`**：用户、会话、`Turn`、历史消息、附件归属、`ProductPolicy`、用户配额配置。
+- **控制面独占 `yumibot.db`**：用户、会话、`Turn`、历史消息、附件归属、`ProductPolicy`、用户配额配置。
 - **网关独占 `gateway.db` + 独立主密钥**：加密 API Key、OAuth access/refresh token、账号冷却状态、单号串行刷新锁、`ModelRequest` / `Attempt` / `LedgerEntry` 流水。
 - 两进程通过内网认证接口通信；即使控制面或任一用户容器失陷，也无法获取真实凭证。
 
@@ -126,7 +126,7 @@ erDiagram
     Attempt ||--o{ LedgerEntry : records
 ```
 
-- **控制面（`zeno.db`）**：
+- **控制面（`yumibot.db`）**：
   - `User`、`Sandbox`、`Thread`、`Message`、`Attachment`（含 `user_id` / `thread_id` 归属）
   - `Turn`（统一主/子任务）：`id`, `thread_id`, `parent_turn_id`, `root_turn_id`, `engine`, `model`, `requested_mode`, `status`
   - `ThreadEngineSession`：`thread_id`, `engine`, `account_fingerprint`, `provider_thread_id`, `last_synced_msg_id`（换号自动失效并走 DB 上下文交接）

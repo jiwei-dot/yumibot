@@ -11,7 +11,7 @@
 
 | 运行体 | 形态 | 唯一职责 | 绝不做的事 |
 | --- | --- | --- | --- |
-| **1. `sandboxd`（控制面）** | 宿主机 Go 进程（独占 `zeno.db`） | 用户认证、会话/`Turn` 权威历史、`ProductPolicy` 统一投影、`delegate_task` 鉴权、容器生命周期、前端与 noVNC 代理 | 持有真实模型凭证、刷新 OAuth、在宿主机跑 Agent CLI |
+| **1. `sandboxd`（控制面）** | 宿主机 Go 进程（独占 `yumibot.db`） | 用户认证、会话/`Turn` 权威历史、`ProductPolicy` 统一投影、`delegate_task` 鉴权、容器生命周期、前端与 noVNC 代理 | 持有真实模型凭证、刷新 OAuth、在宿主机跑 Agent CLI |
 | **2. `gatewayd`（账号池网关）** | 宿主机独立 Go 进程（独占 `gateway.db` + 独立主密钥） | 唯一持证层：订阅 OAuth 池 & API Key 池、选号冷却、429 换号、API 兜底、单号串行 refresh、票据校验与防烧钱限额 | 关心会话/桌面/UI/容器生命周期 |
 | **3. `User Sandbox`（朋友云电脑）** | 每用户独立 Docker 容器（内含极薄 `turn-runner`） | XFCE 桌面、Chrome、可配置技能目录、持久 `/workspace` 与 `/home/ubuntu`、原生运行 Agent CLI；极薄 `turn-runner`（~150 行）只做带认证的进程组启停与流式输出转发 | 存放任何真实凭证、`auth.json`、免密 `sudo`、把业务技能硬编码进镜像、实现臃肿的 CDP/X11 工具模拟层 |
 | **4. `ACP Worker`（可选插件池）** | 按 Google 账号隔离的独立容器池（Phase 2） | 专供闭源私有协议引擎（`Antigravity / agy` 订阅），按账号分目录隔离，经认证通道操作朋友云电脑 | 挂载宿主机目录/Windows 盘、暴露给朋友云电脑 |
@@ -34,7 +34,7 @@ internal/
   fsroot/                # 唯一工作区文件安全访问层（基于 Go 1.26 os.OpenRoot）
   policy/                # 唯一服务端视图投影层（ProductPolicy 过滤 REST / WS / 历史 / 错误）
   auth/                  # 用户注册/登录/会话鉴权
-  store/                 # 控制面 SQLite（zeno.db）
+  store/                 # 控制面 SQLite（yumibot.db）
   sandbox/               # Docker 容器生命周期、独立网络、资源限制、两级休眠、turn-runner 客户端
   engine/                # 极薄引擎适配：定义各 CLI 启动参数 + 解析 stdout 流为标准 TurnEvent
   control/               # 核心编排：Turn 状态机、delegate_task 鉴权、跨引擎/换号上下文交接
@@ -159,16 +159,16 @@ sequenceDiagram
 3. 发起上游调用：
    - 遇 `429` / 窗口配额耗尽：解析 `Retry-After`、将该号置冷却、落一条失败 `Attempt`，**自动切下一个健康订阅号重试**；
    - 订阅池全部不可用：**无缝切入 API 池兜底**（标记 `usage_source = provider_exact`）；
-   - 若切号导致原厂 session 失效：控制面标记旧 `provider_thread_id` 失效，从 `zeno.db` 权威历史构建增量 `<context_handoff>` 重新续上。
+   - 若切号导致原厂 session 失效：控制面标记旧 `provider_thread_id` 失效，从 `yumibot.db` 权威历史构建增量 `<context_handoff>` 重新续上。
 
 ### 3.4 业务流 D：安全附件上传、实时接管桌面与两级休眠
 
-- **附件上传**：上传 → 经 `fsroot.OpenWorkspaceRoot` 校验类型/大小、安全权限写盘 → `zeno.db` 记下 `attachment_id` 与 `(user_id, thread_id)` 归属 → 发消息仅传 `attachment_id`，由控制面校验后将容器内路径喂给 Agent。
+- **附件上传**：上传 → 经 `fsroot.OpenWorkspaceRoot` 校验类型/大小、安全权限写盘 → `yumibot.db` 记下 `attachment_id` 与 `(user_id, thread_id)` 归属 → 发消息仅传 `attachment_id`，由控制面校验后将容器内路径喂给 Agent。
 - **桌面接管 & 休眠**：任何活跃 `Turn` 或活跃 noVNC 连接均持有沙箱活动计数；计数归零后先 `docker pause`（几十毫秒恢复），超时或超热池上限再 `docker stop`（释放 100% 内存、保留 `/workspace` 与 `/home/ubuntu`）。
 
 ### 3.5 业务流 E：同会话切引擎 & 可选 `ACP Worker`（Antigravity）
 
-- 同一会话内切换引擎时，控制面从 `zeno.db` 读取目标引擎上次同步点之后的增量历史组装 `<context_handoff>`，目标引擎共享同一 `/workspace` 继续工作。
+- 同一会话内切换引擎时，控制面从 `yumibot.db` 读取目标引擎上次同步点之后的增量历史组装 `<context_handoff>`，目标引擎共享同一 `/workspace` 继续工作。
 - 命中 `Antigravity` 订阅（Phase 2）时，控制面通过同一个 `Engine` 接口调度独立的 `ACP Worker` 容器池（按 Google 账号隔离，经认证通道操作朋友云电脑），上层业务与前端零感知。
 
 ---
@@ -195,7 +195,7 @@ sequenceDiagram
 | **轨道 B：独立账号池网关（全新）** | **`W1-B1`** 网关存储与 SSRF 防护 | 新建 `internal/gateway/store/`（`gateway.db` + 凭证加密）与 `internal/gateway/netguard/`（上游白名单、`DialContext` 解析后 IP 校验、`noRedirect`、请求体上限） | `internal/gateway/store/`、`internal/gateway/netguard/` | `proxy-policy`、`credential-hygiene` |
 | | **`W1-B2`** 账号池、串行 OAuth 与账本 | 新建 `internal/gateway/oauth/`（单号互斥 refresh + 原子落盘）、`internal/gateway/pool/`（订阅优先 → 429/窗口冷却换号 → API 兜底）、`internal/gateway/ledger/`（票据校验、树级联撤销、原子预留结算、异常高频熔断） | `internal/gateway/oauth/`、`internal/gateway/pool/`、`internal/gateway/ledger/` | `pool-and-quota`、`credential-hygiene` |
 | | **`W1-B3`** 多协议代理与 `cmd/gatewayd` | 新建 `internal/gateway/proxy/`（干净实现 C1 内部控制口与 C3 多协议转发：Anthropic / OpenAI Responses & Chat / xAI / Gemini）与 `cmd/gatewayd/` | `internal/gateway/proxy/`、`cmd/gatewayd/` | `proxy-policy`、`pool-and-quota` |
-| **轨道 C：控制面存储与策略投影** | **`W1-C1`** 控制面数据层 | 全新整理 `internal/store/`（`zeno.db`：`users`、`sandboxes`、`threads`、`turns` 树、`messages`、`attachments` 归属、`thread_engine_sessions`、`product_policy`）与 `internal/auth/` | `internal/store/`、`internal/auth/` | `delegation-attribution` |
+| **轨道 C：控制面存储与策略投影** | **`W1-C1`** 控制面数据层 | 全新整理 `internal/store/`（`yumibot.db`：`users`、`sandboxes`、`threads`、`turns` 树、`messages`、`attachments` 归属、`thread_engine_sessions`、`product_policy`）与 `internal/auth/` | `internal/store/`、`internal/auth/` | `delegation-attribution` |
 | | **`W1-C2`** 唯一策略投影层 | 新建 `internal/policy/`：3 开关校验与唯一 `Project(...)`，覆盖全部 8 种组合的 REST / WS / 历史 / 错误脱敏 | `internal/policy/` | `policy-enforcement` |
 | **轨道 D：引擎流解析与核心编排** | **`W1-D1`** 极薄容器内引擎适配 | 全新编写 `internal/engine/`：只做两件事——为 `claude` / `codex` / `grok` / Gemini API 构造容器内启动参数（`GATEWAY_URL + turn_lease`），以及把 C2 字节流解析成标准 `TurnEvent`（零宿主 `exec`、零黑名单、零凭证逻辑） | `internal/engine/` | `arch-boundaries`、`runtime-isolation` |
 | | **`W1-D2`** 编排核心与 `delegate_task` | 新建 `internal/control/`：`Turn` 状态机、C1 票据申请/级联撤销、C4 `delegate_task` 鉴权与归属强继承、跨引擎/换号 `<context_handoff>` | `internal/control/` | `delegation-attribution` |

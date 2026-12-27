@@ -12,12 +12,12 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/store"
 	"golang.org/x/crypto/bcrypt"
 )
 
 const (
-	cookieName = "zeno_session"
+	cookieName = "yumibot_session"
 	lifetime   = 30 * 24 * time.Hour
 )
 

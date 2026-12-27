@@ -1,4 +1,4 @@
-module github.com/jiwei/agent-sandbox
+module github.com/jiwei-dot/yumibot
 
 go 1.26.0
 

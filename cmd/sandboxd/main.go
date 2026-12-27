@@ -16,12 +16,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/engine"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
-	"github.com/jiwei/agent-sandbox/internal/sandbox"
-	"github.com/jiwei/agent-sandbox/internal/server"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/sandbox"
+	"github.com/jiwei-dot/yumibot/internal/server"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 func main() {
@@ -69,7 +69,7 @@ func run(ctx context.Context) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	db, err := store.Open(filepath.Join(dir, "zeno.db"))
+	db, err := store.Open(filepath.Join(dir, "yumibot.db"))
 	if err != nil {
 		return err
 	}

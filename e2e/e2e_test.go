@@ -22,18 +22,18 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/engine"
-	"github.com/jiwei/agent-sandbox/internal/gateway/ledger"
-	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
-	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
-	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
-	"github.com/jiwei/agent-sandbox/internal/gateway/proxy"
-	gwstore "github.com/jiwei/agent-sandbox/internal/gateway/store"
-	"github.com/jiwei/agent-sandbox/internal/sandbox"
-	"github.com/jiwei/agent-sandbox/internal/server"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/gateway/ledger"
+	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
+	"github.com/jiwei-dot/yumibot/internal/gateway/oauth"
+	"github.com/jiwei-dot/yumibot/internal/gateway/pool"
+	"github.com/jiwei-dot/yumibot/internal/gateway/proxy"
+	gwstore "github.com/jiwei-dot/yumibot/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/sandbox"
+	"github.com/jiwei-dot/yumibot/internal/server"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 const (
@@ -460,7 +460,7 @@ func salesReport(t *testing.T, explicit bool) {
 	c1, c3 := gateway(t)
 	gw := control.NewGatewayClient(c1, secret)
 	data := t.TempDir()
-	db, err := store.Open(filepath.Join(data, "zeno.db"))
+	db, err := store.Open(filepath.Join(data, "yumibot.db"))
 	check(t, err)
 	t.Cleanup(func() { db.Close() })
 	manager := sandbox.NewManager(sandbox.Config{DataDir: data, DockerBin: stoppedDocker{}})

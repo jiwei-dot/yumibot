@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/store"
 	"golang.org/x/crypto/bcrypt"
 )
 

@@ -61,7 +61,7 @@ YumiBot 是面向小团队的自托管 AI 云电脑。每位用户有独立的 L
 
 | 组件 | 职责与边界 |
 | --- | --- |
-| `sandboxd` | 托管构建好的 Web UI、REST、WebSocket 和 noVNC，管理会话、权限、短期票据和桌面。独占 `/srv/yumibot/data/zeno.db`。使用主机网络连接只绑定主机回环的动态 C2 与 VNC 端口。 |
+| `sandboxd` | 托管构建好的 Web UI、REST、WebSocket 和 noVNC，管理会话、权限、短期票据和桌面。独占 `/srv/yumibot/data/yumibot.db`。使用主机网络连接只绑定主机回环的动态 C2 与 VNC 端口。 |
 | `gatewayd` | 独占 `gateway-db` 卷里的 `gateway.db`，负责账号凭证加密、OAuth、账号轮换、限额与用量。独立网桥允许访问上游 HTTPS。C1 只监听网关容器内的 `127.0.0.1:9091`，由 `control-socket` 在同一网络命名空间转接到私有 Unix socket。 |
 | 用户桌面 | 每人单独的 Docker 网络、XFCE、Chrome 和 `turn-runner`。五种引擎通过各自的适配器使用短期票据访问 C3（网桥端口 9090）。协作开启后，持有对应票据的任务可以访问 C4（网桥端口 8091）的 `delegate_task`。 |
 
