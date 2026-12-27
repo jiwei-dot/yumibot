@@ -239,7 +239,8 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	}
 	must(t, s.CreateTurn(ctx, child, "private"))
 	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning, ProviderThreadID: "session"}))
-	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "c", Sequence: 1, Kind: contract.EventAnswer, Text: "private", ProviderThreadID: "other"}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "c", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "c", Sequence: 2, Kind: contract.EventAnswer, Text: "private", ProviderThreadID: "other"}))
 	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 2, Kind: contract.EventAnswer, Text: "world"}))
 	f := &contract.AttachmentRef{ID: "f", UserID: a.ID, ThreadID: th.ID, Name: "file"}
 	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 3, Kind: contract.EventFile, File: f}))
@@ -259,6 +260,20 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	}
 	if _, err = s.Event(ctx, b.ID, th.ID, "r", 1); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
+	}
+	if _, err = s.Event(ctx, b.ID, th.ID, "c", 1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id   string
+		seq  int64
+		want string
+	}{{"r", 1, ""}, {"c", 1, "private"}, {"c", 2, ""}} {
+		in, err := s.Event(ctx, a.ID, th.ID, tc.id, tc.seq)
+		must(t, err)
+		if in.Prompt != tc.want {
+			t.Fatalf("turn %s sequence %d got prompt %q, want %q", tc.id, tc.seq, in.Prompt, tc.want)
+		}
 	}
 	next := root
 	next.ID, next.RootTurnID = "next", "next"
@@ -434,10 +449,13 @@ func TestUpgradeWorkAndReplay(t *testing.T) {
 	u := user(t, s, "alice")
 	th, err := s.CreateThread(ctx, u.ID, "legacy")
 	must(t, err)
-	root := contract.Turn{ID: "root", RootTurnID: "root", UserID: u.ID, ThreadID: th.ID, Status: contract.TurnRunning}
+	root := contract.Turn{ID: "root", RootTurnID: "root", UserID: u.ID, ThreadID: th.ID, Status: contract.TurnRunning,
+		Engine: contract.EngineCodex, Model: "gpt-5.4", Effort: "high", CreatedAt: time.Now().UTC()}
 	must(t, s.CreateTurn(ctx, root, "question"))
 	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: root.ID, Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning, ProviderThreadID: "session"}))
-	_, err = s.db.Exec("ALTER TABLE turn_events DROP COLUMN work_json")
+	_, err = s.db.Exec(`ALTER TABLE turn_events DROP COLUMN work_json;
+		ALTER TABLE turns DROP COLUMN title;
+		ALTER TABLE turns DROP COLUMN role;`)
 	must(t, err)
 	must(t, s.Close())
 
@@ -445,6 +463,7 @@ func TestUpgradeWorkAndReplay(t *testing.T) {
 	must(t, err)
 	child := root
 	child.ID, child.ParentTurnID, child.CreatedAt = "child", root.ID, time.Now().UTC()
+	child.Title, child.Role = "Check changes", "reviewer"
 	must(t, s.CreateTurn(ctx, child, "private"))
 	event := contract.TurnEvent{TurnID: child.ID, Sequence: 1, Time: child.CreatedAt.Add(123 * time.Millisecond), Kind: contract.EventDetail,
 		Work: &contract.WorkDetail{ID: "one", Kind: "file", Phase: "succeeded", Name: "Edited", Target: "文档.md"}}
@@ -456,7 +475,7 @@ func TestUpgradeWorkAndReplay(t *testing.T) {
 	defer s.Close()
 	rows, err := s.Turns(ctx, u.ID, th.ID)
 	must(t, err)
-	if len(rows) != 2 || len(rows[0].Events) != 1 || rows[0].Events[0].Work != nil || rows[0].Events[0].ProviderThreadID != "session" {
+	if len(rows) != 2 || rows[0].Turn != root || len(rows[0].Events) != 1 || rows[0].Events[0].Work != nil || rows[0].Events[0].ProviderThreadID != "session" {
 		t.Fatal(rows)
 	}
 	live, err := s.Event(ctx, u.ID, th.ID, child.ID, event.Sequence)

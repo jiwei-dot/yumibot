@@ -165,6 +165,18 @@ func (o *Orchestrator) validateChildLaunch(ctx context.Context, t *task) error {
 	return nil
 }
 
+func delegationLabel(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	for i := range s {
+		if maxRunes == 0 {
+			s = strings.TrimSpace(s[:i])
+			break
+		}
+		maxRunes--
+	}
+	return strings.Clone(s)
+}
+
 func (o *Orchestrator) delegate(ctx context.Context, parent *task, req contract.DelegateRequest) (contract.DelegateResult, error) {
 	prompt := cmp.Or(req.Task, req.Prompt)
 	if strings.TrimSpace(prompt) == "" || (req.Task != "" && req.Prompt != "" && req.Task != req.Prompt) ||
@@ -176,9 +188,20 @@ func (o *Orchestrator) delegate(ctx context.Context, parent *task, req contract.
 	if err != nil {
 		return contract.DelegateResult{}, err
 	}
+	// An opaque lease echo is only identifiable here. Remove it before
+	// storing labels or handing the task to the child engine.
+	parent.tree.mu.Lock()
+	token := parent.leaseToken
+	parent.tree.mu.Unlock()
+	if token != "" {
+		prompt = strings.ReplaceAll(prompt, token, "[redacted]")
+		req.Title = strings.ReplaceAll(req.Title, token, "[redacted]")
+		req.Role = strings.ReplaceAll(req.Role, token, "[redacted]")
+	}
 	p := parent.turn
-	child := &task{parent: parent, tree: parent.tree, depth: parent.depth + 1, title: req.Title, role: req.Role, runner: parent.runner, turn: contract.Turn{
+	child := &task{parent: parent, tree: parent.tree, depth: parent.depth + 1, runner: parent.runner, turn: contract.Turn{
 		ID: uuid.NewString(), ParentTurnID: p.ID, RootTurnID: p.RootTurnID,
+		Title: delegationLabel(req.Title, 120), Role: delegationLabel(req.Role, 40),
 		UserID: p.UserID, SandboxID: p.SandboxID, ThreadID: p.ThreadID, RequestedMode: mode, Effort: req.Effort,
 	}}
 	if err := o.start(ctx, child, turnPrompt{display: prompt, engine: prompt}); err != nil {
@@ -203,7 +226,7 @@ func (o *Orchestrator) taskStatus(ctx context.Context, parent *task, req contrac
 	if err != nil {
 		return contract.TaskStatusResult{}, err
 	}
-	out := contract.TaskStatusResult{TaskID: t.turn.ID, Status: contract.TurnRunning, Engine: t.turn.Engine, Title: t.title, Role: t.role}
+	out := contract.TaskStatusResult{TaskID: t.turn.ID, Status: contract.TurnRunning, Engine: t.turn.Engine, Title: t.turn.Title, Role: t.turn.Role}
 	// A previously selected model can have become restricted since launch.
 	if t.turn.Model != "" && o.cfg.Policy().AllowModelSelection {
 		if _, err := o.childSelection(ctx, t.turn.Engine, t.turn.Model, t.turn.Effort); err == nil {

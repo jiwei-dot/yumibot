@@ -12,15 +12,20 @@ interface Props {
   turn: Turn
   details: boolean
   subagents?: Turn[]
+  onSelectSubagent: (turnId: string) => void
+  inspecting?: boolean
 }
 
-export const AssistantTurn = memo(function AssistantTurn({ threadId, turn, details, subagents }: Props) {
+export const AssistantTurn = memo(function AssistantTurn({
+  threadId, turn, details, subagents, onSelectSubagent, inspecting,
+}: Props) {
   const view = deriveTurnView(turn, details, subagents)
   const { answer, files, error, live } = view
   return (
     <article className="group space-y-3">
-      {turn.prompt && <p className="mb-4 ml-auto w-fit max-w-[85%] rounded-xl bg-muted px-3.5 py-2.5 text-[13px] whitespace-pre-wrap wrap-anywhere">{turn.prompt}</p>}
-      <AgentTrace view={view} details={details} />
+      {turn.prompt && <p className="mb-4 ml-auto max-h-72 w-fit max-w-[85%] overflow-y-auto rounded-xl bg-muted px-3.5 py-2.5 text-[13px] whitespace-pre-wrap wrap-anywhere">{turn.prompt}</p>}
+      <AgentTrace view={view} details={details} events={turn.events}
+        onSelectSubagent={onSelectSubagent} inspecting={inspecting} />
       {answer && <Suspense fallback={<p className="whitespace-pre-wrap wrap-anywhere">{answer}</p>}>
         <MarkdownAnswer text={answer} live={live} />
       </Suspense>}

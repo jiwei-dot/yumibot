@@ -66,6 +66,7 @@ type PolicyProjector interface {
 
 type ProjectionInput struct {
 	Turn   *Turn
+	Prompt string // Stored display prompt only, without engine input or handoff.
 	Events []TurnEvent
 	Err    error
 }
@@ -75,6 +76,9 @@ type ProjectedResponse struct {
 	ParentTurnID string           `json:"parent_turn_id,omitempty"`
 	CreatedAt    time.Time        `json:"created_at,omitempty,omitzero"`
 	Status       TurnStatus       `json:"status,omitempty"`
+	Prompt       string           `json:"prompt,omitempty"`
+	Title        string           `json:"title,omitempty"`
+	Role         string           `json:"role,omitempty"`
 	Engine       EngineKind       `json:"engine,omitempty"`
 	Model        string           `json:"model,omitempty"`
 	Effort       string           `json:"effort,omitempty"`

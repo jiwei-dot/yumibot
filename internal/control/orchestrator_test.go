@@ -389,6 +389,61 @@ func TestDelegationAttribution(t *testing.T) {
 	}
 }
 
+func TestDelegationMetadata(t *testing.T) {
+	for _, details := range []bool{false, true} {
+		t.Run(fmt.Sprintf("details=%t", details), func(t *testing.T) {
+			f := setupCatalog()
+			f.o.cfg.Policy = func() contract.ProductPolicy {
+				return contract.ProductPolicy{AllowMultiAgent: true, AllowModelSelection: true, ShowExecutionDetails: details}
+			}
+			root := f.root(t)
+			defer f.o.CancelTurn("owner", root.spec.TurnID)
+			title, role := strings.Repeat("审", 120), strings.Repeat("查", 40)
+			req := contract.DelegateRequest{
+				Task: "review " + root.token() + " and " + root.token(), Mode: contract.DelegateModeAsync,
+				Title: "  " + title + "稿 ", Role: "\t" + role + "员 ",
+				Engine: contract.EngineAntigravity, Model: "gemini-4-neon", Effort: "high",
+			}
+			child, err := f.o.Delegate(t.Context(), root.token(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := f.o.TaskStatus(t.Context(), root.token(), contract.TaskStatusRequest{TaskID: child.TaskID})
+			if err != nil || status.Title != title || status.Role != role {
+				t.Fatal(status, err)
+			}
+			run := receive(t, f.r.started)
+			run.output <- "reviewed"
+			if _, err := f.o.WaitTasks(t.Context(), root.token(), contract.WaitTasksRequest{TaskIDs: []string{child.TaskID}}); err != nil {
+				t.Fatal(err)
+			}
+			f.s.mu.Lock()
+			defer f.s.mu.Unlock()
+			turn := f.s.turns[child.TaskID]
+			const want = "review [redacted] and [redacted]"
+			if f.s.prompts[child.TaskID] != want || run.spec.Stdin != want {
+				t.Fatal("parent lease was not scrubbed before persistence and launch")
+			}
+			if turn.Title != title || turn.Role != role || turn.Engine != req.Engine || turn.Model != req.Model || turn.Effort != req.Effort {
+				t.Fatal(turn)
+			}
+			seen := 0
+			for _, out := range f.s.updates {
+				if out.TurnID != child.TaskID {
+					continue
+				}
+				if !details || out.Title != title || out.Role != role || out.Engine != req.Engine || out.Model != req.Model || out.Effort != req.Effort {
+					t.Fatal(out)
+				}
+				seen++
+			}
+			if details && (seen == 0 || seen != len(f.s.events[child.TaskID])) {
+				t.Fatalf("got %d updates for %d child events", seen, len(f.s.events[child.TaskID]))
+			}
+		})
+	}
+}
+
 func TestWaitModeAndSubtreeOwnership(t *testing.T) {
 	f := setup(true)
 	root := f.root(t)

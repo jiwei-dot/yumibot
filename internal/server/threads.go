@@ -46,11 +46,6 @@ func (s *Server) deleteThread(w http.ResponseWriter, r *http.Request, u store.Us
 	return nil
 }
 
-type projectedTurn struct {
-	contract.ProjectedResponse
-	Prompt string `json:"prompt,omitempty"`
-}
-
 func (s *Server) thread(w http.ResponseWriter, r *http.Request, u store.User) error {
 	ctx := r.Context()
 	th, err := s.db.Thread(ctx, u.ID, r.PathValue("id"))
@@ -62,17 +57,13 @@ func (s *Server) thread(w http.ResponseWriter, r *http.Request, u store.User) er
 		return err
 	}
 	p := s.currentPolicy()
-	out := make([]projectedTurn, 0, len(rows))
+	out := make([]contract.ProjectedResponse, 0, len(rows))
 	for _, t := range rows {
-		projected := policy.Project(p, contract.ProjectionInput{Turn: &t.Turn, Events: t.Events})
+		projected := policy.Project(p, contract.ProjectionInput{Turn: &t.Turn, Prompt: t.Prompt, Events: t.Events})
 		if projected.TurnID == "" {
 			continue
 		}
-		view := projectedTurn{ProjectedResponse: projected}
-		if t.ParentTurnID == "" {
-			view.Prompt = t.Prompt
-		}
-		out = append(out, view)
+		out = append(out, projected)
 	}
 	reply(w, 200, object{"thread": th, "turns": out})
 	return nil

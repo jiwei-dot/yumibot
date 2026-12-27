@@ -67,7 +67,7 @@ export function projectTurn(turn: Turn, details: boolean): Turn {
   return {
     turn_id, status, events,
     ...(turn.created_at && { created_at: turn.created_at }),
-    ...(turn.prompt && { prompt: turn.prompt }),
+    ...(!turn.parent_turn_id && turn.prompt && { prompt: turn.prompt }),
     ...(error && { error }),
   }
 }
@@ -82,19 +82,16 @@ export function applyUpdate(turns: Turn[], update: ProjectedResponse) {
 
 export function groupTurns(turns: Turn[]) {
   const byId = new Map(turns.map(turn => [turn.turn_id, turn]))
-  const children = new Map<string, Turn[]>()
+  const childrenByParentId = new Map<string, Turn[]>()
+  const roots: Turn[] = []
   for (const turn of turns) {
-    if (!turn.parent_turn_id) continue
-    let parent = byId.get(turn.parent_turn_id)
-    const visited = new Set([turn.turn_id])
-    while (parent?.parent_turn_id && !visited.has(parent.turn_id)) {
-      visited.add(parent.turn_id)
-      parent = byId.get(parent.parent_turn_id)
+    const parentId = turn.parent_turn_id
+    if (!parentId) roots.push(turn)
+    else if (parentId !== turn.turn_id && byId.has(parentId)) {
+      const siblings = childrenByParentId.get(parentId) ?? []
+      siblings.push(turn)
+      childrenByParentId.set(parentId, siblings)
     }
-    if (!parent || parent.parent_turn_id) continue
-    const group = children.get(parent.turn_id) ?? []
-    group.push(turn)
-    children.set(parent.turn_id, group)
   }
-  return turns.filter(turn => !turn.parent_turn_id).map(turn => ({ turn, subagents: children.get(turn.turn_id) }))
+  return { roots, byId, childrenByParentId }
 }
