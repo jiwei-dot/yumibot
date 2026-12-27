@@ -55,7 +55,7 @@ func expect(conn net.Conn, want string) error {
 	return nil
 }
 
-// x11vnc uses RFB 3.8 security type 2. Only the host handles its challenge
+// Xtigervnc uses RFB 3.8 security type 2. Only the host handles its challenge
 // and per-desktop password. Never forward either to a browser.
 func authenticateVNC(conn net.Conn, password string) error {
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {

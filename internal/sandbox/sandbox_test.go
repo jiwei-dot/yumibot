@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -137,6 +139,97 @@ func setup(t *testing.T, cfg Config) (*Manager, *fakeDocker) {
 		cfg.DataDir = t.TempDir()
 	}
 	return NewManager(cfg), f
+}
+
+func TestTigerVNCStartup(t *testing.T) {
+	read := func(name string) string {
+		t.Helper()
+		src, err := os.ReadFile(filepath.Join("..", "..", "docker", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.ReplaceAll(string(src), "\\\n", " ")
+	}
+	image, entry := read("Dockerfile.sandbox"), read("entrypoint.sh")
+	for _, pkg := range []string{"tigervnc-standalone-server", "tigervnc-tools", "x11-utils", "xfce4"} {
+		if !slices.Contains(strings.Fields(image), pkg) {
+			t.Errorf("missing package %s", pkg)
+		}
+	}
+	if !strings.Contains(image, "\nUSER ubuntu\n") || strings.Contains(image, "VNC_PASSWORD") {
+		t.Error("sandbox must run as ubuntu with a runtime-only VNC password")
+	}
+	for _, old := range []string{"xvfb", "x11vnc"} {
+		if strings.Contains(strings.ToLower(image+entry), old) {
+			t.Errorf("unexpected legacy server %s", old)
+		}
+	}
+
+	// Keep the password on stdin and out of all desktop process environments.
+	for _, step := range []string{
+		`: "${VNC_PASSWORD:?VNC_PASSWORD required}"`,
+		"export -n RUNNER_TOKEN VNC_PASSWORD", "umask 077", "XDG_RUNTIME_DIR=$(mktemp -d)",
+		`passwd_file="$XDG_RUNTIME_DIR/passwd"`,
+		`printf '%s\n' "$VNC_PASSWORD" | tigervncpasswd -f > "$passwd_file"`,
+		"unset VNC_PASSWORD", `chmod 0600 "$passwd_file"`,
+	} {
+		before, after, found := strings.Cut(entry, step+"\n")
+		if !found {
+			t.Fatalf("missing or misplaced startup step %q", step)
+		}
+		if strings.Contains(before, "VNC_PASSWORD") {
+			t.Fatalf("unexpected password reference before %q", step)
+		}
+		entry = after
+	}
+	if strings.Contains(entry, "VNC_PASSWORD") {
+		t.Fatal("VNC password referenced after setup")
+	}
+	server, _, found := strings.Cut(strings.TrimSpace(entry), "\n")
+	if !found || !strings.HasPrefix(server, `Xtigervnc "$DISPLAY" `) || !strings.HasSuffix(server, " &") {
+		t.Fatal("expected Xtigervnc to start in the background")
+	}
+	for _, flag := range []string{
+		"-geometry 1600x900", "-depth 24", "-nolisten tcp", "-noreset", "-rfbport 5900",
+		"-localhost=0", "-SecurityTypes VncAuth", `-PasswordFile "$passwd_file"`,
+		"-AlwaysShared=1", "-AcceptSetDesktopSize=1",
+	} {
+		if !strings.Contains(server, " "+flag+" ") {
+			t.Errorf("missing Xtigervnc option %q", flag)
+		}
+	}
+}
+
+func TestTigerVNCResize(t *testing.T) {
+	// TigerVNC offers only VncAuth. The browser must see only the local
+	// no-auth handshake, with ClientInit as the first byte sent upstream.
+	desktop, host := authenticateDesktop(t, "\x01\x02")
+	browser := connectBrowser(t, host)
+	if err := expect(desktop, "\x01"); err != nil {
+		t.Fatal("missing ClientInit")
+	}
+	pass := func(from, to net.Conn, name, data string) {
+		t.Helper()
+		if _, err := io.WriteString(from, data); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := expect(to, data); err != nil {
+			t.Fatalf("%s did not pass through unchanged", name)
+		}
+	}
+	const (
+		initial     = "\x06\x40\x03\x84" // 1600x900
+		resized     = "\x07\x80\x04\x38" // 1920x1080
+		extended    = "\xff\xff\xfe\xcc" // ExtendedDesktopSize (-308)
+		zero        = "\x00\x00\x00\x00"
+		pixelFormat = "\x20\x18\x00\x01\x00\xff\x00\xff\x00\xff\x10\x08" + zero
+		screen      = "\x00\x00\x00\x01" + zero + resized + zero // ID, origin, size, flags
+	)
+	pass(desktop, browser, "ServerInit", initial+pixelFormat+"\x00\x00\x00\x03VNC")
+	pass(browser, desktop, "SetEncodings", "\x02\x00\x00\x01"+extended)
+	pass(browser, desktop, "SetDesktopSize", "\xfb\x00"+resized+"\x01\x00"+screen)
+	// One rectangle, reason 1 (client request), result 0 (success).
+	pass(desktop, browser, "ExtendedDesktopSize", "\x00\x00\x00\x01\x00\x01\x00\x00"+resized+extended+"\x01\x00\x00\x00"+screen)
 }
 
 func TestRuntimeIsolation(t *testing.T) {
