@@ -2,15 +2,16 @@ import { useEffect, useRef, useState } from "react"
 import { Check, Copy } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { reportError } from "@/lib/utils"
+import { CrossCheckMenu, type CrossCheckProps } from "./CrossCheckMenu"
 
-interface Props {
+interface Props extends CrossCheckProps {
   answer: string
   timestamp?: string
   engine?: string
   model?: string
 }
 
-export function MessageActions({ answer, timestamp, engine, model }: Props) {
+export function MessageActions({ answer, timestamp, engine, model, ...review }: Props) {
   const [copied, setCopied] = useState(false)
   const timer = useRef<number>(undefined)
   useEffect(() => () => window.clearTimeout(timer.current), [])
@@ -29,9 +30,10 @@ export function MessageActions({ answer, timestamp, engine, model }: Props) {
 
   return (
     <footer className="-ml-1 flex items-center gap-2 text-xs text-muted-foreground opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100">
-      <Button variant="ghost" size="icon-xs" aria-label={copied ? "Copied" : "Copy"} onClick={copy}>
+      {answer && <Button variant="ghost" size="icon-xs" aria-label={copied ? "Copied" : "Copy"} onClick={copy}>
         <Icon className="size-3.5" />
-      </Button>
+      </Button>}
+      <CrossCheckMenu {...review} />
       {date && Number.isFinite(date.getTime()) && (
         <time dateTime={timestamp} title={date.toLocaleString()} className="shrink-0 tabular-nums">
           {date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
