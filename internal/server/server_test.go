@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -224,7 +225,11 @@ func contains(t *testing.T, text string, want bool, values ...string) {
 
 func TestAuthAndAdminAccess(t *testing.T) {
 	f := setup(t)
-	for _, p := range []string{"/api/auth/me", "/api/bootstrap", "/api/threads", "/api/events", "/api/sandbox/vnc", "/api/sandbox/download", "/api/sandbox/preview", "/api/admin/users"} {
+	for _, p := range []string{
+		"/api/auth/me", "/api/bootstrap", "/api/threads", "/api/events", "/api/admin/users",
+		"/api/sandbox/vnc", "/api/sandbox/download", "/api/sandbox/preview", "/api/sandbox/media", "/api/sandbox/source",
+		"/api/threads/t/attachments/a/preview", "/api/threads/t/attachments/a/download",
+	} {
 		f.call(t, browser{}, "GET", p, "", 401)
 	}
 	a, b := f.register(t, "admin"), f.register(t, "user")
@@ -384,6 +389,11 @@ func TestThreadOwnershipAndFiles(t *testing.T) {
 		b      browser
 		th, id string
 	}{{a, other, id}, {b, foreign, id}, {a, th, "missing"}, {b, th, id}} {
+		base := "/api/threads/" + tc.th + "/attachments/" + tc.id
+		for _, action := range []string{"/preview", "/download"} {
+			body := f.call(t, tc.b, "GET", base+action, "", 404)
+			contains(t, body, false, ref.Name, ref.WorkspacePath)
+		}
 		f.call(t, tc.b, "POST", "/api/threads/"+tc.th+"/turns", fmt.Sprintf(`{"prompt":"read","attachment_ids":["%s"]}`, tc.id), 404)
 	}
 	if len(f.rt.runs) != 0 {
@@ -885,4 +895,103 @@ func TestGatewayAdminErrors(t *testing.T) {
 		body := f.call(t, a, tc.method, "/api/admin/"+tc.path, tc.body, tc.status)
 		contains(t, body, false, "private", "control-key")
 	}
+}
+
+func TestMediaAndAttachmentRanges(t *testing.T) {
+	f := setup(t)
+	b := f.register(t, "alice")
+	th := f.create(t, b)
+	const data = "\x00\x00\x00\x18ftypisom"
+	check(t, os.WriteFile(filepath.Join(f.rt.dir, "movie.mp4"), []byte(data), 0o600))
+	id := f.uploadFile(t, b, th, "movie.MP4", strings.NewReader(data), 201)
+	base := "/api/threads/" + th + "/attachments/" + id
+	for _, target := range []string{"/api/sandbox/media?path=movie.mp4", base + "/preview?path=ignored.html"} {
+		for _, tc := range []struct {
+			requestRange, responseRange, body string
+			status                            int
+		}{
+			{"bytes=0-3", "bytes 0-3/12", data[:4], 206},
+			{"bytes=-4", "bytes 8-11/12", data[8:], 206},
+			{"bytes=12-", "bytes */12", "", 416},
+		} {
+			req := httptest.NewRequest("GET", target, nil)
+			req.Header.Set("Range", tc.requestRange)
+			req.AddCookie(b.cookie)
+			w := httptest.NewRecorder()
+			f.public.ServeHTTP(w, req)
+			h := w.Result().Header
+			if w.Code != tc.status || h.Get("Content-Range") != tc.responseRange {
+				t.Fatalf("%s range %s: got %d, %v", target, tc.requestRange, w.Code, h)
+			}
+			if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Cache-Control") != "private, no-store" ||
+				h.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+				t.Fatalf("%s: missing security headers: %v", target, h)
+			}
+			if tc.status == 206 && (w.Body.String() != tc.body || h.Get("Content-Type") != "video/mp4") {
+				t.Fatalf("%s: unexpected response: %v, %q", target, h, w.Body)
+			}
+		}
+	}
+	check(t, f.db.RenameAttachment(t.Context(), b.ID, th, id, "Movie clip.mp4"))
+	w := request(t, f.public, b, "GET", base+"/download?path=ignored.html", "", 200)
+	kind, params, err := mime.ParseMediaType(w.Header().Get("Content-Disposition"))
+	check(t, err)
+	if kind != "attachment" || params["filename"] != "Movie clip.mp4" || w.Body.String() != data ||
+		w.Header().Get("Content-Type") != "application/octet-stream" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal(w.Header(), w.Body)
+	}
+
+	ref, err := f.db.Attachment(t.Context(), b.ID, th, id)
+	check(t, err)
+	file := filepath.Join(f.rt.dir, strings.TrimPrefix(ref.WorkspacePath, "/workspace/"))
+	check(t, os.WriteFile(file, []byte("<html>"), 0o600))
+	f.call(t, b, "GET", base+"/preview", "", 415)
+	check(t, os.Remove(file))
+	check(t, os.Symlink("../movie.mp4", file))
+	for _, action := range []string{"/preview", "/download"} {
+		f.call(t, b, "GET", base+action, "", 404)
+	}
+}
+
+func TestWorkspaceAndAttachmentPreviews(t *testing.T) {
+	f := setup(t)
+	b := f.register(t, "alice")
+	th := f.create(t, b)
+	upload := func(name, data string) string {
+		t.Helper()
+		id := f.uploadFile(t, b, th, name, strings.NewReader(data), 201)
+		return "/api/threads/" + th + "/attachments/" + id + "/preview"
+	}
+	for _, tc := range []struct{ name, data, ct string }{
+		{"art.png", "\x89PNG\r\n\x1a\n", "image/png"},
+		{"art.jpg", "\xff\xd8\xff", "image/jpeg"},
+		{"art.jpeg", "\xff\xd8\xff", "image/jpeg"},
+		{"art.gif", "GIF89a", "image/gif"},
+		{"art.webp", "RIFF1234WEBPVP8 ", "image/webp"},
+		{"art.avif", "\x00\x00\x00\x18ftypavif", "image/avif"},
+		{"art.svg", "<svg><script>alert(1)</script></svg>", "image/svg+xml"},
+	} {
+		check(t, os.WriteFile(filepath.Join(f.rt.dir, tc.name), []byte(tc.data), 0o600))
+		for _, target := range []string{"/api/sandbox/preview?path=" + tc.name, upload(tc.name, tc.data)} {
+			w := request(t, f.public, b, "GET", target, "", 200)
+			h := w.Result().Header
+			if w.Body.String() != tc.data || h.Get("Content-Type") != tc.ct || h.Get("X-Content-Type-Options") != "nosniff" ||
+				!strings.HasPrefix(h.Get("Content-Disposition"), "inline;") || !strings.Contains(h.Get("Content-Security-Policy"), "sandbox") {
+				t.Fatalf("%s: unexpected image response: %v", target, h)
+			}
+		}
+	}
+	const html = "<html><script>alert(1)</script></html>"
+	check(t, os.WriteFile(filepath.Join(f.rt.dir, "page.html"), []byte(html), 0o600))
+	w := request(t, f.public, b, "GET", "/api/sandbox/source?path=page.html", "", 200)
+	h := w.Result().Header
+	if w.Body.String() != html || h.Get("Content-Type") != "text/plain; charset=utf-8" ||
+		!strings.HasPrefix(h.Get("Content-Disposition"), "attachment;") || h.Get("X-Content-Type-Options") != "nosniff" ||
+		h.Get("Cache-Control") != "private, no-store" {
+		t.Fatal(h, w.Body)
+	}
+	f.call(t, b, "GET", upload("page.html", html), "", 415)
+	f.call(t, b, "GET", upload("spoof.png", html), "", 415)
+	f.call(t, b, "GET", "/api/sandbox/source?path=../page.html", "", 404)
+	f.call(t, b, "GET", "/api/sandbox/media?path=../movie.mp4", "", 404)
 }

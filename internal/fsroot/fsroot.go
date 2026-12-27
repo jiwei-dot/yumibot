@@ -175,29 +175,45 @@ func (r *Root) StatRegular(name string) (fs.FileInfo, error) {
 }
 
 func (r *Root) OpenRead(name string) (io.ReadCloser, error) {
-	dir, err := r.parent(name)
+	f, _, err := r.openRegular(name)
 	if err != nil {
 		return nil, err
+	}
+	return f, nil
+}
+
+// openRegular returns the verified descriptor and its own metadata so streaming
+// callers can validate and serve the same file even if the path is replaced.
+func (r *Root) openRegular(name string) (*os.File, fs.FileInfo, error) {
+	dir, err := r.parent(name)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer dir.Close()
 	base := path.Base(name)
 	want, err := statRegular(dir, base)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	f, err := openAt(dir, base, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if got, err := f.Stat(); err != nil || !got.Mode().IsRegular() || !os.SameFile(want, got) {
+	got, err := f.Stat()
+	if err != nil || !got.Mode().IsRegular() || !os.SameFile(want, got) {
 		f.Close()
-		return nil, fs.ErrInvalid
+		return nil, nil, fs.ErrInvalid
 	}
-	return f, nil
+	return f, got, nil
 }
 
 // SafeDownload serves regular files as opaque attachments without exposing host paths.
 func SafeDownload(w http.ResponseWriter, root contract.WorkspaceRoot, relPath string) {
+	SafeDownloadAs(w, root, relPath, path.Base(relPath))
+}
+
+// SafeDownloadAs uses the display name only for the attachment header.
+func SafeDownloadAs(w http.ResponseWriter, root contract.WorkspaceRoot, relPath, name string) {
 	info, err := root.StatRegular(relPath)
 	if err != nil || !info.Mode().IsRegular() {
 		http.Error(w, "file not found", http.StatusNotFound)
@@ -211,7 +227,11 @@ func SafeDownload(w http.ResponseWriter, root contract.WorkspaceRoot, relPath st
 	defer f.Close()
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(relPath)}))
+	name = path.Base(strings.ReplaceAll(name, "\\", "/"))
+	if name == "." || name == ".." || name == "/" {
+		name = path.Base(relPath)
+	}
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	io.Copy(w, f)
 }
 
