@@ -20,7 +20,7 @@ func TestOAuthDiagnosticProjection(t *testing.T) {
 	defer log.SetOutput(previous)
 	f := setup(t)
 	admin := f.register(t, "admin")
-	for _, code := range []string{"flow_not_found", "flow_expired", "callback_invalid", "callback_mismatch", "oauth_denied", "network_unreachable", "missing_client_secret", "invalid_grant", "invalid_client", "provider_rejected", "upstream_blocked", "private-unknown"} {
+	for _, code := range []string{"flow_not_found", "flow_expired", "callback_invalid", "callback_mismatch", "oauth_denied", "network_unreachable", "missing_client_secret", "invalid_grant", "invalid_client", "provider_rejected", "upstream_blocked", "antigravity_unavailable", "private-unknown"} {
 		t.Run(code, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Set-Cookie", "private-access")
@@ -44,5 +44,28 @@ func TestOAuthDiagnosticProjection(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHostedCodeAndSlotProjection(t *testing.T) {
+	f := setup(t)
+	admin := f.register(t, "admin")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/control/oauth/start":
+			fmt.Fprint(w, `{"flow_id":"flow","callback_kind":"code","mode":"code","authorize_url":"https://accounts.google.com/auth","antigravity_slot":"private-slot"}`)
+		case "/control/accounts/fixture/test":
+			fmt.Fprint(w, `{"ok":true,"status_code":200,"message":"Antigravity slot ready","slot":"private-slot"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	for path, want := range map[string]string{"oauth/start": `"callback_kind":"code"`, "accounts/fixture/test": `"message":"Antigravity slot ready"`} {
+		w := request(t, f.public, admin, "POST", "/api/admin/"+path, `{}`, 200)
+		if !strings.Contains(w.Body.String(), want) || strings.Contains(w.Body.String(), "private-") {
+			t.Fatal("incorrect projection", path)
+		}
 	}
 }

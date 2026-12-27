@@ -44,6 +44,7 @@ const (
 )
 
 type Credential struct {
+	AntigravitySlot  string    `json:"antigravity_slot,omitempty"`
 	ClientSecret     string    `json:"client_secret,omitempty"`
 	ChatGPTAccountID string    `json:"chatgpt_account_id,omitempty"`
 	TokenURL         string    `json:"token_url,omitempty"`
@@ -114,13 +115,20 @@ func (s *Store) seal(a Account, c Credential) ([]byte, error) {
 	if strings.ContainsAny(c.APIKey+c.AccessToken+c.RefreshToken+c.ClientSecret+c.ChatGPTAccountID, "\r\n\x00") {
 		return nil, ErrInvalid
 	}
+	if a.Engine == contract.EngineAntigravity {
+		if a.Auth != contract.AuthOAuthSubscription || c != (Credential{AntigravitySlot: a.ID}) {
+			return nil, ErrInvalid
+		}
+	} else if c.AntigravitySlot != "" {
+		return nil, ErrInvalid
+	}
 	switch a.Auth {
 	case contract.AuthAPIKey:
 		if c.APIKey == "" || c.AccessToken != "" || c.RefreshToken != "" {
 			return nil, ErrInvalid
 		}
 	case contract.AuthOAuthSubscription:
-		if c.APIKey != "" || c.AccessToken == "" {
+		if c.APIKey != "" || (c.AccessToken == "" && c.AntigravitySlot == "") {
 			return nil, ErrInvalid
 		}
 	default:
@@ -143,7 +151,7 @@ func (s *Store) PutAccount(a Account, c *Credential) error {
 		return ErrInvalid
 	}
 	switch a.Engine {
-	case contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineGemini:
+	case contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineGemini, contract.EngineAntigravity:
 	default:
 		return ErrInvalid
 	}

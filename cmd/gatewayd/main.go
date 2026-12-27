@@ -72,6 +72,7 @@ func run(ctx context.Context) error {
 		providers[kind] = oauth.TokenEndpoint{Guard: login, Engine: kind, Endpoint: endpoint, ClientID: client, ClientSecret: os.Getenv(prefix + "CLIENT_SECRET")}
 	}
 	gateway := proxy.New(db, ledger.New(db), pool.New(db), oauth.New(db, providers), guard)
+	defer gateway.Close()
 	servers := []*http.Server{
 		{Addr: control, Handler: gateway.Control(secret), WriteTimeout: 30 * time.Second},
 		{Addr: env("GATEWAY_PROXY_ADDR", "127.0.0.1:9090"), Handler: gateway},

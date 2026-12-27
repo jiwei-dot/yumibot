@@ -45,7 +45,10 @@ func TestProviderDefaultsAndExpiry(t *testing.T) {
 	g := netguard.New()
 	m := NewFlowManager(flowDB(t), g)
 	for _, kind := range []contract.EngineKind{contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineGemini} {
-		r := StartRequest{Engine: kind, PoolID: "p"}
+		r := StartRequest{Engine: kind, PoolID: "p", Mode: "pkce"}
+		if kind == contract.EngineGemini {
+			r.ClientID, r.ClientSecret = "fixture", "fixture-secret"
+		}
 		a, err := m.Start(t.Context(), r)
 		if err != nil {
 			t.Fatal(kind, err)
@@ -138,7 +141,7 @@ func TestConcurrentRawCodeExchange(t *testing.T) {
 		return 200, `{"access_token":"access","expires_in":3600}`
 	}}
 	m := NewFlowManager(flowDB(t), p)
-	start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: contract.EngineCodex, AuthorizeURL: "https://up.example/authorize", TokenURL: "https://up.example/token"})
+	start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: contract.EngineCodex, Mode: "pkce", AuthorizeURL: "https://up.example/authorize", TokenURL: "https://up.example/token"})
 	if err != nil {
 		t.Fatal(err)
 	}

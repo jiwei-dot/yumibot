@@ -69,7 +69,7 @@ func TestProviderPKCEAndRefresh(t *testing.T) {
 				return 200, `{"access_token":"fake-access","id_token":"e30.` + claims + `.test","refresh_token":"fake-refresh","expires_in":3600}`
 			}}
 			m := NewFlowManager(db, policy)
-			start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: kind})
+			start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: kind, Mode: "pkce"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,8 +165,8 @@ func TestGrokDefaultDeviceGrant(t *testing.T) {
 		return 200, `{"access_token":"fake-access","expires_in":3600}`
 	}}
 	m := NewFlowManager(flowDB(t), p)
-	start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: contract.EngineGrok, Mode: "device"})
-	if err != nil || time.Until(start.ExpiresAt) > 120*time.Second {
+	start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: contract.EngineGrok})
+	if err != nil || start.Mode != "device" || start.CallbackKind != "" || time.Until(start.ExpiresAt) > 120*time.Second {
 		t.Fatal("device start")
 	}
 	if _, err := m.Complete(t.Context(), CompleteRequest{FlowID: start.FlowID}); err != nil || calls != 2 {
@@ -205,7 +205,7 @@ func TestNestedProviderErrorDiagnostics(t *testing.T) {
 				return tc.status, tc.body
 			}}
 			m := NewFlowManager(flowDB(t), p)
-			start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: tc.engine})
+			start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: tc.engine, Mode: "pkce"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -214,5 +214,148 @@ func TestNestedProviderErrorDiagnostics(t *testing.T) {
 				t.Fatalf("got diagnostic %q, want %q", got, tc.wantCode)
 			}
 		})
+	}
+}
+
+func TestCodexDeviceLogin(t *testing.T) {
+	for _, interval := range []string{`"5"`, "5"} {
+		t.Run(interval, func(t *testing.T) {
+			db := flowDB(t)
+			calls := 0
+			const client = "app_EMoamEEZ73f0CkXaXp7hrann"
+			p := flowPolicy{netguard.New("auth.openai.com"), func(r *http.Request) (int, string) {
+				calls++
+				if r.Method != "POST" || r.URL.Host != "auth.openai.com" {
+					t.Fatal("unexpected device endpoint")
+				}
+				if calls == 5 {
+					if r.URL.Path != "/oauth/token" || r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" || r.ParseForm() != nil ||
+						len(r.PostForm) != 5 || r.PostForm.Get("client_id") != client || r.PostForm.Get("grant_type") != "authorization_code" ||
+						r.PostForm.Get("code") != "fixture-code" || r.PostForm.Get("code_verifier") != "fixture-verifier" ||
+						r.PostForm.Get("redirect_uri") != "https://auth.openai.com/deviceauth/callback" {
+						t.Fatal("incorrect PKCE exchange")
+					}
+					claims := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"fixture-account"}}`))
+					return 200, `{"access_token":"e30.` + claims + `.test","refresh_token":"fixture-refresh","expires_in":3600}`
+				}
+				var fields map[string]string
+				if r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&fields) != nil {
+					t.Fatal("expected JSON device request")
+				}
+				if calls == 1 {
+					if r.URL.Path != "/api/accounts/deviceauth/usercode" || len(fields) != 1 || fields["client_id"] != client {
+						t.Fatal("unexpected device start")
+					}
+					return 200, `{"device_auth_id":"private-id","user_code":"FAKE","interval":` + interval + `}`
+				}
+				if r.URL.Path != "/api/accounts/deviceauth/token" || len(fields) != 2 || fields["device_auth_id"] != "private-id" || fields["user_code"] != "FAKE" {
+					t.Fatal("incorrect device poll")
+				}
+				switch calls {
+				case 2:
+					return 403, ""
+				case 3:
+					return 404, "pending"
+				default:
+					return 200, `{"authorization_code":"fixture-code","code_verifier":"fixture-verifier"}`
+				}
+			}}
+			m := NewFlowManager(db, p)
+			start, err := m.Start(t.Context(), StartRequest{Engine: contract.EngineCodex, PoolID: "p"})
+			data, _ := json.Marshal(start)
+			if err != nil || start.FlowID == "" || start.Mode != "device" || start.VerificationURI != "https://auth.openai.com/codex/device" ||
+				start.UserCode != "FAKE" || start.Interval != 5 || !start.ExpiresAt.After(time.Now()) || strings.Contains(string(data), "private-id") || strings.Contains(string(data), "callback_kind") {
+				t.Fatal("wrong device instructions")
+			}
+			req := CompleteRequest{FlowID: start.FlowID}
+			for _, want := range []int{2, 3} {
+				for range 2 {
+					out, err := m.Complete(t.Context(), req)
+					if err != ErrPending || out.Status != "pending" || out.Interval != 5 || calls != want {
+						t.Fatal("pending poll was not throttled")
+					}
+				}
+				m.flows[req.FlowID].nextPoll = time.Time{}
+			}
+			done, err := m.Complete(t.Context(), req)
+			if err != nil || calls != 5 || done.Engine != contract.EngineCodex {
+				t.Fatal("device completion failed")
+			}
+			a, err := db.Account(done.AccountID)
+			if err != nil || a.Auth != contract.AuthOAuthSubscription {
+				t.Fatal("missing subscription")
+			}
+			c, sealed, err := db.Credential(a)
+			if err != nil || c.ChatGPTAccountID != "fixture-account" || c.ClientID != client || c.RefreshToken != "fixture-refresh" || strings.Contains(string(sealed), "fixture-") {
+				t.Fatal("missing or unsealed Codex credential")
+			}
+			if _, err := m.Complete(t.Context(), req); Diagnostic(err).Code != "flow_not_found" || calls != 5 {
+				t.Fatal("device approval replayed")
+			}
+		})
+	}
+}
+
+func TestClaudeHostedCallbacks(t *testing.T) {
+	const hosted = "https://platform.claude.com/oauth/code/callback"
+	const legacy = "https://console.anthropic.com/oauth/code/callback"
+	p := flowPolicy{netguard.New("platform.claude.com", "claude.ai"), func(r *http.Request) (int, string) {
+		var grant map[string]string
+		if json.NewDecoder(r.Body).Decode(&grant) != nil || grant["code"] != "fixture" || grant["state"] == "" {
+			t.Fatal("invalid Claude grant")
+		}
+		return 200, `{"access_token":"fake","expires_in":3600}`
+	}}
+	m := NewFlowManager(flowDB(t), p)
+	for _, format := range []string{"combined", "combined-explicit", "raw", "url", "url-in-code"} {
+		req := StartRequest{PoolID: "p", Engine: contract.EngineClaude}
+		redirect := hosted
+		if format == "url" {
+			req.RedirectURI, redirect = legacy, legacy
+		}
+		start, err := m.Start(t.Context(), req)
+		u, parseErr := url.Parse(start.AuthorizeURL)
+		if err != nil || parseErr != nil || start.CallbackKind != "code" || start.Mode != "pkce" || u.Query().Get("redirect_uri") != redirect {
+			t.Fatal("missing hosted callback")
+		}
+		input := CompleteRequest{FlowID: start.FlowID, Code: "fixture"}
+		if _, err := m.Complete(t.Context(), input); Diagnostic(err).Code != "callback_invalid" {
+			t.Fatal("accepted code without state")
+		}
+		switch format {
+		case "combined", "combined-explicit":
+			input.Code += "#" + start.State
+			if format == "combined-explicit" {
+				input.State = start.State
+			}
+		case "raw":
+			input.State = start.State
+		case "url-in-code":
+			input.Code = redirect + "?code=fixture&state=" + start.State
+		case "url":
+			input.Code = ""
+			input.CallbackURL = redirect + "?code=fixture&state=" + start.State
+		}
+		if _, err := m.Complete(t.Context(), input); err != nil {
+			t.Fatal("hosted callback rejected", format)
+		}
+	}
+}
+
+func TestGeminiRequiresConfiguredClient(t *testing.T) {
+	t.Setenv("GATEWAY_GEMINI_CLIENT_ID", "")
+	t.Setenv("GATEWAY_GEMINI_CLIENT_SECRET", "")
+	m := NewFlowManager(flowDB(t), netguard.New())
+	req := StartRequest{Engine: contract.EngineGemini, PoolID: "p"}
+	if _, err := m.Start(t.Context(), req); Diagnostic(err).Code != "invalid_client" {
+		t.Fatal("unexpected Gemini client default")
+	}
+	req.ClientID = "fixture"
+	if _, err := m.Start(t.Context(), req); Diagnostic(err).Code != "missing_client_secret" {
+		t.Fatal("started secretless Gemini login")
+	}
+	req.ClientSecret = "fixture-secret"
+	if out, err := m.Start(t.Context(), req); err != nil || out.CallbackKind != "url" || strings.Contains(out.AuthorizeURL, req.ClientSecret) {
+		t.Fatal("custom Gemini login failed")
 	}
 }

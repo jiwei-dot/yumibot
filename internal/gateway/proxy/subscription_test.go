@@ -46,7 +46,7 @@ func TestOAuthErrorsRedactedAndRetryable(t *testing.T) {
 	post("start", `{"pool_id":"p","engine_family":"gemini","token_url":"https://blocked.example/sensitive-path"}`, "upstream_blocked")
 	start := func() oauth.Started {
 		var v oauth.Started
-		if json.Unmarshal([]byte(post("start", `{"pool_id":"p","engine_family":"gemini","client_id":"fixture"}`, "")), &v) != nil {
+		if json.Unmarshal([]byte(post("start", `{"pool_id":"p","engine_family":"gemini","client_id":"fixture","client_secret":"sensitive-secret"}`, "")), &v) != nil {
 			t.Fatal("invalid start")
 		}
 		return v
@@ -106,13 +106,13 @@ func TestOAuthErrorsRedactedAndRetryable(t *testing.T) {
 			post("complete", callback(redirect, params), "flow_not_found")
 		}
 	}
-	post("start", `{"pool_id":"p","engine_family":"gemini","mode":"device","client_secret":"sensitive-secret"}`, "provider_rejected")
+	post("start", `{"pool_id":"p","engine_family":"gemini","mode":"device","client_id":"fixture","client_secret":"sensitive-secret"}`, "provider_rejected")
 }
 
 func TestCodexSubscriptionInferenceAndProbe(t *testing.T) {
 	s, lease := testServer(t)
 	s.flows = oauth.NewFlowManager(s.db, loginPolicy{netguard.New("auth.openai.com"), s.client})
-	start, err := s.flows.Start(t.Context(), oauth.StartRequest{PoolID: "p", Engine: contract.EngineCodex})
+	start, err := s.flows.Start(t.Context(), oauth.StartRequest{PoolID: "p", Engine: contract.EngineCodex, Mode: "pkce"})
 	if err != nil {
 		t.Fatal(err)
 	}

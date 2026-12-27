@@ -19,7 +19,7 @@ func LoginPolicy(g Policy) Policy {
 }
 
 type provider struct {
-	base, authorize, token, device, client, redirect, scopes string
+	base, authorize, token, device, client, redirect, scopes, mode string
 }
 
 const CodeAssistURL = "https://cloudcode-pa.googleapis.com"
@@ -28,22 +28,23 @@ var defaults = map[contract.EngineKind]provider{
 	contract.EngineClaude: {
 		base: "https://api.anthropic.com", authorize: "https://claude.ai/oauth/authorize",
 		token: "https://platform.claude.com/v1/oauth/token", client: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-		redirect: "http://localhost:54545/callback", scopes: "user:profile user:inference user:sessions:claude_code",
+		redirect: "https://platform.claude.com/oauth/code/callback", scopes: "user:profile user:inference user:sessions:claude_code",
 	},
 	contract.EngineCodex: {
+		mode: "device", device: "https://auth.openai.com/api/accounts/deviceauth/usercode",
 		base: "https://chatgpt.com/backend-api/codex", authorize: "https://auth.openai.com/oauth/authorize",
 		token: "https://auth.openai.com/oauth/token", client: "app_EMoamEEZ73f0CkXaXp7hrann",
 		redirect: "http://localhost:1455/auth/callback", scopes: "openid profile email offline_access",
 	},
 	contract.EngineGrok: {
-		base: "https://api.x.ai", authorize: "https://auth.x.ai/oauth2/authorize",
+		mode: "device", base: "https://api.x.ai", authorize: "https://auth.x.ai/oauth2/authorize",
 		token: "https://auth.x.ai/oauth2/token", device: "https://auth.x.ai/oauth2/device/code", client: "b1a00492-073a-47ea-816f-4c329264a828",
 		redirect: "http://127.0.0.1:56121/callback", scopes: "openid profile email offline_access grok-cli:access api:access",
 	},
+	contract.EngineAntigravity: {mode: "code", base: CodeAssistURL},
 	contract.EngineGemini: {
 		base: CodeAssistURL, authorize: "https://accounts.google.com/o/oauth2/v2/auth",
 		token: "https://oauth2.googleapis.com/token", device: "https://oauth2.googleapis.com/device/code",
-		client:   "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
 		redirect: "http://127.0.0.1:8085/oauth2callback", scopes: "https://www.googleapis.com/auth/cloud-platform",
 	},
 }
@@ -54,8 +55,14 @@ func (r *StartRequest) configure() error {
 		return ErrFlow
 	}
 	prefix := "GATEWAY_" + strings.ToUpper(string(r.Engine)) + "_"
-	r.Mode = cmp.Or(r.Mode, "pkce")
+	r.Mode = cmp.Or(r.Mode, p.mode, "pkce")
 	r.BaseURL = cmp.Or(r.BaseURL, os.Getenv(prefix+"BASE_URL"), p.base)
+	if r.Engine == contract.EngineAntigravity {
+		if r.Mode != "code" {
+			return ErrFlow
+		}
+		return nil
+	}
 	r.AuthorizeURL = cmp.Or(r.AuthorizeURL, os.Getenv(prefix+"AUTHORIZE_URL"), p.authorize)
 	issuer := cmp.Or(os.Getenv(prefix+"TOKEN_URL"), p.token)
 	r.TokenURL = cmp.Or(r.TokenURL, issuer)

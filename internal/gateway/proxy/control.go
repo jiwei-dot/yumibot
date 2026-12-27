@@ -206,7 +206,8 @@ func (s *Server) admin(mux *http.ServeMux) {
 		if id := r.PathValue("id"); id != "" {
 			v.ID = id
 		}
-		if s.guard.Validate(v.BaseURL) != nil {
+		// Only a successful CLI login may bind a new local slot.
+		if (v.Engine == contract.EngineAntigravity && v.Credential != nil) || s.guard.Validate(v.BaseURL) != nil {
 			reply(w, nil, netguard.ErrDestination)
 			return
 		}

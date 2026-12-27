@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -78,14 +80,14 @@ func TestOAuthControlAndProbe(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	start := post("oauth/start", `{"pool_id":"p","engine_family":"codex","priority":10,"label":"A","base_url":"https://up.example/v1","authorize_url":"https://up.example/authorize","token_url":"https://up.example/token","client_id":"client","redirect_uri":"http://localhost:4321/callback","scopes":["email","profile"]}`, 200)
+	start := post("oauth/start", `{"pool_id":"p","engine_family":"codex","mode":"pkce","priority":10,"label":"A","base_url":"https://up.example/v1","authorize_url":"https://up.example/authorize","token_url":"https://up.example/token","client_id":"client","redirect_uri":"http://localhost:4321/callback","scopes":["email","profile"]}`, 200)
 	var flow oauth.Started
 	if err := json.Unmarshal([]byte(start), &flow); err != nil {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(flow.AuthorizeURL)
 	if err != nil || u.Query().Get("code_challenge_method") != "S256" || u.Query().Get("scope") != "email profile" ||
-		flow.State == "" || flow.State != u.Query().Get("state") || flow.FlowID == "" || flow.Mode != "pkce" || time.Until(flow.ExpiresAt) > 10*time.Minute {
+		flow.State == "" || flow.State != u.Query().Get("state") || flow.FlowID == "" || flow.Mode != "pkce" || flow.CallbackKind != "url" || time.Until(flow.ExpiresAt) > 10*time.Minute {
 		t.Fatal("invalid flow")
 	}
 	calls := 0
@@ -170,4 +172,47 @@ func TestAccountProbeResults(t *testing.T) {
 			t.Fatal("bad probe result", status)
 		}
 	}
+}
+
+func TestAntigravityControlAndProbe(t *testing.T) {
+	s, _ := testServer(t)
+	defer s.Close()
+	h := s.Control("admin")
+	bin := filepath.Join(t.TempDir(), "antigravity")
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+printf 'https://accounts.google.com/authorize\n'
+read -r value || exit 1
+: > "$4/initialized"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEWAY_ANTIGRAVITY_BIN", bin)
+	w := send(h, "POST", "/control/oauth/start", "admin", `{"pool_id":"p","engine_family":"antigravity"}`)
+	var start oauth.Started
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &start) != nil || start.CallbackKind != "code" || start.Mode != "code" {
+		t.Fatal("missing CLI prompt")
+	}
+	w = send(h, "POST", "/control/oauth/complete", "admin", fmt.Sprintf(`{"flow_id":%q,"code":"private-fake"}`, start.FlowID))
+	var done oauth.Completed
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &done) != nil || done.AccountID == "" || strings.Contains(w.Body.String(), "private-") {
+		t.Fatal("CLI completion failed")
+	}
+	probe := func(ready bool) {
+		t.Helper()
+		w := send(h, "POST", "/control/accounts/"+done.AccountID+"/test", "admin", "")
+		var result probeResult
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.OK != ready || (result.Message == "Antigravity slot ready") != ready {
+			t.Fatal("unexpected local probe result")
+		}
+	}
+	probe(true)
+	dir := filepath.Join(s.db.Dir(), "antigravity", done.AccountID)
+	if err := os.Remove(filepath.Join(dir, "initialized")); err != nil {
+		t.Fatal(err)
+	}
+	probe(false)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	probe(false)
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,7 @@ type StartRequest struct {
 type Started struct {
 	FlowID          string    `json:"flow_id"`
 	Mode            string    `json:"mode"`
+	CallbackKind    string    `json:"callback_kind,omitempty"`
 	AuthorizeURL    string    `json:"authorize_url,omitempty"`
 	State           string    `json:"state,omitempty"`
 	VerificationURI string    `json:"verification_uri,omitempty"`
@@ -76,12 +78,13 @@ type Completed struct {
 }
 
 type flow struct {
-	account                               store.Account
-	endpoint                              TokenEndpoint
-	redirect, state, verifier, deviceCode string
-	expires, nextPoll                     time.Time
-	interval                              int
-	busy                                  bool
+	account                                         store.Account
+	endpoint                                        TokenEndpoint
+	redirect, state, verifier, deviceCode, userCode string
+	expires, nextPoll                               time.Time
+	interval                                        int
+	busy                                            bool
+	cli                                             *cliLogin
 }
 
 type FlowManager struct {
@@ -89,10 +92,11 @@ type FlowManager struct {
 	upstream, login Policy
 	mu              sync.Mutex
 	flows           map[string]*flow
+	command         func(context.Context, string, ...string) *exec.Cmd
 }
 
 func NewFlowManager(db *store.Store, g Policy) *FlowManager {
-	return &FlowManager{db: db, upstream: g, login: LoginPolicy(g), flows: make(map[string]*flow)}
+	return &FlowManager{db: db, upstream: g, login: LoginPolicy(g), flows: make(map[string]*flow), command: exec.CommandContext}
 }
 
 func random() string {
@@ -105,8 +109,16 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 	if r.configure() != nil || m.db.CheckPool(r.PoolID) != nil {
 		return Started{}, ErrFlow
 	}
-	if m.upstream.Validate(r.BaseURL) != nil || m.login.Validate(r.TokenURL) != nil {
+	if m.upstream.Validate(r.BaseURL) != nil || (r.Engine != contract.EngineAntigravity && m.login.Validate(r.TokenURL) != nil) {
 		return Started{}, failure("upstream_blocked")
+	}
+	if r.Engine == contract.EngineGemini {
+		if strings.TrimSpace(r.ClientID) == "" {
+			return Started{}, failure("invalid_client")
+		}
+		if strings.TrimSpace(r.ClientSecret) == "" {
+			return Started{}, failure("missing_client_secret")
+		}
 	}
 	f := &flow{
 		account: store.Account{
@@ -118,6 +130,9 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 		expires:  time.Now().UTC().Add(10 * time.Minute),
 	}
 	out := Started{FlowID: random(), Mode: r.Mode}
+	if r.Engine == contract.EngineAntigravity {
+		return m.startAntigravity(ctx, f, out)
+	}
 	params := url.Values{"client_id": {r.ClientID}, "scope": {strings.Join(r.Scopes, " ")}}
 	switch r.Mode {
 	case "pkce":
@@ -126,6 +141,10 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 		}
 		if !validRedirect(r.RedirectURI) {
 			return Started{}, failure("invalid_client")
+		}
+		out.CallbackKind = "url"
+		if r.RedirectURI == defaults[contract.EngineClaude].redirect || r.RedirectURI == "https://console.anthropic.com/oauth/code/callback" {
+			out.CallbackKind = "code"
 		}
 		f.redirect, f.state, f.verifier = r.RedirectURI, random(), random()
 		digest := sha256.Sum256([]byte(f.verifier))
@@ -161,19 +180,26 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 		return Started{}, ErrFlow
 	}
 	out.ExpiresAt = f.expires
+	if !m.register(out.FlowID, f) {
+		return Started{}, ErrFlow
+	}
+	return out, nil
+}
+
+func (m *FlowManager) register(id string, f *flow) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
 	for id, pending := range m.flows {
-		if !pending.expires.After(now) {
+		if !pending.busy && pending.cli == nil && !pending.expires.After(now) {
 			delete(m.flows, id)
 		}
 	}
 	if len(m.flows) >= 256 || !f.expires.After(now) {
-		return Started{}, ErrFlow
+		return false
 	}
-	m.flows[out.FlowID] = f
-	return out, nil
+	m.flows[id] = f
+	return true
 }
 
 func validRedirect(raw string) bool {
@@ -185,6 +211,9 @@ func validRedirect(raw string) bool {
 }
 
 func (f *flow) startDevice(ctx context.Context, endpoint string, params url.Values, out *Started) error {
+	if f.account.Engine == contract.EngineCodex {
+		return f.startCodex(ctx, endpoint, out)
+	}
 	var d struct {
 		providerError
 		DeviceCode      string `json:"device_code"`
@@ -229,9 +258,17 @@ func (f *flow) grant(r CompleteRequest) (url.Values, error) {
 		if r.Code != "" || r.State != "" || r.CallbackURL != "" {
 			return nil, failure("callback_invalid")
 		}
+		if f.account.Engine == contract.EngineCodex {
+			return url.Values{"device_auth_id": {f.deviceCode}, "user_code": {f.userCode}}, nil
+		}
 		form.Set("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
 		form.Set("device_code", f.deviceCode)
 		return form, nil
+	}
+	// The hosted Claude page uses one paste field. A pasted URL still goes
+	// through the same redirect and state checks as a callback_url.
+	if f.account.Engine == contract.EngineClaude && r.CallbackURL == "" && strings.HasPrefix(r.Code, "https://") {
+		r.CallbackURL, r.Code = r.Code, ""
 	}
 	var rejection string
 	if r.CallbackURL != "" {
@@ -292,13 +329,28 @@ func (m *FlowManager) Complete(ctx context.Context, r CompleteRequest) (Complete
 	}
 	if !f.expires.After(time.Now()) {
 		delete(m.flows, r.FlowID)
+		cleanup := f.cli != nil && !f.busy
 		m.mu.Unlock()
+		if cleanup {
+			f.cli.discard()
+		}
 		return Completed{}, failure("flow_expired")
 	}
 	if f.busy || time.Now().Before(f.nextPoll) {
 		pending := Completed{Status: "pending", Interval: max(1, f.interval)}
 		m.mu.Unlock()
 		return pending, ErrPending
+	}
+	if f.cli != nil {
+		code := strings.TrimSpace(r.Code)
+		if code == "" || len(code) > 4096 || strings.ContainsAny(code, " \t\r\n\x00") || r.CallbackURL != "" || r.State != "" {
+			m.mu.Unlock()
+			return Completed{}, failure("callback_invalid")
+		}
+		// A CLI accepts one line. Transfer sole ownership to this request.
+		delete(m.flows, r.FlowID)
+		m.mu.Unlock()
+		return m.finishAntigravity(ctx, f, code)
 	}
 	form, err := f.grant(r)
 	if err != nil {
@@ -326,7 +378,7 @@ func (m *FlowManager) Complete(ctx context.Context, r CompleteRequest) (Complete
 	}
 	ctx, cancel := context.WithTimeout(ctx, min(15*time.Second, time.Until(f.expires)))
 	defer cancel()
-	c, reason, err := f.endpoint.exchange(ctx, form)
+	c, reason, err := f.exchange(ctx, form)
 	if !f.expires.After(time.Now()) {
 		return Completed{}, failure("flow_expired")
 	}

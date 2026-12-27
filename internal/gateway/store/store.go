@@ -17,6 +17,7 @@ import (
 type Store struct {
 	db  *sql.DB
 	box cipher.AEAD
+	dir string
 }
 
 func Open(path string, key []byte) (*Store, error) {
@@ -54,13 +55,15 @@ func Open(path string, key []byte) (*Store, error) {
 	// Serialize local writers. BEGIN IMMEDIATE also protects read/check/write
 	// transactions if another connection opens the file during a restart.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, box: box}
+	s := &Store{db: db, box: box, dir: filepath.Dir(abs)}
 	if err = s.initialize(); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
+
+func (s *Store) Dir() string { return s.dir }
 
 func (s *Store) Close() error { return s.db.Close() }
 

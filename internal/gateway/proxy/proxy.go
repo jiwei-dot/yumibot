@@ -45,6 +45,9 @@ func New(db *store.Store, l *ledger.Ledger, p *pool.Scheduler, o *oauth.Manager,
 	return &Server{db: db, ledger: l, pool: p, oauth: o, guard: g, client: g.Client(), flows: oauth.NewFlowManager(db, g)}
 }
 
+// Close stops any sign-in processes still waiting for user input.
+func (s *Server) Close() { s.flows.Close() }
+
 // A sandbox has inference authority only. In particular it must not gain
 // access to account management, files, conversations or arbitrary URL paths.
 var geminiPath = regexp.MustCompile(`^/v1(beta)?/models/[A-Za-z0-9._-]+:(streamGenerateContent|generateContent|countTokens)$`)

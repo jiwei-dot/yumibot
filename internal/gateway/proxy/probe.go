@@ -35,6 +35,12 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 		result.Message = "account unavailable"
 		return
 	}
+	if a.Engine == contract.EngineAntigravity {
+		if s.flows.AntigravityReady(a) {
+			result.OK, result.StatusCode, result.Message = true, http.StatusOK, "Antigravity slot ready"
+		}
+		return
+	}
 	c, err := s.oauth.Credential(ctx, a, "")
 	if err != nil {
 		return

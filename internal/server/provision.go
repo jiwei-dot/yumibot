@@ -98,6 +98,7 @@ func (s *Server) startOAuth(w http.ResponseWriter, r *http.Request, _ store.User
 	var out struct {
 		FlowID          string `json:"flow_id"`
 		Mode            string `json:"mode"`
+		CallbackKind    string `json:"callback_kind,omitempty"`
 		AuthorizeURL    string `json:"authorize_url,omitempty"`
 		State           string `json:"state,omitempty"`
 		VerificationURI string `json:"verification_uri,omitempty"`
@@ -107,6 +108,9 @@ func (s *Server) startOAuth(w http.ResponseWriter, r *http.Request, _ store.User
 	}
 	if err := s.admin.oauth(w, r, "oauth/start", &out); err != nil {
 		return err
+	}
+	if out.CallbackKind != "" && out.CallbackKind != "url" && out.CallbackKind != "code" {
+		return errGateway
 	}
 	for _, link := range []string{out.AuthorizeURL, out.VerificationURI} {
 		if link == "" {
@@ -170,7 +174,7 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request, _ store.Use
 	// Never expose an upstream diagnostic that might echo authorization data.
 	switch result.Message {
 	case "credential unavailable", "account unavailable", "connection failed",
-		"upstream reachable", "authentication failed", "upstream rejected probe",
+		"Antigravity slot ready", "upstream reachable", "authentication failed", "upstream rejected probe",
 		"Check Gemini Code Assist access and the gateway’s Google Cloud project.":
 	default:
 		result.Message = http.StatusText(result.StatusCode)

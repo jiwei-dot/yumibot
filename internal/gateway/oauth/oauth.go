@@ -146,10 +146,10 @@ func post(ctx context.Context, guard Policy, endpoint string, form url.Values, a
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil {
-		return 0, failure("network_unreachable")
+		return res.StatusCode, failure("network_unreachable")
 	}
 	if len(data) > 1<<20 || json.Unmarshal(data, out) != nil {
-		return 0, ErrFlow
+		return res.StatusCode, ErrFlow
 	}
 	return res.StatusCode, nil
 }

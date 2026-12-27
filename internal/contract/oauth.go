@@ -5,6 +5,8 @@ package contract
 func OAuthDiagnostic(code, reason string) *ProjectedError {
 	var message string
 	switch code {
+	case "antigravity_unavailable":
+		message = "Antigravity CLI is not configured on this gateway host."
 	case "flow_not_found", "flow_expired":
 		message = "This sign-in session expired. Start a new sign-in."
 	case "callback_invalid":
