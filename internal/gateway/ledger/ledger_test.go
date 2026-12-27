@@ -185,3 +185,46 @@ func TestReleaseAndBreaker(t *testing.T) {
 		t.Fatal("closed ledger failed open")
 	}
 }
+
+func TestBindingsAndUserRevocation(t *testing.T) {
+	l := New(nil)
+	req := contract.LeaseRequest{UserID: "u", UserRole: "member", SandboxID: "s", ThreadID: "th", RootTurnID: "one", TurnID: "one", Engine: contract.EngineCodex, Model: "gpt-6", Effort: "high", PolicyRevision: 7, Scopes: []contract.LeaseScope{contract.ScopeGatewayProxy}, TTLSeconds: 100}
+	token, err := l.IssueLease(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel, c, err := l.Authorize(t.Context(), token.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	if c.UserRole != req.UserRole || c.Engine != req.Engine || c.Model != req.Model || c.Effort != req.Effort || c.PolicyRevision != req.PolicyRevision {
+		t.Fatal(c)
+	}
+	req.UserRole = "admin"
+	if _, err = l.IssueLease(req); !errors.Is(err, ErrLease) {
+		t.Fatal("change to bound role", err)
+	}
+	other := issue(t, l, "two", "", "two")
+	child := issue(t, l, "three", "two", "two")
+	req.UserID = "v"
+	req.TurnID, req.RootTurnID = "four", "four"
+	v, err := l.IssueLease(req)
+	if err != nil || l.ActiveRoots("u") != 2 {
+		t.Fatal(err)
+	}
+	l.RevokeUser("u")
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("running stream survived revocation")
+	}
+	for _, raw := range []string{token.Token, other, child} {
+		if _, err = l.VerifyLease(raw, contract.ScopeGatewayProxy); !errors.Is(err, ErrLease) {
+			t.Fatal(err)
+		}
+	}
+	if _, err = l.VerifyLease(v.Token, contract.ScopeGatewayProxy); err != nil {
+		t.Fatal(err)
+	}
+}

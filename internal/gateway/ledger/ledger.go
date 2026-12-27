@@ -65,7 +65,9 @@ func (l *Ledger) IssueLease(r contract.LeaseRequest) (contract.Lease, error) {
 		}
 	}
 	c := contract.LeaseClaims{
-		UserID: r.UserID, ThreadID: r.ThreadID, SandboxID: r.SandboxID,
+		UserID: r.UserID, UserRole: r.UserRole,
+		Engine: r.Engine, Model: r.Model, Effort: r.Effort, PolicyRevision: r.PolicyRevision,
+		ThreadID: r.ThreadID, SandboxID: r.SandboxID,
 		TurnID: r.TurnID, RootTurnID: r.RootTurnID, ParentTurnID: r.ParentTurnID,
 		Scopes: slices.Clone(r.Scopes), ExpiresAt: now.Add(time.Duration(r.TTLSeconds) * time.Second),
 	}
@@ -79,7 +81,10 @@ func (l *Ledger) IssueLease(r contract.LeaseRequest) (contract.Lease, error) {
 		}
 	} else {
 		prev := t.claims
-		if prev.ParentTurnID != c.ParentTurnID || prev.RootTurnID != c.RootTurnID || prev.UserID != c.UserID || prev.ThreadID != c.ThreadID || prev.SandboxID != c.SandboxID {
+		if prev.UserRole != c.UserRole || prev.Engine != c.Engine || prev.Model != c.Model ||
+			prev.Effort != c.Effort || prev.PolicyRevision != c.PolicyRevision ||
+			prev.ParentTurnID != c.ParentTurnID || prev.RootTurnID != c.RootTurnID ||
+			prev.UserID != c.UserID || prev.ThreadID != c.ThreadID || prev.SandboxID != c.SandboxID {
 			return empty, ErrLease
 		}
 		if c.ExpiresAt.After(prev.ExpiresAt) {
@@ -149,6 +154,33 @@ func (l *Ledger) Authorize(ctx context.Context, token string) (context.Context, 
 func (l *Ledger) RevokeTree(id string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.revokeTree(id)
+}
+
+func (l *Ledger) RevokeUser(user string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for id, t := range l.turns {
+		if t.claims.UserID == user && t.claims.ParentTurnID == "" {
+			l.revokeTree(id)
+		}
+	}
+}
+
+func (l *Ledger) ActiveRoots(user string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	roots := map[string]bool{}
+	for _, c := range l.tokens {
+		if c.UserID == user && now.Before(c.ExpiresAt) {
+			roots[c.RootTurnID] = true
+		}
+	}
+	return len(roots)
+}
+
+func (l *Ledger) revokeTree(id string) {
 	pending := []string{id}
 	for len(pending) > 0 {
 		n := len(pending) - 1
@@ -173,6 +205,10 @@ func (l *Ledger) RevokeTree(id string) {
 
 func (l *Ledger) Reserve(r store.Request, a store.Account) (store.Attempt, error) {
 	hold, err := l.db.Reserve(r, a)
+	// A refused parallel request must not interrupt the already admitted one.
+	if d, ok := errors.AsType[*store.Denied](err); ok && d.Code == contract.ErrCodeConcurrencyExceeded {
+		return hold, err
+	}
 	if errors.Is(err, store.ErrRate) || errors.Is(err, store.ErrQuota) {
 		l.RevokeTree(r.Claims.RootTurnID)
 	}

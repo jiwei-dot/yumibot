@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/pricing"
 )
 
 // DSHBaseURL is the only destination for DeepSeek account tokens.
@@ -21,10 +22,20 @@ type Pool struct {
 
 // Metadata is intentionally typed. Never accept arbitrary secret-bearing JSON.
 type Metadata struct {
+	contract.AccountBudgetConfig
 	Label                  string `json:"label,omitempty"`
 	ReserveMicros          int64  `json:"reserve_micros,omitempty"`
 	InputMicrosPerMillion  int64  `json:"input_micros_per_million,omitempty"`
 	OutputMicrosPerMillion int64  `json:"output_micros_per_million,omitempty"`
+}
+
+func (a Account) priceMeta() pricing.AccountMeta {
+	m := a.Metadata
+	return pricing.AccountMeta{Auth: a.Auth, ReserveMicros: m.ReserveMicros, InputMicrosPerMillion: m.InputMicrosPerMillion, OutputMicrosPerMillion: m.OutputMicrosPerMillion}
+}
+
+func (a Account) Accessible(role string) bool {
+	return a.Metadata.AccessScope != contract.AccessOwnerOnly || role == "admin" || role == ""
 }
 
 type Account struct {
@@ -172,7 +183,9 @@ func (s *Store) PutAccount(a Account, c *Credential) error {
 	}
 	m := a.Metadata
 	if m.InputMicrosPerMillion < 0 || m.OutputMicrosPerMillion < 0 || m.ReserveMicros < 0 ||
-		(a.Auth == contract.AuthAPIKey && m.ReserveMicros == 0) {
+		(m.AccessScope != "" && m.AccessScope != contract.AccessShared && m.AccessScope != contract.AccessOwnerOnly) ||
+		m.OwnerReservePercent < 0 || m.OwnerReservePercent > 100 || m.MaxParallelRequests < 0 ||
+		(m.Shared5hMicros != nil && *m.Shared5hMicros < -1) || (m.Shared7dMicros != nil && *m.Shared7dMicros < -1) {
 		return ErrInvalid
 	}
 	data, _ := json.Marshal(m)
@@ -209,6 +222,9 @@ func scanAccount(row interface{ Scan(...any) error }) (Account, error) {
 	}
 	if err := json.Unmarshal([]byte(m), &a.Metadata); err != nil {
 		return Account{}, ErrInvalid
+	}
+	if a.Metadata.AccessScope == "" {
+		a.Metadata.AccessScope = contract.AccessShared
 	}
 	if until != 0 {
 		a.CooldownUntil = time.UnixMilli(until).UTC()

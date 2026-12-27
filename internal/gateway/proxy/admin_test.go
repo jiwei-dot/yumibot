@@ -286,3 +286,77 @@ read -r value || exit 1
 	}
 	probe(false)
 }
+
+func TestQuotaControlAndAnalytics(t *testing.T) {
+	s, token := testServer(t)
+	h := s.Control("admin")
+	get := func(path string, status int, dst any) {
+		t.Helper()
+		w := send(h, "GET", "/control/"+path, "admin", "")
+		if w.Code != status || dst != nil && json.Unmarshal(w.Body.Bytes(), dst) != nil {
+			t.Fatal(path, w.Code, w.Body)
+		}
+		if strings.HasPrefix(path, "quotas/") || strings.HasPrefix(path, "usage/turns/") {
+			for _, secret := range []string{"private", "provider-id", "account_id", "pool_id", "provider_request_id", "other-user"} {
+				if strings.Contains(w.Body.String(), secret) {
+					t.Fatal("unsafe response", path, w.Body)
+				}
+			}
+		}
+	}
+	get("turns/root/denial", 204, nil)
+	get("usage/turns/root", 400, nil)
+	get("usage?limit=bad", 400, nil)
+	get("usage?cursor=bad", 400, nil)
+	q, _ := contract.PresetQuota(contract.PresetTrusted)
+	if err := s.db.SyncUserQuota("u", q); err != nil {
+		t.Fatal(err)
+	}
+	add(t, s, "private", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+	s.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+		r := response(200, `{"usage":{"input_tokens":10,"output_tokens":4,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}`)
+		r.Header.Set("X-Request-Id", "provider-id")
+		return r, nil
+	})
+	for _, model := range []string{"gpt-6", "gpt-6", "gpt-5.4"} {
+		w := send(s, "POST", "/openai/v1/responses", token, fmt.Sprintf(`{"model":%q}`, model))
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	_, err := s.db.Reserve(store.Request{ID: "other", IdempotencyKey: "k", Claims: contract.LeaseClaims{UserID: "other-user", RootTurnID: "root", TurnID: "other", Model: "grok-4"}}, store.Account{ID: "other-account", Engine: contract.EngineGrok, Auth: contract.AuthOAuthSubscription})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot contract.QuotaSnapshot
+	get("quotas/u/snapshot", 200, &snapshot)
+	if snapshot.Today.InputTokens != 30 || snapshot.Today.ReasoningTokens != 6 || snapshot.Today.CachedInputTokens != 12 || snapshot.Today.BudgetChargeMicros != 45 || snapshot.ActiveRoots.Used != 1 || snapshot.Requests.Used != 3 || len(snapshot.Windows) != 5 || snapshot.Windows[0].UsedMicros != 45 || snapshot.Windows[0].RemainingMicros != *q.Rolling5hMicros-45 {
+		t.Fatal(snapshot)
+	}
+	var turn contract.TurnUsageSummary
+	get("usage/turns/root?user_id=u", 200, &turn)
+	if turn.Attempts != 3 || turn.InputTokens != 30 || turn.ReservedMicros != 0 || turn.BudgetChargeMicros != 45 || turn.UpdatedAt.IsZero() {
+		t.Fatal(turn)
+	}
+	var empty contract.TurnUsageSummary
+	get("usage/turns/root?user_id=unknown", 200, &empty)
+	if empty.Attempts != 0 || empty.BudgetChargeMicros != 0 {
+		t.Fatal(empty)
+	}
+	var first, second contract.UsageSummary
+	const path = "usage?engine=codex&model=gpt-6&limit=1"
+	get(path, 200, &first)
+	if first.NextCursor == "" || len(first.Attempts) != 1 || len(first.ByUser) != 1 || len(first.ByModel) != 1 || len(first.ByEngine) != 1 || first.ByEngine[0].Attempts != 2 || first.ByUser[0].InputTokens != 20 || first.ByModel[0].EquivalentCostMicros != 30 || first.BudgetChargeMicros != 30 || first.ReservedMicros != 0 {
+		t.Fatal(first)
+	}
+	get(path+"&cursor="+first.NextCursor, 200, &second)
+	if second.NextCursor != "" || len(second.Attempts) != 1 || first.Attempts[0].ID == second.Attempts[0].ID || second.InputTokens != 20 {
+		t.Fatal(second)
+	}
+	if w := send(h, "POST", "/control/users/u/revoke", "admin", ""); w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+	if w := send(s, "POST", "/openai/v1/responses", token, "{}"); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+}
