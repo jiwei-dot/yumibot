@@ -4,6 +4,7 @@ export interface User {
   username: string
   role: string
   quota?: Quota
+  has_quota_override?: boolean
 }
 
 export interface Policy {
@@ -92,6 +93,7 @@ export interface Account {
   base_url: string
   status: string
   metadata: {
+    label?: string
     reserve_micros?: number
     input_micros_per_million?: number
     output_micros_per_million?: number

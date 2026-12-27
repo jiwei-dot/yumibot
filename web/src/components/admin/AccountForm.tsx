@@ -1,9 +1,9 @@
-import { useId, useState, type FormEvent } from "react"
-import { ChevronDown } from "lucide-react"
+import { useId, useState, type FormEvent, type RefObject } from "react"
 import { admin } from "@/api/client"
 import type { Account } from "@/api/types"
 import { Button } from "@/components/ui/button"
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { AdvancedSettings } from "@/components/settings/AdvancedSettings"
+import { useSearchTarget } from "@/components/settings/SettingsLayout"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Input } from "@/components/ui/input"
@@ -17,15 +17,16 @@ const pricing = [
 ] as const
 
 interface Fields {
+  keyRef: RefObject<HTMLInputElement | null>
   subscription: boolean
   account?: Account
 }
 
-function Credentials({ subscription, account }: Fields) {
+function Credentials({ subscription, account, keyRef }: Fields) {
   return (
     <>
-      <Label>{subscription ? "Access token" : "API Key"}
-        <Input type="password" name="secret" autoComplete="new-password" required={!account}
+      <Label>{subscription ? "Access token" : "API key"}
+        <Input ref={keyRef} type="password" name="secret" autoComplete="new-password" required={!account}
           pattern=".*\S.*" placeholder={account ? "Leave empty to keep existing credentials" : "Paste your API key"} />
       </Label>
       {subscription && <Label>Refresh token (optional)
@@ -36,9 +37,9 @@ function Credentials({ subscription, account }: Fields) {
         <Select name="status" defaultValue={account.status}>
           <SelectTrigger size="sm" id="account-status" className="w-full"><SelectValue /></SelectTrigger>
           <SelectContent>
-            <SelectItem value="healthy">Healthy</SelectItem>
+            <SelectItem value="healthy">Connected</SelectItem>
             <SelectItem value="disabled">Disabled</SelectItem>
-            {account.status === "unhealthy" && <SelectItem value="unhealthy">Unhealthy</SelectItem>}
+            {account.status === "unhealthy" && <SelectItem value="unhealthy">Needs attention</SelectItem>}
           </SelectContent>
         </Select>
       </div>}
@@ -73,9 +74,9 @@ function accountFields(data: FormData, subscription: boolean, account?: Account)
   return {
     id: account?.id ?? crypto.randomUUID(),
     status: String(data.get("status") ?? "healthy"),
-    metadata: subscription ? account?.metadata ?? {} : Object.fromEntries(
+    metadata: subscription ? account?.metadata ?? {} : { ...account?.metadata, ...Object.fromEntries(
       pricing.map(([key]) => [key, Math.round(Number(data.get(key)) * 1e6)]),
-    ),
+    ) },
     credential,
   }
 }
@@ -87,14 +88,26 @@ interface Props extends ConnectionProps {
 
 export function AccountForm({ provider, account, pools, ensurePool, close, saved }: Props) {
   const poolId = useId()
-  const [advanced, setAdvanced] = useState(false)
+  const options = account ? undefined : provider.engine + ":advanced"
+  const keyRef = useSearchTarget<HTMLInputElement>(account ? undefined : provider.engine + ":key")
+  const optionsRef = useSearchTarget<HTMLDivElement>(options)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [dirty, setDirty] = useState(false)
   const subscription = account?.auth_kind === "oauth_subscription"
   const pool = account?.pool_id ?? pools.find(p => p.name === "Default")?.id ?? pools[0]?.id
 
+  function checkChanges(form: HTMLFormElement) {
+    const data = new FormData(form)
+    const changed = Array.from(form.querySelectorAll("input")).some(input =>
+      input.name && input.value !== input.defaultValue)
+    setDirty(account ? changed || data.get("status") !== account.status || data.get("pool") !== pool
+      : !!String(data.get("secret") ?? "").trim())
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!dirty || busy) return
     const data = new FormData(event.currentTarget)
     setError("")
     setBusy(true)
@@ -116,41 +129,37 @@ export function AccountForm({ provider, account, pools, ensurePool, close, saved
   }
 
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={event => checkChanges(event.currentTarget)}>
       <fieldset disabled={busy} className="grid min-w-0 gap-3 [&_label]:grid [&_label]:gap-1.5">
-        <Credentials subscription={subscription} account={account} />
-        <Collapsible open={advanced} onOpenChange={setAdvanced}>
-          <CollapsibleTrigger asChild>
-            <Button type="button" size="sm" variant="ghost" className="group -ml-2 text-muted-foreground">
-              Advanced <ChevronDown className="transition-transform group-data-[state=open]:rotate-180" />
-            </Button>
-          </CollapsibleTrigger>
-          {/* Include defaults and edits in FormData even when collapsed. */}
-          <CollapsibleContent forceMount onInvalid={() => setAdvanced(true)}
-            className="grid gap-4 pt-3 data-[state=closed]:hidden">
-            <Label>Base URL
-              <Input type="url" name="url" className="font-mono" defaultValue={account?.base_url ?? provider.apiUrl}
-                readOnly={!!account} required />
-            </Label>
-            <div className="grid grid-cols-2 gap-3">
-              <Label>Priority<Input name="priority" type="number" defaultValue={account?.priority ?? 0} required /></Label>
-              <div className="grid min-w-0 gap-1.5">
-                <Label htmlFor={poolId}>Pool</Label>
-                <Select key={pool} name="pool" defaultValue={pool} disabled={!pools.length}>
-                  <SelectTrigger size="sm" id={poolId} className="w-full"><SelectValue placeholder="Default (new)" /></SelectTrigger>
-                  <SelectContent>
-                    {pools.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
-                  </SelectContent>
-                </Select>
+        <Credentials keyRef={keyRef} subscription={subscription} account={account} />
+        {/* Keep defaults and edits in FormData while collapsed. */}
+        <div ref={optionsRef} tabIndex={-1} className="rounded-lg outline-none focus:ring-2 focus:ring-ring/40">
+          <AdvancedSettings target={options} keepMounted>
+            <div className="grid gap-4 pt-3">
+              <Label>Base URL
+                <Input type="url" name="url" className="font-mono" defaultValue={account?.base_url ?? provider.apiUrl}
+                  readOnly={!!account} required />
+              </Label>
+              <div className="grid grid-cols-2 gap-3">
+                <Label>Priority<Input name="priority" type="number" defaultValue={account?.priority ?? 0} required /></Label>
+                <div className="grid min-w-0 gap-1.5">
+                  <Label htmlFor={poolId}>Pool</Label>
+                  <Select key={pool} name="pool" defaultValue={pool} disabled={!pools.length}>
+                    <SelectTrigger size="sm" id={poolId} className="w-full"><SelectValue placeholder="Default (new)" /></SelectTrigger>
+                    <SelectContent>
+                      {pools.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
+              {!subscription && <AccountPricing account={account} />}
             </div>
-            {!subscription && <AccountPricing account={account} />}
-          </CollapsibleContent>
-        </Collapsible>
+          </AdvancedSettings>
+        </div>
         {error && <p role="alert" className="text-destructive wrap-anywhere">{error}</p>}
         <div className="flex justify-end gap-2">
           {close && <Button type="button" variant="ghost" onClick={close}>Cancel</Button>}
-          <Button type="submit">{busy ? "Saving…" : account ? "Save changes" : "Save key"}</Button>
+          <Button type="submit" disabled={!dirty || busy}>{busy ? "Saving…" : account ? "Save changes" : "Save key"}</Button>
         </div>
       </fieldset>
     </form>

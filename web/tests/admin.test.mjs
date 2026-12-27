@@ -3,7 +3,7 @@ import test from "node:test"
 import { fileURLToPath } from "node:url"
 import { JSDOM } from "jsdom"
 import { act, createElement } from "react"
-import { runnerImport } from "vite"
+import { createServer } from "vite"
 import { admin, oauthCompletion } from "../src/api/client.ts"
 
 function mockRequests(t, responses) {
@@ -82,7 +82,7 @@ test("each permission PUT preserves the other switches and the saved model list"
 test("OAuth shows projected diagnostics and suppresses unrecognized errors", async t => {
   let error = { code: "network_unreachable", message: "Gateway could not reach the provider's sign-in server. If this machine needs a proxy, configure Outbound proxy in System & Network." }
   t.mock.method(globalThis, "fetch", async () => Response.json({ error }, { status: 400 }))
-  await assert.rejects(admin.completeOAuth({}), e => e.message === error.message)
+  await assert.rejects(admin.completeOAuth({}), e => e.message === error.message.replace("System & Network", "Settings → Network"))
   error = { code: "missing_client_secret", message: "This provider's OAuth client requires a Client Secret. Add it under Advanced or use an API key." }
   await assert.rejects(admin.startOAuth({}), e => e.message === error.message)
   await assert.rejects(admin.saveAccount({}), e => e.message !== error.message)
@@ -90,9 +90,16 @@ test("OAuth shows projected diagnostics and suppresses unrecognized errors", asy
   await assert.rejects(admin.completeOAuth({}), e => !e.message.includes("sensitive"))
 })
 
-test("inline provider connections", async t => {
-  const { window } = new JSDOM("<div id='root'></div>", { pretendToBeVisual: true })
-  const globals = ["window", "document", "DocumentFragment", "HTMLElement", "HTMLSelectElement", "MutationObserver", "Node",
+test("mounted settings", async t => {
+  const { window } = new JSDOM("<div id='root'></div>", { pretendToBeVisual: true, url: "https://example.org" })
+  window.WebSocket = class { close() {} }
+  window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
+  window.HTMLElement.prototype.scrollIntoView = () => {}
+  window.HTMLElement.prototype.hasPointerCapture = () => false
+  const globals = ["window", "document", "DocumentFragment", "HTMLElement", "HTMLSelectElement",
+    "EventTarget", "location", "WebSocket", "NodeFilter", "Element", "HTMLInputElement", "SVGElement", "HTMLButtonElement", "KeyboardEvent", "PointerEvent",
+    "ResizeObserver", "matchMedia", "localStorage", "MouseEvent", "FocusEvent", "MutationObserver", "Node",
     "Event", "CustomEvent", "FormData", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"]
   for (const key of globals) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key)
@@ -103,12 +110,21 @@ test("inline provider connections", async t => {
   t.after(() => { window.close(); delete globalThis.IS_REACT_ACT_ENVIRONMENT })
   const { createRoot } = await import("react-dom/client")
   const root = fileURLToPath(new URL("../", import.meta.url))
-  const { module: { ProviderHub } } = await runnerImport(root + "src/components/admin/ProviderHub.tsx", {
-    root, resolve: { alias: { "@": root + "src" } },
+  const server = await createServer({
+    root, configFile: false, resolve: { alias: { "@": root + "src" } },
+    server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true },
   })
+  t.after(() => server.close())
+  const { ProviderHub } = await server.ssrLoadModule("/src/components/admin/ProviderHub.tsx")
+  const { default: AdminSettings } = await server.ssrLoadModule("/src/components/admin/AdminSettings.tsx")
+  const { ThemeProvider } = await server.ssrLoadModule("/src/components/layout/Theme.tsx")
   const container = document.getElementById("root")
   const button = name => [...container.querySelectorAll("button")].find(b => b.textContent.startsWith(name))
   const click = name => act(async () => button(name).click())
+  const input = (node, value) => act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value").set.call(node, value)
+    node.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
   const tick = (t, ms) => act(async () => t.mock.timers.tick(ms))
 
   async function mount(t, ...responses) {
@@ -147,7 +163,9 @@ test("inline provider connections", async t => {
       await tick(t, 1)
       const poll = ["POST", "/api/admin/oauth/complete", { flow_id: "flow" }]
       assert.deepEqual(sent.slice(4, 6), [poll, poll])
-      assert.ok(button("Test"))
+      assert.ok(container.querySelector('[aria-label="Account actions"]'))
+      assert.doesNotMatch(container.textContent, /Priority |Default|OAuth|PKCE/)
+      assert.ok(button(label))
       await tick(t, 30000)
       assert.equal(sent.length, 8)
     })
@@ -208,7 +226,7 @@ test("inline provider connections", async t => {
     assert.equal(signal.aborted, false)
     await tick(t, 30000)
     assert.equal(sent.length, 5)
-    await act(async () => button("API Key").dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true })))
+    await act(async () => button("API key").dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true })))
     assert.equal(signal.aborted, true)
     await act(async () => response.resolve(Response.json({ status: "healthy", account_id: "late" })))
     await tick(t, 30000)
@@ -221,11 +239,299 @@ test("inline provider connections", async t => {
     await click("Gemini API")
     assert.equal(container.querySelectorAll("input[type=password]").length, 1)
     assert.equal(button("Advanced").getAttribute("aria-expanded"), "false")
-    container.querySelector("input[type=password]").value = "test-key"
+    assert.ok(button("Save key").disabled)
+    await input(container.querySelector("input[type=password]"), "test-key")
     await click("Save key")
     assert.equal(sent[3][2].metadata.reserve_micros, 500000)
     assert.equal(sent[3][2].credential.api_key, "test-key")
     assert.equal(sent[3][2].engine_family, "gemini")
     assert.doesNotMatch(container.querySelector("[role=alert]").textContent, /sensitive|test-key/)
+  })
+  await t.test("Antigravity projects its unavailable diagnostic", async t => {
+    const error = { code: "antigravity_unavailable", message: "Antigravity CLI is not configured on this gateway host." }
+    await mount(t, Response.json({ error }, { status: 400 }))
+    await click("Antigravity")
+    await click("Sign in with Google")
+    assert.equal(container.querySelector("[role=alert]").textContent, error.message)
+  })
+
+  const find = selector => document.querySelector(selector)
+  const byName = label => find(`[aria-label="${label}"]`)
+  const action = text => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === text)
+  const press = node => act(async () => node.click())
+  const key = (node, key, options) => act(async () => {
+    node.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, ...options }))
+  })
+  const search = async query => {
+    await key(document.activeElement, "/")
+    const field = byName("Search settings")
+    assert.equal(document.activeElement, field)
+    await input(field, query)
+    await key(field, "Enter")
+  }
+  const runtime = { memory_mb: 2048, cpus: 2, idle_pause_minutes: 10, idle_stop_minutes: 30,
+    skills_dir: "", auto_engine_order: ["claude", "codex", "grok"] }
+  const quota = { daily_api_micros: 20e6, root_turn_api_micros: 5e6, requests_per_minute: 60 }
+  const network = { outbound_proxy: "", allowed_hosts: [], default_hosts: ["api.example.com"] }
+
+  async function shell(t, ...responses) {
+    const sent = mockRequests(t, responses)
+    const app = createRoot(container)
+    const close = t.mock.fn()
+    const reload = t.mock.fn(async () => {})
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(ThemeProvider, null, createElement(AdminSettings, { close, reload }))))
+    return { sent, close, reload }
+  }
+
+  await t.test("General theme persists and Escape dismisses nested layers before Settings", async t => {
+    const { close, sent } = await shell(t)
+    assert.match(find('[data-slot="settings-header"]').textContent, /General/)
+    assert.match(find("#theme").textContent, /System/)
+    await key(find("#theme"), "Enter")
+    assert.ok(find("[role=listbox]"))
+    await key(document.activeElement, "Escape")
+    assert.equal(close.mock.callCount(), 0)
+    assert.equal(find("[role=listbox]"), null)
+    await key(find("#theme"), "Enter")
+    const dark = [...document.querySelectorAll("[role=option]")].find(option => option.textContent === "Dark")
+    await key(dark, "Enter")
+    assert.equal(localStorage.getItem("yumibot.theme"), "dark")
+    assert.ok(document.documentElement.classList.contains("dark"))
+    await key(find("#theme"), "/", { isComposing: true })
+    assert.notEqual(document.activeElement, byName("Search settings"))
+    await key(find("#theme"), "/")
+    await input(byName("Search settings"), "theme")
+    await key(document.activeElement, "Escape")
+    assert.equal(byName("Search settings").value, "")
+    assert.equal(close.mock.callCount(), 0)
+    await key(document.activeElement, "Escape")
+    assert.equal(close.mock.callCount(), 1)
+    assert.equal(sent.length, 0)
+  })
+
+  await t.test("search focuses rows after async load and expands advanced settings", async t => {
+    const { sent } = await shell(t, network, runtime, quota, { users: [] }, { pools: [] }, { accounts: [] })
+    for (const [term, label] of [["proxy", "Outbound proxy"], ["skills", "Skills folder"], ["budget", "Daily API budget"], ["pools", "Account pools"]]) {
+      await search(term)
+      assert.ok(document.activeElement.textContent.includes(label), label)
+      assert.equal(action("Apply changes"), undefined)
+      assert.equal(byName("Search settings").value, "")
+    }
+    assert.ok(action("Add pool"))
+    await search("priority")
+    assert.equal(action("Advanced").getAttribute("aria-expanded"), "true")
+    assert.ok(document.activeElement.querySelector('input[name="priority"]'))
+    await search("Gemini API key")
+    assert.equal(document.activeElement, find('input[name="secret"]'))
+    assert.ok(action("Save key").disabled)
+    assert.ok(sent.every(([method]) => method === "GET"))
+  })
+
+  await t.test("runtime reorders, removes and adds supported providers in one transaction", async t => {
+    const { sent } = await shell(t, runtime)
+    await press(byName("Runtime"))
+    assert.equal(action("Apply changes"), undefined)
+    await press(byName("Move Codex up"))
+    await press(byName("Remove Grok"))
+    await key(action("Add provider"), "Enter")
+    assert.doesNotMatch(find("[role=menu]").textContent, /Antigravity|Claude Code|Codex/)
+    await press([...document.querySelectorAll("[role=menuitem]")].find(item => item.textContent === "Gemini API"))
+    await press(action("Advanced"))
+    await input(find("#skills"), "/skills")
+    await press(action("Advanced"))
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/runtime", {
+      ...runtime, skills_dir: "/skills", auto_engine_order: ["codex", "claude", "gemini"],
+    }])
+    assert.equal(action("Apply changes"), undefined)
+  })
+
+  await t.test("quota inheritance distinguishes explicit zero, missing flag and reset without writes on expand", async t => {
+    const zero = { daily_api_micros: 0, root_turn_api_micros: 0, requests_per_minute: 0 }
+    const users = [
+      { id: "a", username: "Ann", quota: zero, has_quota_override: false },
+      { id: "b+", username: "Ben", quota: zero, has_quota_override: true },
+      { id: "c", username: "Cal", quota: zero },
+    ]
+    const { sent } = await shell(t, quota, { users })
+    await press(byName("Users & quotas"))
+    const row = name => [...document.querySelectorAll("button")].find(b => b.textContent.startsWith(name))
+    assert.match(row("Ann").textContent, /Uses default limits/)
+    assert.match(row("Ben").textContent, /\$0 \/ day · \$0 \/ task · 0 req \/ min/)
+    assert.match(row("Cal").textContent, /Default or zero limits/)
+    assert.equal(action("Apply changes"), undefined)
+    await press(row("Cal"))
+    assert.equal(action("Reset to defaults"), undefined)
+    await press(row("Cal"))
+    await input(find("input[name=daily]"), "12")
+    await press(action("Reset"))
+    assert.equal(find("input[name=daily]").value, "20")
+    await press(row("Ann"))
+    assert.equal(document.querySelectorAll("input[name=daily]")[1].value, "20")
+    assert.equal(action("Apply personal limits"), undefined)
+    assert.equal(action("Reset to defaults"), undefined)
+    await press(row("Ben"))
+    assert.equal(sent.length, 2)
+    await press(action("Reset to defaults"))
+    assert.deepEqual(sent.at(-1), ["DELETE", "/api/admin/quotas/b%2B", undefined])
+    assert.match(row("Ben").textContent, /Uses default limits/)
+    await input(document.querySelectorAll("input[name=daily]")[1], "7")
+    await press(action("Apply personal limits"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/quotas/a", { ...quota, daily_api_micros: 7e6 }])
+    assert.equal(action("Apply personal limits"), undefined)
+  })
+
+  await t.test("network submits normalized domains without built-ins and only when changed", async t => {
+    const { sent } = await shell(t, network)
+    await press(byName("Network"))
+    assert.equal(action("Apply changes"), undefined)
+    await search("default domains")
+    assert.match(document.activeElement.textContent, /api.example.com/)
+    await input(find("#hosts"), "one.example, one.example\ntwo.example")
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/network", {
+      outbound_proxy: "", allowed_hosts: ["one.example", "two.example"],
+    }])
+    assert.equal(action("Apply changes"), undefined)
+  })
+
+  await t.test("usage retains totals while refreshing and paginates in place", async t => {
+    const totals = { cost_micros: 15e6, input_tokens: 2, output_tokens: 3 }
+    const attempts = Array.from({ length: 51 }, (_, id) => ({ id, engine: "claude", status: "ok", ...totals }))
+    const next = Promise.withResolvers()
+    await shell(t, { usage: { ...totals, attempts } }, next.promise, Response.json({}, { status: 503 }))
+    await press(byName("Usage"))
+    assert.equal(document.querySelectorAll("tbody tr").length, 50)
+    assert.match(find("tbody").textContent, /Claude Code/)
+    await press(action("Show 50 more"))
+    assert.equal(document.querySelectorAll("tbody tr").length, 51)
+    await press(byName("Refresh usage"))
+    assert.match(find('[data-slot="settings-page"]').textContent, /\$15/)
+    assert.ok(byName("Refresh usage").disabled)
+    await act(async () => next.resolve(Response.json({ usage: { ...totals, cost_micros: 20e6 } })))
+    assert.match(find('[data-slot="settings-page"]').textContent, /\$20/)
+    await press(byName("Refresh usage"))
+    assert.match(find('[data-slot="settings-page"]').textContent, /\$20/)
+    assert.equal(byName("Refresh usage").disabled, false)
+  })
+
+  await t.test("Access rolls back a failed optimistic switch and deduplicates the model list", async t => {
+    const policy = { allow_model_selection: false, show_execution_details: false, allow_multi_agent: true }
+    const pending = Promise.withResolvers()
+    const { sent, reload } = await shell(t, { policy, allowed_models: ["existing"] }, pending.promise)
+    await press(byName("Access"))
+    assert.equal(find("#allowed-models"), null)
+    await press(find("#allow_model_selection"))
+    assert.ok(find("#allowed-models").disabled)
+    assert.match(find('[data-slot="settings-page"]').textContent, /Saving…/)
+    await act(async () => pending.resolve(Response.json({}, { status: 400 })))
+    assert.equal(find("#allowed-models"), null)
+    assert.equal(reload.mock.callCount(), 0)
+    assert.match(find('[data-slot="settings-page"]').textContent, /Not saved/)
+    await press(find("#allow_model_selection"))
+    assert.equal(action("Save models"), undefined)
+    await input(find("#allowed-models"), "existing, other\nother")
+    await press(action("Save models"))
+    assert.equal(reload.mock.callCount(), 2)
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/policy", {
+      policy: { ...policy, allow_model_selection: true }, allowed_models: ["existing", "other"],
+    }])
+    assert.equal(action("Save models"), undefined)
+  })
+
+  await t.test("account menu probes inline and nested edit or delete can be dismissed independently", async t => {
+    const account = { id: "12345678-secret", pool_id: "p", status: "healthy", priority: 0, engine_family: "claude",
+      auth_kind: "oauth_subscription", metadata: { label: "Team" }, base_url: "https://example.org" }
+    const { sent, close } = await shell(t, { pools: [{ id: "p", name: "Default" }] }, { accounts: [account] },
+      { ok: true, latency_ms: 142 }, null, { pools: [] }, { accounts: [] })
+    await press(byName("Providers"))
+    const page = find('[data-slot="settings-page"]')
+    assert.doesNotMatch(page.textContent, /12345678|Priority |Default|OAuth|PKCE/)
+    assert.match(page.textContent, /Team/)
+    const menu = async label => {
+      await key(byName("Account actions"), "Enter")
+      await press([...document.querySelectorAll("[role=menuitem]")].find(node => node.textContent === label))
+    }
+    await menu("Test connection")
+    assert.match(page.textContent, /Connected · 142 ms/)
+    await menu("Edit account")
+    assert.equal(document.querySelectorAll('[role="dialog"]').length, 2)
+    assert.ok(action("Save changes").disabled)
+    const secret = find('input[name="secret"]')
+    assert.equal(secret.type, "password")
+    await input(secret, "temporary")
+    assert.equal(action("Save changes").disabled, false)
+    await input(secret, "")
+    assert.equal(action("Save changes").disabled, true)
+    await key(find("#account-status"), "Enter")
+    const disabled = [...document.querySelectorAll("[role=option]")].find(option => option.textContent === "Disabled")
+    await key(disabled, "Enter")
+    assert.equal(action("Save changes").disabled, false)
+    await key(secret, "Escape")
+    assert.equal(document.querySelectorAll('[role="dialog"]').length, 1)
+    assert.equal(close.mock.callCount(), 0)
+    await menu("Delete account")
+    assert.equal(sent.length, 3)
+    await press(action("Delete"))
+    assert.deepEqual(sent[3], ["DELETE", "/api/admin/accounts?id=12345678-secret", undefined])
+    assert.equal(byName("Account actions"), null)
+  })
+
+  await t.test("leaving Providers aborts an in-flight sign-in and ignores any late response", async t => {
+    const pending = Promise.withResolvers()
+    const { sent } = await shell(t, { pools: [{ id: "p" }] }, { accounts: [] }, pending.promise)
+    await search("codex")
+    await press(action("Continue with ChatGPT"))
+    const { signal } = fetch.mock.calls.at(-1).arguments[1]
+    assert.equal(signal.aborted, false)
+    await press(byName("General"))
+    assert.equal(signal.aborted, true)
+    await act(async () => pending.resolve(Response.json(device)))
+    assert.equal(sent.length, 3)
+    assert.equal(find("code"), null)
+  })
+
+  await t.test("chat draft and keyboard focus survive Settings and the mobile sidebar closes before opening", async t => {
+    const { AppShell } = await server.ssrLoadModule("/src/components/layout/AppShell.tsx")
+    mockRequests(t, [{ threads: [] }])
+    const app = createRoot(container)
+    const config = { user: { role: "admin", username: "Admin" }, policy: {}, sandbox: { state: "paused" } }
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(AppShell, { config })))
+    const draft = byName("Message")
+    await input(draft, "unfinished message")
+    draft.focus()
+    await key(draft, ",", { ctrlKey: true })
+    assert.ok(byName("Close settings"))
+    await key(document.activeElement, "Escape")
+    assert.equal(document.activeElement, draft)
+    assert.equal(byName("Message").value, "unfinished message")
+    await press(byName("Toggle sidebar"))
+    const gear = find('button[aria-label="Settings"]')
+    assert.match(gear.title, /^Settings \((Ctrl\+|⌘),\)$/)
+    await press(gear)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(find('[data-slot="sheet-content"]'), null)
+    assert.ok(byName("Close settings"))
+    await press(byName("Close settings"))
+    assert.equal(document.activeElement, byName("Toggle sidebar"))
+    assert.equal(byName("Message").value, "unfinished message")
+  })
+
+  await t.test("non-admins retain the theme toggle without access to Settings", async t => {
+    const { AppShell } = await server.ssrLoadModule("/src/components/layout/AppShell.tsx")
+    mockRequests(t, [{ threads: [] }])
+    const app = createRoot(container)
+    const config = { user: { role: "user", username: "Member" }, policy: {}, sandbox: { state: "paused" } }
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(ThemeProvider, null, createElement(AppShell, { config }))))
+    await key(byName("Message"), ",", { metaKey: true })
+    assert.equal(byName("Close settings"), null)
+    await press(byName("Toggle sidebar"))
+    assert.equal(find('button[aria-label="Settings"]'), null)
+    const before = localStorage.getItem("yumibot.theme")
+    await press(find('button[aria-label^="Theme:"]'))
+    assert.notEqual(localStorage.getItem("yumibot.theme"), before)
   })
 })

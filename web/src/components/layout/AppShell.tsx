@@ -24,6 +24,7 @@ export function AppShell({ config, reload, logout }: Props) {
   const [sidebar, setSidebar] = useState(wide.matches)
   const [cloud, setCloud] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const afterSheet = useRef(false)
   const admin = config.user.role === "admin"
   const showSettings = admin && settingsOpen
   const returnFocus = useRef<HTMLElement | null>(null)
@@ -75,21 +76,23 @@ export function AppShell({ config, reload, logout }: Props) {
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.repeat) return
       const toggle = (event.metaKey || event.ctrlKey) && event.key === ","
-      if (!toggle && !(settingsOpen && event.key === "Escape")) return
-      // Let Radix dismiss its active dialog or select before handling page navigation.
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="listbox"]')) return
+      if (!toggle) return
+      // Radix owns Escape and the focus stack for all nested layers.
+      if (document.querySelector('[role="dialog"]:not([data-slot="settings-shell"],[data-slot="sheet-content"]), [role="alertdialog"], [role="listbox"], [role="menu"]')) return
       event.preventDefault()
       if (settingsOpen) setSettingsOpen(false)
       else openSettings()
     }
     window.addEventListener("keydown", shortcut, true)
     return () => window.removeEventListener("keydown", shortcut, true)
-  }, [admin, settingsOpen, desktop])
+  }, [admin, settingsOpen, desktop, sidebar])
 
   function openSettings() {
     returnFocus.current = document.activeElement as HTMLElement
-    if (!desktop) setSidebar(false)
-    setSettingsOpen(true)
+    if (!desktop && sidebar) {
+      afterSheet.current = true
+      setSidebar(false)
+    } else setSettingsOpen(true)
   }
 
   const nav = <Sidebar user={config.user} threads={threads ?? []} current={current}
@@ -98,15 +101,20 @@ export function AppShell({ config, reload, logout }: Props) {
 
   return (
     <>
-      {showSettings && <Suspense fallback={<p role="status" className="p-6 text-muted-foreground">Loading settings…</p>}>
+      {showSettings && <Suspense fallback={<p role="status" className="fixed inset-0 z-50 bg-background/60 p-6 text-muted-foreground">Loading settings…</p>}>
         <AdminSettings close={() => setSettingsOpen(false)} reload={reload} />
       </Suspense>}
-      {/* Preserve drafts, uploads and the live conversation while Settings owns the viewport. */}
-      <div className="flex h-dvh overflow-hidden" hidden={showSettings}>
+      {/* Preserve drafts, uploads and the live conversation beneath the Settings dialog. */}
+      <div className="flex h-dvh overflow-hidden [--text-sm:0.8125rem]">
         {desktop ? sidebar && <div className="w-60 shrink-0 border-r">{nav}</div> : (
           <Sheet open={sidebar} onOpenChange={setSidebar}>
             <SheetContent side="left" aria-describedby={undefined} className="w-72"
-              onCloseAutoFocus={e => { if (settingsOpen) e.preventDefault() }}>
+              onCloseAutoFocus={e => {
+                if (!afterSheet.current) return
+                e.preventDefault()
+                afterSheet.current = false
+                setSettingsOpen(true)
+              }}>
               <SheetTitle className="sr-only">Chats</SheetTitle>{nav}
             </SheetContent>
           </Sheet>

@@ -24,7 +24,7 @@ function UserCode({ code }: { code: string }) {
 
   return (
     <div className="space-y-1 text-center">
-      <p className="text-xs text-muted-foreground">Enter this code on the sign-in page</p>
+      <p className="text-xs leading-[18px] text-muted-foreground">Enter this code on the sign-in page</p>
       <div className="flex items-center justify-center gap-2">
         <code className="font-mono text-lg font-semibold tracking-[0.2em] wrap-anywhere select-all">{code}</code>
         <Button type="button" variant="ghost" size="icon-sm" onClick={copyCode}
@@ -49,12 +49,12 @@ export function OAuthStep({ flow, busy, cancel }: Props) {
       <Button asChild className={device ? "justify-self-center" : "justify-self-start"}>
         <a href={url} target="_blank" rel="noopener noreferrer">Open sign-in page <ArrowUpRight /></a>
       </Button>
-      {device ? <p role="status" className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
+      {device ? <p role="status" className="flex items-center justify-center gap-2 text-xs leading-[18px] text-muted-foreground">
         <LoaderCircle className="size-3.5 shrink-0 motion-safe:animate-spin" />Waiting for browser confirmation…
       </p> : <Input name="callback" type="password" autoComplete="off" aria-label={placeholder}
         placeholder={placeholder} required pattern=".*\S.*" disabled={busy} />}
       <div className={device ? "justify-self-center" : "flex justify-end gap-2"}>
-        <Button type="button" variant="ghost" onClick={cancel} disabled={busy}>Cancel</Button>
+        <Button type="button" variant="ghost" onClick={cancel}>Cancel</Button>
         {!device && <Button type="submit" disabled={busy}>{busy ? "Connecting…" : "Connect"}</Button>}
       </div>
     </div>

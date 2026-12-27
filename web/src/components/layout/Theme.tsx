@@ -4,10 +4,10 @@ import { Toaster } from "sonner"
 import { Button } from "@/components/ui/button"
 
 const nextMode = { system: "light", light: "dark", dark: "system" } as const
-type Mode = keyof typeof nextMode
+export type Mode = keyof typeof nextMode
 const icons = { system: Monitor, light: Sun, dark: Moon }
 const storageKey = "yumibot.theme"
-const Theme = createContext<{ mode: Mode; cycle: () => void }>({ mode: "system", cycle: () => {} })
+const Theme = createContext<{ mode: Mode; setTheme: (mode: Mode) => void; cycle: () => void }>({ mode: "system", setTheme: () => {}, cycle: () => {} })
 
 function initialMode(): Mode {
   try {
@@ -31,14 +31,15 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => scheme.removeEventListener("change", sync)
   }, [mode])
 
-  function cycle() {
-    const next = nextMode[mode]
+  function setTheme(next: Mode) {
     setMode(next)
     try { localStorage.setItem(storageKey, next) } catch { /* Keep the preference for this session. */ }
   }
 
-  return <Theme value={{ mode, cycle }}>{children}<Toaster theme={mode} /></Theme>
+  return <Theme value={{ mode, setTheme, cycle: () => setTheme(nextMode[mode]) }}>{children}<Toaster theme={mode} /></Theme>
 }
+
+export function useTheme() { return useContext(Theme) }
 
 export function ThemeButton() {
   const { mode, cycle } = useContext(Theme)

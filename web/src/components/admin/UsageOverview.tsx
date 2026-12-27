@@ -2,60 +2,67 @@ import { useState } from "react"
 import { RefreshCw } from "lucide-react"
 import { admin } from "@/api/client"
 import { Button } from "@/components/ui/button"
-import { SettingRow, SettingSection } from "./SettingSection"
+import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
+import { providers } from "./providers"
 import { useSettings } from "./useSettings"
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 })
 
 export function UsageOverview() {
   const [limit, setLimit] = useState(50)
-  const { data: usage, refresh, fallback } = useSettings(admin.usage)
+  const { data: usage, refresh, refreshing, fallback } = useSettings(admin.usage)
   if (!usage) return fallback
 
   const totals = [
-    ["API cost", dollars.format(usage.cost_micros / 1e6)],
-    ["Input tokens", usage.input_tokens.toLocaleString()],
-    ["Output tokens", usage.output_tokens.toLocaleString()],
+    ["cost", "API cost", dollars.format(usage.cost_micros / 1e6)],
+    ["input", "Input tokens", usage.input_tokens.toLocaleString()],
+    ["output", "Output tokens", usage.output_tokens.toLocaleString()],
   ]
   const attempts = usage.attempts ?? []
   const recent = attempts.slice(-limit).reverse()
 
   return (
-    <section className="space-y-6">
-      <SettingSection title={<span className="flex items-center justify-between">
-        Totals
-        <Button size="icon-sm" variant="outline" aria-label="Refresh usage" onClick={refresh}><RefreshCw /></Button>
-      </span>}>
-        {totals.map(([name, value]) => (
-          <SettingRow key={name} title={name} control={<span className="font-mono font-medium tabular-nums">{value}</span>} />
-        ))}
-      </SettingSection>
-      <SettingSection title="Recent attempts">
-        {recent.length ? (
-          <div className="overflow-auto">
-            <table className="w-full text-right whitespace-nowrap">
-              <thead className="bg-muted text-muted-foreground">
-                <tr className="[&>th]:p-3 [&>th]:font-normal">
-                  <th className="text-left">Engine</th><th>Status</th><th>Input</th><th>Output</th><th>Cost</th>
-                </tr>
-              </thead>
-              <tbody>
-                {recent.map(row => (
-                  <tr key={row.id} className="border-t [&>td]:px-3 [&>td]:py-2.5 [&>td:nth-child(n+3)]:font-mono [&>td:nth-child(n+3)]:tabular-nums">
-                    <td className="text-left">{row.engine}</td>
-                    <td className="text-muted-foreground">{row.status}</td>
-                    <td>{row.input_tokens.toLocaleString()}</td><td>{row.output_tokens.toLocaleString()}</td>
-                    <td>{dollars.format(row.cost_micros / 1e6)}</td>
+    <>
+      <SettingsSection title="Workspace usage" action={
+        <Button size="icon-sm" variant="ghost" aria-label="Refresh usage" disabled={refreshing}
+          className="text-muted-foreground" onClick={refresh}>
+          <RefreshCw className={refreshing ? "motion-safe:animate-spin" : undefined} />
+        </Button>
+      }>
+        <SettingsGroup>
+          {totals.map(([target, name, value]) => (
+            <SettingsRow key={target} target={target} title={name} control={<span className="tabular-nums">{value}</span>} />
+          ))}
+        </SettingsGroup>
+      </SettingsSection>
+      <SettingsSection title="Recent attempts" target="attempts">
+        <SettingsGroup className="overflow-hidden">
+          {recent.length ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-right whitespace-nowrap tabular-nums">
+                <thead className="bg-muted/30 text-xs text-muted-foreground">
+                  <tr className="[&>th]:px-4 [&>th]:py-3 [&>th]:font-medium">
+                    <th className="text-left">Provider</th><th>Status</th><th>Input</th><th>Output</th><th>Cost</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : <p className="p-4 text-muted-foreground">No requests yet.</p>}
-      </SettingSection>
-      {attempts.length > limit && (
-        <Button size="sm" variant="outline" onClick={() => setLimit(limit + 50)}>Show older attempts</Button>
-      )}
-    </section>
+                </thead>
+                <tbody>
+                  {recent.map(row => (
+                    <tr key={row.id} className="border-t border-border/50 [&>td]:px-4 [&>td]:py-2.5">
+                      <td className="text-left">{providers.find(p => p.engine === row.engine)?.name ?? row.engine}</td>
+                      <td className="text-muted-foreground">{row.status}</td>
+                      <td>{row.input_tokens.toLocaleString()}</td><td>{row.output_tokens.toLocaleString()}</td>
+                      <td>{dollars.format(row.cost_micros / 1e6)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : <p className="p-4 text-muted-foreground">No requests yet.</p>}
+          {attempts.length > limit && <footer className="flex justify-center p-2">
+            <Button variant="ghost" onClick={() => setLimit(limit + 50)}>Show 50 more</Button>
+          </footer>}
+        </SettingsGroup>
+      </SettingsSection>
+    </>
   )
 }

@@ -1,4 +1,4 @@
-import { LogOut, Orbit, Settings2, SquarePen, Trash2 } from "lucide-react"
+import { LogOut, Orbit, Settings, SquarePen, Trash2 } from "lucide-react"
 import type { Thread, User } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { Confirm } from "@/components/ui/confirm"
@@ -45,18 +45,17 @@ export function Sidebar({ user, threads, current, select, remove, openSettings, 
         ))}
       </nav>
       <footer className="space-y-1 border-t pt-2 text-muted-foreground">
-        {user.role === "admin" && (
-          <Button variant="ghost" aria-keyshortcuts="Meta+, Control+," onClick={openSettings}
-            className="h-8 w-full justify-start text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground has-[>svg]:px-2">
-            <Settings2 /> Settings
-            <kbd aria-hidden className="ml-auto font-mono text-[11px] opacity-60">⌘,</kbd>
-          </Button>
-        )}
         <div className="flex items-center pl-1">
           <span className="grid size-6 place-items-center rounded-md bg-accent text-xs font-medium text-foreground uppercase">
             {user.username.slice(0, 1)}
           </span>
           <span className="ml-2 flex-1 truncate font-medium text-foreground">{user.username}</span>
+          {user.role === "admin" && (
+            <Button variant="ghost" size="icon-sm" aria-label="Settings" aria-keyshortcuts="Meta+, Control+,"
+              title={/Mac/i.test(navigator.platform) ? "Settings (⌘,)" : "Settings (Ctrl+,)"} onClick={openSettings}>
+              <Settings />
+            </Button>
+          )}
           <ThemeButton />
           <Button size="icon-sm" variant="ghost" title="Sign out" aria-label="Sign out" onClick={logout}>
             <LogOut className="size-3.5" />

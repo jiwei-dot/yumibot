@@ -1,20 +1,27 @@
 import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
+import { reportError } from "@/lib/utils"
 
 export function useSettings<T>(load: () => Promise<T>) {
   const [data, setData] = useState<T>()
   const [attempt, setAttempt] = useState(0)
   const [failed, setFailed] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
 
   useEffect(() => {
     let live = true
     load().then(result => { if (live) setData(result) })
-      .catch(() => { if (live) setFailed(true) })
+      .catch(error => {
+        if (!live) return
+        setFailed(true)
+        if (attempt) reportError(error)
+      })
+      .finally(() => { if (live) setRefreshing(false) })
     return () => { live = false }
   }, [load, attempt])
 
   function refresh() {
-    setData(undefined)
+    setRefreshing(data !== undefined)
     setFailed(false)
     setAttempt(n => n + 1)
   }
@@ -26,5 +33,5 @@ export function useSettings<T>(load: () => Promise<T>) {
     </div>
   ) : <p role="status" className="text-muted-foreground">Loading…</p>
 
-  return { data, setData, refresh, fallback }
+  return { data, setData, refresh, refreshing, loading: data === undefined && !failed, fallback }
 }

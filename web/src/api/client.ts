@@ -27,7 +27,7 @@ async function request<T = void>(path: string, method = "GET", data?: unknown, s
       const signIn = path === "/admin/oauth/start" || path === "/admin/oauth/complete"
       if (typeof error?.message === "string" && !path.startsWith("/admin/accounts")
         && (!signIn || oauthDiagnostics.has(error.code))) {
-        message = error.message
+        message = signIn ? error.message.replaceAll("System & Network", "Settings → Network") : error.message
       }
     } catch { /* Never expose raw server errors. */ }
     throw new Error(message)
@@ -84,6 +84,7 @@ export const admin = {
   savePolicy: (data: Settings) => request("/admin/policy", "PUT", data),
   users: () => request<{ users: User[] }>("/admin/users"),
   quota: (id: string, data: Quota) => request("/admin/quotas/" + encode(id), "PUT", data),
+  resetQuota: (id: string) => request("/admin/quotas/" + encode(id), "DELETE"),
   defaultQuota: () => request<Quota>("/admin/quotas/default"),
   saveDefaultQuota: (data: Quota) => request("/admin/quotas/default", "PUT", data),
   network: () => request<NetworkSettings>("/admin/network"),

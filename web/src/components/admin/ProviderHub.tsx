@@ -1,11 +1,13 @@
-import { useRef, useState } from "react"
+import { useContext, useEffect, useRef, useState } from "react"
 import { admin } from "@/api/client"
-import type { Pool } from "@/api/types"
+import type { Account, Pool } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
+import { SearchDestination, SettingsGroup, SettingsSection, useSearchTarget } from "@/components/settings/SettingsLayout"
+import { AccountPools } from "./AccountPools"
 import { ProviderDetail } from "./ProviderDetail"
 import { providerIcons } from "./ProviderIcons"
-import { providers } from "./providers"
+import { providers, type Provider } from "./providers"
 import { useSettings } from "./useSettings"
 
 async function inventory() {
@@ -13,9 +15,43 @@ async function inventory() {
   return { pools: pools ?? [], accounts: accounts ?? [] }
 }
 
+function ProviderButton({ provider, accounts, active, select }: {
+  provider: Provider
+  accounts: Account[]
+  active: boolean
+  select: () => void
+}) {
+  const ref = useSearchTarget<HTMLButtonElement>(provider.engine)
+  const Icon = providerIcons[provider.engine]
+  const rows = accounts.filter(a => a.engine_family === provider.engine)
+  const count = rows.filter(a => a.status === "healthy").length
+  const warning = rows.some(a => a.status === "unhealthy")
+  const summary = warning ? "Needs attention" : count ? `${count} connected` : "Not connected"
+  return (
+    <Button ref={ref} variant="ghost" aria-current={active ? "true" : undefined} onClick={select}
+      className={cn("h-auto justify-start gap-2.5 py-2.5 text-left has-[>svg]:px-2 sm:h-auto @min-[48rem]/providers:w-full",
+        active && "bg-sidebar-row-selected hover:bg-sidebar-row-selected dark:hover:bg-sidebar-row-selected")}>
+      <span className="grid size-8 shrink-0 place-items-center"><Icon className="size-5" /></span>
+      <span className="flex flex-col">
+        {provider.name}
+        {provider.subtitle && <span className="text-xs leading-[18px] font-normal text-muted-foreground">{provider.subtitle}</span>}
+        <span className="flex items-center gap-1.5 text-xs leading-[18px] font-normal text-muted-foreground tabular-nums">
+          <span className={cn("size-1.5 rounded-full", warning ? "bg-amber-500" : count ? "bg-emerald-500" : "bg-muted-foreground/40")} />
+          {summary}
+        </span>
+      </span>
+    </Button>
+  )
+}
+
 export function ProviderHub() {
   const { data, setData, refresh, fallback } = useSettings(inventory)
   const [selected, setSelected] = useState(providers[0])
+  const destination = useContext(SearchDestination)
+  useEffect(() => {
+    const match = providers.find(provider => provider.engine === destination.target?.split(":")[0])
+    if (match) setSelected(match)
+  }, [destination])
   const creating = useRef<Promise<string> | null>(null)
 
   async function createPool() {
@@ -36,32 +72,17 @@ export function ProviderHub() {
   }
 
   return (
-    <div className="flex flex-col gap-6 md:flex-row lg:gap-8">
-      <nav aria-label="Providers" className="shrink-0 space-y-1 md:w-52">
-        {providers.map(provider => {
-          const Icon = providerIcons[provider.engine]
-          const count = data.accounts.filter(a => a.engine_family === provider.engine && a.status === "healthy").length
-          const active = selected === provider
-          return (
-            <Button key={provider.engine} variant="ghost" aria-current={active ? "true" : undefined}
-              onClick={() => setSelected(provider)}
-              className={cn("h-auto w-full justify-start rounded-lg px-2.5 py-2 text-left",
-                active ? "bg-foreground/[0.08] hover:bg-foreground/[0.08] dark:hover:bg-foreground/[0.08]"
-                  : "hover:bg-foreground/[0.04] dark:hover:bg-foreground/[0.04]")}>
-              <span className="grid w-7 shrink-0 place-items-center"><Icon className="size-5" /></span>
-              <span className="flex min-w-0 flex-1 flex-col">
-                {provider.name}
-                {provider.subtitle && <span className="text-xs font-normal text-muted-foreground">{provider.subtitle}</span>}
-              </span>
-              <span className="flex items-center gap-1.5 text-xs font-normal text-muted-foreground tabular-nums">
-                <span className={cn("size-1.5 rounded-full", count ? "bg-emerald-500" : "bg-muted-foreground/40")} />
-                {count}<span className="sr-only"> connected</span>
-              </span>
-            </Button>
-          )
-        })}
-      </nav>
-      <ProviderDetail key={selected.engine} provider={selected} {...data} ensurePool={ensurePool} refresh={refresh} />
-    </div>
+    <SettingsSection title="Providers" description="Yumi uses available subscriptions first, then API keys.">
+      <SettingsGroup className="@container/providers">
+        <div className="@min-[48rem]/providers:grid @min-[48rem]/providers:grid-cols-[15rem_minmax(0,1fr)]">
+          <nav aria-label="Providers" className="flex gap-1 overflow-x-auto border-b border-border/60 p-2 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0">
+            {providers.map(provider => <ProviderButton key={provider.engine} provider={provider} accounts={data.accounts}
+              active={selected === provider} select={() => setSelected(provider)} />)}
+          </nav>
+          <ProviderDetail key={selected.engine} provider={selected} {...data} ensurePool={ensurePool} refresh={refresh} />
+        </div>
+      </SettingsGroup>
+      <AccountPools {...data} refresh={refresh} />
+    </SettingsSection>
   )
 }
