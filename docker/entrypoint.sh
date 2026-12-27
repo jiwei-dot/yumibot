@@ -21,6 +21,10 @@ for ((i=0; i<100; i++)); do
     sleep 0.1
 done
 xdpyinfo -display "$DISPLAY" >/dev/null
+# Clear stale Chrome profile locks left behind by prior container hostnames.
+rm -f "$HOME/.config/google-chrome/SingletonLock" \
+      "$HOME/.config/google-chrome/SingletonSocket" \
+      "$HOME/.config/google-chrome/SingletonCookie"
 dbus-run-session -- startxfce4 &
 x11vnc -display "$DISPLAY" -rfbauth "$passwd_file" -rfbport 5900 -forever -shared &
 RUNNER_TOKEN="$RUNNER_TOKEN" turn-runner &

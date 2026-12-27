@@ -56,7 +56,7 @@ func NewManager(cfg Config) *Manager {
 		cfg.CPUs = 2
 	}
 	if cfg.PidsLimit <= 0 {
-		cfg.PidsLimit = 256
+		cfg.PidsLimit = 1024
 	}
 	if cfg.LogMaxSize == "" {
 		cfg.LogMaxSize = "10m"

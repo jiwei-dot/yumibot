@@ -159,9 +159,9 @@ func (m *Manager) start(ctx context.Context, d *desktop) error {
 		return err
 	}
 	token, password := rand.Text()+rand.Text(), rand.Text()
-	args := []string{"run", "-d", "--name", d.name(), "--label", "yumibot.user=" + d.user, "--network", network,
+	args := []string{"run", "-d", "--name", d.name(), "--hostname", "yumibot-desktop", "--label", "yumibot.user=" + d.user, "--network", network,
 		"--user", "ubuntu", "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL",
-		"--pids-limit", strconv.Itoa(cfg.PidsLimit), "--memory", strconv.Itoa(cfg.MemoryMB) + "m",
+		"--pids-limit", strconv.Itoa(cfg.PidsLimit), "--memory", strconv.Itoa(cfg.MemoryMB) + "m", "--shm-size", "512m",
 		"--cpus", strconv.FormatFloat(cfg.CPUs, 'f', -1, 64),
 		"--log-driver", "json-file", "--log-opt", "max-size=" + cfg.LogMaxSize, "--log-opt", "max-file=" + cfg.LogMaxFile,
 		"-p", "127.0.0.1:0:8080", "-p", "127.0.0.1:0:5900",

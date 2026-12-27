@@ -174,9 +174,9 @@ func TestRuntimeIsolation(t *testing.T) {
 				t.Fatal("missing or reused sandbox secret")
 			}
 			base := filepath.Join(m.cfg.DataDir, "users", "u1")
-			want := []string{"run", "-d", "--name", "yumibot-u1", "--label", "yumibot.user=u1", "--network", "yumibot-net-u1",
+			want := []string{"run", "-d", "--name", "yumibot-u1", "--hostname", "yumibot-desktop", "--label", "yumibot.user=u1", "--network", "yumibot-net-u1",
 				"--user", "ubuntu", "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL",
-				"--pids-limit", "256", "--memory", "1536m", "--cpus", "1.25", "--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
+				"--pids-limit", "1024", "--memory", "1536m", "--shm-size", "512m", "--cpus", "1.25", "--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
 				"-p", "127.0.0.1:0:8080", "-p", "127.0.0.1:0:5900", "--env", "RUNNER_TOKEN=" + token, "--env", "VNC_PASSWORD=" + password,
 				"--add-host", "gateway.local:host-gateway", "--add-host", "delegate.local:host-gateway",
 				"-v", base + "/workspace:/workspace", "-v", base + "/home:/home/ubuntu"}
