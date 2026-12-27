@@ -1,28 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_URL="${1:-http://127.0.0.1:8090}"
-CURL_ARGS=(--noproxy '*' -fsS --max-time 10)
+BASE_URL=${1:-${BASE_URL:-http://127.0.0.1:8090}}
+BASE_URL=${BASE_URL%/}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 
-echo "[1/5] Checking /healthz ..."
-curl "${CURL_ARGS[@]}" "${BASE_URL}/healthz" | grep -q '"ok":true'
+fail() {
+    echo "FAIL: GET $path — $*" >&2
+    exit 1
+}
 
-echo "[2/5] Checking /readyz ..."
-curl "${CURL_ARGS[@]}" "${BASE_URL}/readyz" | grep -q '"ready":true'
+get() {
+    path=$1
+    local status
+    status=$(curl --disable --noproxy '*' --silent --show-error --max-time 10 \
+        --dump-header "$tmp/headers" --output "$tmp/body" \
+        --write-out '%{http_code}' "$BASE_URL$path")
+    [[ $status == "$2" ]] || fail "expected HTTP $2, got $status"
+}
 
-echo "[3/5] Checking security headers ..."
-headers="$(curl --noproxy '*' -fsSI --max-time 10 "${BASE_URL}/")"
-echo "$headers" | grep -iq 'X-Content-Type-Options: nosniff'
-echo "$headers" | grep -iq 'X-Frame-Options: DENY'
+header() {
+    grep -Eiq "^$1:[[:space:]]*$2[[:space:]]*$" "$tmp/headers" || fail "missing or invalid $1"
+}
 
-echo "[4/5] Checking /api/auth/me ..."
-curl "${CURL_ARGS[@]}" "${BASE_URL}/api/auth/me" | grep -q '"user"'
+get / 200
+header Content-Type 'text/html(;.*)?'
+header X-Content-Type-Options nosniff
+header Cache-Control no-store
 
-echo "[5/5] Checking unauthenticated /api/sandbox returns 401 ..."
-status="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 10 "${BASE_URL}/api/sandbox")"
-if [[ "$status" != "401" ]]; then
-  echo "FAIL: expected 401 on unauthenticated /api/sandbox, got ${status}" >&2
-  exit 1
+get /api/auth/status 200
+header Content-Type 'application/json(;.*)?'
+grep -Eq '"initialized"[[:space:]]*:[[:space:]]*(true|false)' "$tmp/body" || fail 'missing initialized flag'
+
+get '/oauth/callback?code=smoke-test&state=smoke-test' 200
+header Content-Type 'text/html(;.*)?'
+header Referrer-Policy no-referrer
+header Content-Security-Policy ".*script-src[[:space:]]+'nonce-[^']+'.*"
+if grep -Fq 'smoke-test' "$tmp/body" "$tmp/headers"; then
+    fail 'callback echoed code or state'
 fi
 
-echo "PASS: all Zeno v2 smoke checks passed against ${BASE_URL}"
+for endpoint in /api/bootstrap /api/sandbox /api/admin/invites; do
+    get "$endpoint" 401
+done
+
+echo "PASS: all YumiBot v3 smoke checks passed against ${BASE_URL}"

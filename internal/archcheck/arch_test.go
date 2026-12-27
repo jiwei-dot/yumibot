@@ -274,3 +274,34 @@ func TestZeroHackBan(t *testing.T) {
 		}
 	})
 }
+
+func TestNoLegacyV2Artifacts(t *testing.T) {
+	for _, path := range []string{
+		"deploy/zeno.env.example",
+		"deploy/zeno.service",
+		"scripts/deploy-public.sh",
+		"docker/guest-agent",
+		"internal/server/dist",
+	} {
+		if _, err := os.Lstat(filepath.Join(root, path)); err == nil {
+			t.Errorf("legacy v2 artifact must be removed: %s", path)
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+
+	for path, banned := range map[string][]string{
+		"scripts/smoke-check.sh": {"/healthz", "/readyz", "Zeno v2"},
+		"docker-compose.yml":     {"GATEWAY_GEMINI_"},
+	} {
+		src, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, term := range banned {
+			if bytes.Contains(src, []byte(term)) {
+				t.Errorf("%s: remove legacy reference %q", path, term)
+			}
+		}
+	}
+}
