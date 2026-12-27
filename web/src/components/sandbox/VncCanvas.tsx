@@ -1,6 +1,5 @@
 import { Moon, Power, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { cn } from "@/lib/utils"
 import type { Vnc } from "./useVnc"
 
 export interface StageProps {
@@ -27,14 +26,11 @@ function StageStatus({ vnc, running, busy, wake }: StageProps) {
   return "Connecting…"
 }
 
-export function VncCanvas({ fullscreen, ...stage }: StageProps & { fullscreen?: boolean }) {
+export function VncCanvas(stage: StageProps) {
   const { vnc, running, busy } = stage
   return (
-    <div data-slot="desktop-stage" className={cn(
-      "relative mx-auto aspect-video w-full overflow-hidden rounded-xl bg-muted ring-1 ring-border/60",
-      fullscreen ? "max-w-[calc((100dvh-5rem)*16/9)]" : "max-h-[45dvh] max-w-[80dvh]",
-    )}>
-      <div ref={fullscreen ? vnc.dialogHost : vnc.previewHost} className="absolute inset-0" />
+    <div data-slot="desktop-stage" className="absolute inset-0 overflow-hidden bg-muted">
+      <div ref={vnc.setHost} className="absolute inset-0" inert={!vnc.interactive} />
       {(busy || !running || vnc.connection !== "connected") && (
         <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-muted text-sm text-muted-foreground">
           <StageStatus {...stage} />
