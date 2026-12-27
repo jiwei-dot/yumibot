@@ -293,4 +293,42 @@ test("turn projection and mounted chat", async t => {
     assert.equal(ext.hasAttribute("download"), false)
     assert.match(container.querySelector("code").textContent, /sandbox:\/workspace\/literal\.png/)
   })
+
+  await t.test("sending renders the user prompt optimistically and rolls back cleanly on error", async t => {
+    const { ChatThread } = await server.ssrLoadModule("/src/components/chat/ChatThread.tsx")
+    captureSocket(t)
+    const sendPromise = Promise.withResolvers()
+    let calls = 0
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      calls++
+      if (init?.method === "POST" && String(url).endsWith("/turns")) return sendPromise.promise
+      return Response.json({ turns: [] })
+    })
+    const render = mount(t, ChatThread)
+    const config = {
+      user: { id: "u", role: "user" },
+      policy: { allow_model_selection: false, show_execution_details: false, allow_multi_agent: false },
+      model_catalog: [],
+    }
+    await render({ id: "t-opt", config, openProviders: () => {}, onCreated: () => {} })
+    const input = find('textarea[aria-label="Message"]')
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set
+    await act(async () => {
+      setter.call(input, "Instant message")
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+    await press(byName("Send"))
+    // Immediately cleared and rendered BEFORE the POST resolves!
+    assert.equal(input.value, "")
+    assert.match(container.textContent, /Instant message/)
+    assert.match(container.textContent, /Working…/)
+    // Now reject the POST -> rollback bubble and restore draft
+    await act(async () => {
+      sendPromise.resolve(new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500 }))
+      await new Promise(r => setTimeout(r, 0))
+    })
+    assert.equal(input.value, "Instant message")
+    assert.equal(container.querySelectorAll("article").length, 0)
+    assert.ok(calls >= 2)
+  })
 })

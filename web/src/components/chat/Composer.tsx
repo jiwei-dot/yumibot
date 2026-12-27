@@ -36,17 +36,21 @@ export function Composer({ config, running, onUpload, onSend, onStop, openProvid
 
   async function submit() {
     if (!canSend) return
+    const draft = prompt
+    const attached = files
+    setPrompt("")
+    setFiles([])
     setBusy(true)
     try {
       await onSend({
-        prompt: prompt.trim(),
+        prompt: draft.trim(),
         ...(selection.selected && { model: selection.selected.key }),
         ...(selection.effort && { effort: selection.effort }),
-        ...(files.length && { attachment_ids: files.map(f => f.attachment_id) }),
+        ...(attached.length && { attachment_ids: attached.map(f => f.attachment_id) }),
       })
-      setPrompt("")
-      setFiles([])
     } catch (error) {
+      setPrompt(prev => prev || draft)
+      setFiles(prev => prev.length ? prev : attached)
       reportError(error)
     } finally {
       setBusy(false)
@@ -72,7 +76,7 @@ export function Composer({ config, running, onUpload, onSend, onStop, openProvid
           {!!uploading && <LoaderCircle aria-label="Uploading" className="size-4 animate-spin" />}
         </div>
       )}
-      <Textarea value={prompt} onChange={e => setPrompt(e.target.value)} readOnly={busy && !running}
+      <Textarea value={prompt} onChange={e => setPrompt(e.target.value)}
         onKeyDown={e => {
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !matchMedia("(pointer: coarse)").matches) {
             e.preventDefault()

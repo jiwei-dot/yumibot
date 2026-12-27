@@ -73,8 +73,8 @@ export function ChatThread({ config, id, onCreated, openProviders }: Props) {
         {chat.offline && <p role="status" className="mb-2 text-center text-xs text-muted-foreground">Reconnecting…</p>}
         {!chat.loading && <Composer config={config} openProviders={openProviders} running={!!chat.running} onUpload={chat.upload}
           onStop={chat.stop} onSend={async input => {
-            await chat.send(input)
             sticky.current = true
+            await chat.send(input)
             scrollDown()
           }} />}
       </div>

@@ -16,6 +16,7 @@ export function useConversation(initial: string | undefined, created: (thread: T
   const revision = useRef(0)
   const reading = useRef(false)
   const sending = useRef(false)
+  const optimistic = useRef(0)
 
   // A socket frame can beat both the history snapshot and the POST response.
   function applyBuffered(turns: Turn[]) {
@@ -33,7 +34,11 @@ export function useConversation(initial: string | undefined, created: (thread: T
       if (version !== revision.current) return
       const snapshot = (turns ?? []).filter(turn => policy.current || !turn.parent_turn_id)
         .map(turn => projectTurn(turn, policy.current))
-      setTurns(applyBuffered(snapshot))
+      setTurns(prev => {
+        const merged = applyBuffered(snapshot)
+        const pendingLocal = sending.current ? prev.filter(t => t.turn_id.startsWith("pending-")) : []
+        return pendingLocal.length ? [...merged, ...pendingLocal] : merged
+      })
       setFailed(false)
     } catch (error) {
       if (version !== revision.current) return
@@ -79,22 +84,35 @@ export function useConversation(initial: string | undefined, created: (thread: T
   }
 
   async function send(input: TurnInput) {
-    const id = await ensureThread(input.prompt.slice(0, 60))
+    const tempId = `pending-${++optimistic.current}`
+    const placeholder: Turn = {
+      turn_id: tempId, prompt: input.prompt, status: "running", created_at: new Date().toISOString(), events: [],
+    }
     sending.current = true
+    setTurns(prev => [...prev, placeholder])
+    let sent = false
     try {
+      const id = await ensureThread(input.prompt.slice(0, 60))
       const { turn } = await api.send(id, input)
+      sent = true
       const next = projectTurn({ ...turn, prompt: input.prompt }, policy.current)
       const buffered = applyBuffered([next])
-      setTurns(prev => [...prev.filter(t => !buffered.some(item => item.turn_id === t.turn_id)), ...buffered])
+      setTurns(prev => [
+        ...prev.filter(t => t.turn_id !== tempId && !buffered.some(item => item.turn_id === t.turn_id)),
+        ...buffered,
+      ])
+    } catch (error) {
+      setTurns(prev => prev.filter(t => t.turn_id !== tempId))
+      throw error
     } finally {
       sending.current = false
-      void refresh()
+      if (sent) void refresh()
     }
   }
 
   // Only root turns carry the user prompt. Stop must cancel the whole task tree.
-  const running = turns.findLast(turn => !turn.parent_turn_id && active(turn.status))
-    ?? turns.findLast(turn => active(turn.status))
+  const running = turns.findLast(turn => !turn.parent_turn_id && !turn.turn_id.startsWith("pending-") && active(turn.status))
+    ?? turns.findLast(turn => !turn.turn_id.startsWith("pending-") && active(turn.status))
   useEffect(() => {
     if (!offline || !running) return
     const timer = window.setInterval(refresh, 5000)
