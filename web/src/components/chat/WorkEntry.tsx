@@ -35,19 +35,17 @@ export function WorkEntry({ item }: { item: WorkItem }) {
   const row = <>
     {item.phase === "failed" ? <CircleAlert aria-label="Failed" className="size-3.5 shrink-0 text-destructive" /> :
       <Icon aria-label={item.phase} className="size-3.5 shrink-0" />}
-    <span className="truncate" title={expandable ? undefined : label}>
-      {expandable && preview.length > 100 ? preview.slice(0, 99) + "…" : preview}
-    </span>
+    <span className="min-w-0 flex-1 truncate" title={expandable ? undefined : label}>{preview}</span>
   </>
   if (!expandable) return <li data-slot="trace-step" className="flex min-h-6 items-center gap-2">{row}</li>
   return (
     <li data-slot="trace-step">
       <Collapsible>
-        <CollapsibleTrigger className="group/step flex min-h-6 max-w-full items-center gap-2 rounded text-left hover:text-foreground">
+        <CollapsibleTrigger className="group/step flex min-h-6 w-full items-center gap-2 rounded text-left hover:text-foreground">
           {row}
-          <ChevronRight className="size-3.5 shrink-0 group-data-[state=open]/step:rotate-90" />
+          <ChevronRight className="size-3.5 shrink-0 transition-transform group-data-[state=open]/step:rotate-90" />
         </CollapsibleTrigger>
-        <CollapsibleContent className="py-1 pl-5">
+        <CollapsibleContent className="py-1 pl-5.5">
           {command ? <pre className="rounded-md bg-muted p-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere">
             {item.target || item.text}
           </pre> : <p className="whitespace-pre-wrap wrap-anywhere">{item.text}</p>}
