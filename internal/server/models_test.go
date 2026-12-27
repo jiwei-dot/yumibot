@@ -28,6 +28,8 @@ func (f *fixture) availability(t *testing.T, engines ...string) {
 				switch engine {
 				case "codex":
 					models = []modelcatalog.ModelOption{{ID: "gpt-5.4", Efforts: []string{"high", "xhigh"}}, {ID: "gpt-5.3-codex"}}
+				case "dsh":
+					models = []modelcatalog.ModelOption{{ID: "deepseek-flash", Efforts: []string{"off", "low", "high", "max"}, DefaultEffort: "high"}}
 				case "antigravity":
 					models = []modelcatalog.ModelOption{{ID: "gemini-2.5-pro"}}
 				}
@@ -48,7 +50,7 @@ func TestProviderCatalogAndAdmission(t *testing.T) {
 	f := setup(t)
 	a := f.register(t, "admin")
 	u := f.register(t, "other")
-	f.availability(t, "codex", "antigravity", "unknown")
+	f.availability(t, "codex", "antigravity", "dsh", "unknown")
 	thread := "/api/threads/" + f.create(t, u)
 	const path = "/api/admin/providers/codex/models"
 	const update = `{"revision":0,"hidden_models":["gpt-5.3-codex"],"custom_models":[{"id":"vendor/custom","name":"New option"}]}`
@@ -87,13 +89,13 @@ func TestProviderCatalogAndAdmission(t *testing.T) {
 	f.call(t, a, "PUT", "/api/admin/policy", `{"policy":{"allow_model_selection":true}}`, 200)
 	data := bootstrap()
 	contains(t, data, false, "private", "https://", "hidden", "gpt-5.3-codex", "claude", "grok", "unknown")
-	contains(t, data, true, "codex:gpt-5.4", "codex:vendor/custom", "antigravity:gemini-2.5-pro")
+	contains(t, data, true, "codex:gpt-5.4", "codex:vendor/custom", "antigravity:gemini-2.5-pro", "dsh:deepseek-flash", `"name":"DeepSeek"`, `"efforts":["off","low","high","max"]`, `"default_effort":"high"`)
 	var got struct {
 		Catalog []modelcatalog.ProviderCatalog `json:"model_catalog"`
 		Allowed []string                       `json:"allowed_models"`
 	}
 	check(t, json.Unmarshal([]byte(data), &got))
-	if len(got.Catalog) != 2 || !slices.Equal(got.Allowed, modelcatalog.Modes(got.Catalog)) {
+	if len(got.Catalog) != 3 || !slices.Equal(got.Allowed, modelcatalog.Modes(got.Catalog)) {
 		t.Fatal(got)
 	}
 	for _, model := range []string{"codex", "codex:missing", "codex:gpt-5.3-codex", "grok:grok-4.6", "codex:gpt-5.4:more"} {

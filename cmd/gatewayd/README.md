@@ -48,22 +48,30 @@ Both collections also support GET for listing, POST with an explicit id, and DEL
 }
 ```
 
-For an `oauth_subscription`, supply `access_token`, `refresh_token` and RFC 3339 `expires_at` in the credential object. An account with no working refresh adapter enters cooldown when renewal is needed.
+For a refreshable `oauth_subscription`, supply `access_token`, `refresh_token` and RFC 3339 `expires_at` in the credential object. An account with no working refresh adapter enters cooldown when renewal is needed.
 
 ### Network settings
 
-PUT applies atomically to new requests, including token exchanges and refreshes. List exact hostnames without schemes, wildcards or paths. The built-in inference hosts are `api.anthropic.com`, `api.openai.com`, `api.x.ai`, `generativelanguage.googleapis.com`, `cloudcode-pa.googleapis.com` and `chatgpt.com`. The OAuth client also permits the built-in provider login hosts. Approve custom issuer hosts before starting a flow.
+PUT applies atomically to new requests, including token exchanges and refreshes. List exact hostnames without schemes, wildcards or paths. The built-in inference hosts are `api.anthropic.com`, `api.deepseek.com`, `api.openai.com`, `api.x.ai`, `cli-chat-proxy.grok.com`, `generativelanguage.googleapis.com`, `cloudcode-pa.googleapis.com` and `chatgpt.com`. The OAuth client also permits the built-in provider login hosts. Approve custom issuer hosts before starting a flow.
 
 Use an empty proxy string for direct connections or an explicit `http://host:port`, `https://host:port` or `socks5://host:port`. Local operator proxies are permitted. Direct connections use checked public IPs. A configured proxy resolves approved hostnames remotely, so use a trusted proxy and restrict its access to private destinations. Proxy environment variables are ignored. The database encrypts the setting. Send the full proxy URL including credentials on replacement. Never submit the masked password from GET.
 
 ### Subscription onboarding
 
-1. Create a pool. POST `{"pool_id":"primary","engine_family":"codex"}` to `/control/oauth/start`. Supported families are `claude`, `codex`, `grok` and `antigravity`. Antigravity uses the code flow below. Optional fields are `label`, `priority`, `mode`, `base_url`, `authorize_url`, `token_url`, `device_url`, `client_id`, `redirect_uri` and `scopes` (array or space-separated string). Explicit provider fields take precedence over `GATEWAY_<ENGINE>_<FIELD>` environment settings, then built-in defaults. The label appears as `metadata.label` on the saved account.
+1. Create a pool. POST `{"pool_id":"primary","engine_family":"codex"}` to `/control/oauth/start`. Supported families are `claude`, `codex`, `grok`, `antigravity` and `dsh`. See the separate Antigravity and DeepSeek instructions below. Optional fields are `label`, `priority`, `mode`, `base_url`, `authorize_url`, `token_url`, `device_url`, `client_id`, `redirect_uri` and `scopes` (array or space-separated string). Explicit provider fields take precedence over `GATEWAY_<ENGINE>_<FIELD>` environment settings, then built-in defaults. The label appears as `metadata.label` on the saved account.
 2. In the default `pkce` mode, open the returned `authorize_url` in the admin browser. Keep the returned `flow_id`, `state` and RFC 3339 `expires_at`. Paste the full redirect URL, even if the browser cannot load its loopback destination. POST `{"flow_id":"…","callback_url":"…"}` or `{"flow_id":"…","code":"…","state":"…"}` to `/control/oauth/complete`. The redirect must match the configured URI and contain a single code and state.
 3. For `mode: "device"`, use a provider with an RFC 8628 device endpoint. Start returns `flow_id`, `mode`, `verification_uri`, `user_code`, `interval_seconds` and `expires_at`. Open the verification URI and enter the user code. POST `{"flow_id":"…"}` to complete. On HTTP 202 with `{"status":"pending","interval_seconds":5}`, wait the indicated interval before repeating.
 4. Success returns `{"account_id":"…","engine_family":"codex","status":"healthy"}`. The gateway encrypts the tokens and renewal settings together. Flows expire after at most ten minutes. Restart the flow after expiry or a failed exchange.
 
 The gateway implements public-client grants. Use a client, redirect and scopes authorized by the provider for your deployment. A provider may require separate registration or restrict a grant or subscription. The test endpoint performs a ten-second models probe without altering scheduling status. HTTP 200, 400, 404 and 405 show connectivity. HTTP 401 and 403 indicate authentication failure. A zero status means no upstream HTTP response was available.
+
+### DeepSeek Harness
+
+Start with `POST /control/oauth/start` and `{"pool_id":"primary","engine_family":"dsh"}`. Open the returned DeepSeek authorization URL. Paste the full `http://127.0.0.1:53682/oauth/callback` URL including its code and state into the admin UI, even if the browser reports a connection error. The C1 completion body is `{"flow_id":"…","callback_url":"…"}`. The gateway checks the callback against the pending PKCE flow. Login uses `platform.deepseek.com` exclusively for authentication. The encrypted account grant is bound to `https://api.deepseek.com` and has no refresh token. Sign in again after a grant expires.
+
+For API key access, use the account example above with `engine_family` set to `dsh` and `base_url` set to `https://api.deepseek.com` or an approved compatible base URL. Use the base without the Anthropic messages path. Both discovery (`GET /control/models/dsh`, optionally with `?refresh=1`) and account tests send an authenticated `GET /models` relative to this base. DeepSeek probes require HTTP 200. Discovery filters models by Anthropic Messages support and the minimum DeepSeek Harness version.
+
+On C3, send `POST /deepseek/anthropic/v1/messages` with the lease in `X-Api-Key` and `Anthropic-Version: 2023-06-01`. The gateway uses `X-DSH-Auth-Token` for account grants and `X-Api-Key` for API keys. HTTP 401 or provider code 40003 marks the account unhealthy. HTTP 402 and 429 trigger cooldown. The gateway tries another eligible account on explicit rejection before streaming begins.
 
 ### Antigravity subscriptions
 
@@ -86,10 +94,12 @@ Subscription accounts take priority. A compatible Gemini API key at `https://gen
 
 ## C3 and accounting
 
-Use POST with a scoped turn lease in the bearer, X-Api-Key or X-Goog-Api-Key header. Supported paths cover Anthropic messages and token counting, OpenAI and xAI responses and chat completions, and Gemini model generation, streaming and token counting. The pass-through request body limit is 16 MiB. Duplicate Idempotency-Key values in a turn return 409. Provider rejection retries share a model request ID and create separate attempts.
+Use POST with a scoped turn lease in the bearer, X-Api-Key or X-Goog-Api-Key header. Supported paths cover DeepSeek messages, Anthropic messages and token counting, OpenAI and xAI responses and chat completions, and Gemini model generation, streaming and token counting. The pass-through request body limit is 16 MiB. Duplicate Idempotency-Key values in a turn return 409. Provider rejection retries share a model request ID and create separate attempts.
 
 Users without an explicit quota inherit the reserved `_default` row, initially $20 per UTC day, $5 per root turn and 60 attempts per minute per user. Explicit quotas take precedence. A missing fallback or database error blocks reservations that need it. Zero means no allowance. The rolling minute counts attempts including failover. API spend is attributed to the UTC day of reservation and the entire root tree. A limit violation revokes that tree.
 
 Set each API account's positive `reserve_micros` to a conservative per-call upper bound for all models available on that account. The example amount is illustrative. Enforce corresponding provider-side limits. The gateway cannot predict or undo a provider charge above the configured bound. If it observes an overrun it records the bill, revokes the tree and marks the account unhealthy.
+
+For Anthropic Messages, input totals include ordinary input, cache reads and cache creation. Each cumulative counter is counted once. An SSE error fails the attempt and a stream ending without `message_stop` is interrupted. Neither is replayed once output begins.
 
 Settlement uses provider `usage.cost_micros` when present, then complete token counts with both optional metadata prices `input_micros_per_million` and `output_micros_per_million`. Without usable billing, a successful or interrupted API stream consumes the reservation. Rejections release it. Unfinished holds survive crashes to avoid silently restoring potentially spent budget. Subscription calls consume no API budget.

@@ -35,6 +35,10 @@ func (f *flow) startCodex(ctx context.Context, endpoint string, out *Started) er
 
 // OpenAI's device poll yields a PKCE grant, not a bearer token.
 func (f *flow) exchange(ctx context.Context, form url.Values) (store.Credential, string, error) {
+	if f.account.Engine == contract.EngineDSH {
+		c, err := f.exchangeDSH(ctx, form.Get("code"))
+		return c, "", err
+	}
 	if f.account.Engine != contract.EngineCodex || f.deviceCode == "" {
 		return f.endpoint.exchange(ctx, form)
 	}

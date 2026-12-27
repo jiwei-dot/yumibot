@@ -7,13 +7,14 @@ import (
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
+	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
 
 // Only provider login traffic gets these additional destinations. A custom
 // issuer must be approved in the network settings before it can be used.
 func LoginPolicy(g Policy) Policy {
 	if guard, ok := g.(*netguard.Guard); ok {
-		return guard.WithHosts("claude.ai", "platform.claude.com", "auth.openai.com", "auth.x.ai")
+		return guard.WithHosts("claude.ai", "platform.claude.com", "auth.openai.com", "auth.x.ai", "platform.deepseek.com")
 	}
 	return g
 }
@@ -42,6 +43,11 @@ var defaults = map[contract.EngineKind]provider{
 		token: "https://auth.x.ai/oauth2/token", device: "https://auth.x.ai/oauth2/device/code", client: "b1a00492-073a-47ea-816f-4c329264a828",
 		redirect: "http://127.0.0.1:56121/callback", scopes: "openid profile email offline_access grok-cli:access api:access",
 	},
+	contract.EngineDSH: {
+		base: store.DSHBaseURL, authorize: "https://platform.deepseek.com/dsh/authorize",
+		token:    "https://platform.deepseek.com/auth-api/v0/dsh/auth_exchange",
+		redirect: "http://127.0.0.1:53682/oauth/callback",
+	},
 	contract.EngineAntigravity: {mode: "code", base: CodeAssistURL},
 }
 
@@ -52,6 +58,15 @@ func (r *StartRequest) configure() error {
 	}
 	prefix := "GATEWAY_" + strings.ToUpper(string(r.Engine)) + "_"
 	r.Mode = cmp.Or(r.Mode, p.mode, "pkce")
+	if r.Engine == contract.EngineDSH {
+		// Account grants have fixed endpoints and no OAuth client or refresh settings.
+		if r.Mode != "pkce" || cmp.Or(r.BaseURL, p.base) != p.base || r.AuthorizeURL != "" || r.TokenURL != "" ||
+			r.DeviceURL != "" || r.ClientID != "" || r.ClientSecret != "" || len(r.Scopes) != 0 || cmp.Or(r.RedirectURI, p.redirect) != p.redirect {
+			return ErrFlow
+		}
+		r.BaseURL, r.AuthorizeURL, r.TokenURL, r.RedirectURI = p.base, p.authorize, p.token, p.redirect
+		return nil
+	}
 	r.BaseURL = cmp.Or(r.BaseURL, os.Getenv(prefix+"BASE_URL"), p.base)
 	if r.Engine == contract.EngineAntigravity {
 		if r.Mode != "code" {

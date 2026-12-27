@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -63,6 +64,10 @@ func route(path string) (contract.EngineKind, string) {
 	}
 	suffix = "/" + suffix
 	switch prefix {
+	case "deepseek":
+		if suffix == "/anthropic/v1/messages" {
+			return contract.EngineDSH, suffix
+		}
 	case "anthropic":
 		if suffix == "/v1/messages" || suffix == "/v1/messages/count_tokens" {
 			return contract.EngineClaude, suffix
@@ -226,7 +231,7 @@ func (s *Server) try(w http.ResponseWriter, call inference, a store.Account) boo
 			http.Error(w, "lease ended", 401)
 			return true
 		}
-		if failure == pool.Unauthorized && a.Auth == contract.AuthOAuthSubscription && rejected == "" && used != "" {
+		if failure == pool.Unauthorized && a.Engine != contract.EngineDSH && a.Auth == contract.AuthOAuthSubscription && rejected == "" && used != "" {
 			rejected = used
 			continue
 		}
@@ -273,9 +278,33 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 			break
 		}
 	}
+	// DeepSeek can report an invalid account grant inside an HTTP 200
+	// envelope. Peek only at bounded JSON, never stall a live event stream.
+	if a.Engine == contract.EngineDSH && resp.StatusCode == http.StatusOK && !isSSE(resp) {
+		buf := bufio.NewReaderSize(resp.Body, 32<<10)
+		b, err := buf.Peek(buf.Size())
+		if err != nil && err != io.EOF {
+			// Peek consumed the transport error. Keep the reservation and never
+			// retry an ambiguous response as if the provider rejected it.
+			result.Status = "interrupted"
+			if a.Auth == contract.AuthAPIKey {
+				result.CostMicros = a.Metadata.ReserveMicros
+			}
+			return pool.Other, "", "", false
+		}
+		if err == io.EOF && pool.ClassifyDSH(resp.StatusCode, b) == pool.Unauthorized {
+			result.Status = string(pool.Unauthorized)
+			return pool.Unauthorized, "", "", false
+		}
+		resp.Body = io.NopCloser(buf)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		reason := pool.Classify(resp.StatusCode, b)
+		classify := pool.Classify
+		if a.Engine == contract.EngineDSH {
+			classify = pool.ClassifyDSH
+		}
+		reason := classify(resp.StatusCode, b)
 		result.Status = string(reason)
 		if reason == pool.Other {
 			status := resp.StatusCode
@@ -288,6 +317,10 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 		return reason, resp.Header.Get("Retry-After"), cred.AccessToken, false
 	}
 	stream(w, resp, a, scrub, result)
+	if result.Status == string(pool.Unauthorized) {
+		// A committed stream cannot be replayed, even on an expired grant.
+		s.db.MarkUnhealthy(a.ID)
+	}
 	return "", "", "", true
 }
 
@@ -310,13 +343,17 @@ func upstream(ctx context.Context, call inference, a store.Account, c store.Cred
 	if call.r.Header.Get("Accept") == "text/event-stream" {
 		req.Header.Set("Accept", "text/event-stream")
 	}
-	if a.Engine == contract.EngineClaude {
+	if a.Engine == contract.EngineClaude || a.Engine == contract.EngineDSH {
 		for _, h := range []string{"Anthropic-Version", "Anthropic-Beta"} {
 			if v := strings.Join(call.r.Header.Values(h), ","); v != "" {
 				req.Header.Set(h, v)
 			}
 		}
-		if call.r.URL.Query().Get("beta") == "true" {
+		if a.Engine == contract.EngineDSH {
+			if v := call.r.Header.Get("X-DeepSeek-Harness-Compact"); v != "" {
+				req.Header.Set("X-DeepSeek-Harness-Compact", v)
+			}
+		} else if call.r.URL.Query().Get("beta") == "true" {
 			req.URL.RawQuery = "beta=true"
 		}
 	}
@@ -366,6 +403,8 @@ func upstreamURL(a store.Account, path string) string {
 
 func applyCredential(req *http.Request, a store.Account, c store.Credential) {
 	switch {
+	case a.Engine == contract.EngineDSH && a.Auth == contract.AuthOAuthSubscription:
+		req.Header.Set("X-DSH-Auth-Token", c.AccessToken)
 	case a.Auth == contract.AuthOAuthSubscription:
 		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
 		switch {
@@ -403,7 +442,7 @@ func applyCredential(req *http.Request, a store.Account, c store.Credential) {
 			}
 			req.Header.Set("Anthropic-Beta", strings.Trim(current+","+beta, ","))
 		}
-	case a.Engine == contract.EngineClaude:
+	case a.Engine == contract.EngineClaude || a.Engine == contract.EngineDSH:
 		req.Header.Set("X-Api-Key", c.APIKey)
 	case a.Engine == contract.EngineAntigravity:
 		req.Header.Set("X-Goog-Api-Key", c.APIKey)

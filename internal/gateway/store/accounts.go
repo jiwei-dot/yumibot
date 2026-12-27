@@ -11,6 +11,9 @@ import (
 	"github.com/jiwei/agent-sandbox/internal/contract"
 )
 
+// DSHBaseURL is the only destination for DeepSeek account tokens.
+const DSHBaseURL = "https://api.deepseek.com"
+
 type Pool struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -122,6 +125,18 @@ func (s *Store) seal(a Account, c Credential) ([]byte, error) {
 	} else if c.AntigravitySlot != "" {
 		return nil, ErrInvalid
 	}
+	if a.Engine == contract.EngineDSH {
+		switch a.Auth {
+		case contract.AuthOAuthSubscription:
+			if a.BaseURL != DSHBaseURL || c != (Credential{AccessToken: c.AccessToken}) || strings.TrimSpace(c.AccessToken) == "" {
+				return nil, ErrInvalid
+			}
+		case contract.AuthAPIKey:
+			if c != (Credential{APIKey: c.APIKey}) || strings.TrimSpace(c.APIKey) == "" {
+				return nil, ErrInvalid
+			}
+		}
+	}
 	switch a.Auth {
 	case contract.AuthAPIKey:
 		if c.APIKey == "" || c.AccessToken != "" || c.RefreshToken != "" {
@@ -151,7 +166,7 @@ func (s *Store) PutAccount(a Account, c *Credential) error {
 		return ErrInvalid
 	}
 	switch a.Engine {
-	case contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineAntigravity:
+	case contract.EngineClaude, contract.EngineCodex, contract.EngineGrok, contract.EngineAntigravity, contract.EngineDSH:
 	default:
 		return ErrInvalid
 	}

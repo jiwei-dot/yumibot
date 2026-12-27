@@ -2,6 +2,7 @@
 package pool
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -103,6 +104,33 @@ const (
 	Unauthorized Failure = "unauthorized"
 	Other        Failure = "failed"
 )
+
+// ClassifyDSH matches only provider error fields. Model output may itself
+// contain the text "40003" and must never cause replay.
+func ClassifyDSH(code int, body []byte) Failure {
+	if code == http.StatusPaymentRequired {
+		return Exhausted
+	}
+	var envelope struct{ Code, Error, Data json.RawMessage }
+	if json.Unmarshal(body, &envelope) == nil {
+		var nested struct{ Code json.RawMessage }
+		var data struct {
+			Code json.RawMessage `json:"biz_code"`
+		}
+		if len(envelope.Error) > 0 && envelope.Error[0] == '{' {
+			_ = json.Unmarshal(envelope.Error, &nested)
+		}
+		if len(envelope.Data) > 0 && envelope.Data[0] == '{' {
+			_ = json.Unmarshal(envelope.Data, &data)
+		}
+		for _, v := range []json.RawMessage{envelope.Code, nested.Code, data.Code} {
+			if string(v) == "40003" || string(v) == `"40003"` {
+				return Unauthorized
+			}
+		}
+	}
+	return Classify(code, body)
+}
 
 func Classify(code int, body []byte) Failure {
 	if code == http.StatusUnauthorized {

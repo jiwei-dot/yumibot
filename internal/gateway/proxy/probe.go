@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
 
@@ -55,11 +57,22 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 		result.Message = "connection failed"
 		return
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 	result.StatusCode = resp.StatusCode
+	if a.Engine == contract.EngineDSH && resp.StatusCode == http.StatusOK {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		if err != nil {
+			result.Message = "connection failed"
+			return
+		}
+		if pool.ClassifyDSH(resp.StatusCode, body) == pool.Unauthorized {
+			result.Message = "authentication failed"
+			return
+		}
+	}
 	switch resp.StatusCode {
 	case 200, 400, 404, 405:
-		if (codexBackend(a) || grokBackend(a) || a.Engine == contract.EngineAntigravity) && resp.StatusCode != 200 {
+		if (codexBackend(a) || grokBackend(a) || a.Engine == contract.EngineAntigravity || a.Engine == contract.EngineDSH) && resp.StatusCode != 200 {
 			result.Message = "upstream rejected probe"
 			return
 		}
@@ -74,7 +87,9 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 
 func modelsRequest(ctx context.Context, a store.Account, c store.Credential) (*http.Request, error) {
 	path := "/v1/models"
-	if a.Engine == contract.EngineAntigravity {
+	if a.Engine == contract.EngineDSH {
+		path = "/models"
+	} else if a.Engine == contract.EngineAntigravity {
 		path = "/v1beta/models"
 	}
 	endpoint := upstreamURL(a, path)
