@@ -1,5 +1,7 @@
 package contract
 
+import "time"
+
 type DelegateMode string
 
 const (
@@ -47,22 +49,35 @@ type ProjectionInput struct {
 }
 
 type ProjectedResponse struct {
-	TurnID string           `json:"turn_id,omitempty"`
-	Status TurnStatus       `json:"status,omitempty"`
-	Engine EngineKind       `json:"engine,omitempty"`
-	Model  string           `json:"model,omitempty"`
-	Effort string           `json:"effort,omitempty"`
-	Events []ProjectedEvent `json:"events,omitempty"`
-	Error  *ProjectedError  `json:"error,omitempty"`
+	TurnID       string           `json:"turn_id,omitempty"`
+	ParentTurnID string           `json:"parent_turn_id,omitempty"`
+	CreatedAt    time.Time        `json:"created_at,omitempty,omitzero"`
+	Status       TurnStatus       `json:"status,omitempty"`
+	Engine       EngineKind       `json:"engine,omitempty"`
+	Model        string           `json:"model,omitempty"`
+	Effort       string           `json:"effort,omitempty"`
+	Events       []ProjectedEvent `json:"events,omitempty"`
+	Error        *ProjectedError  `json:"error,omitempty"`
 }
 
 type ProjectedEvent struct {
 	TurnID   string         `json:"turn_id"`
 	Sequence int64          `json:"sequence"`
+	Time     time.Time      `json:"time,omitempty,omitzero"`
 	Kind     TurnEventKind  `json:"kind"`
 	Status   TurnStatus     `json:"status,omitempty"`
 	Text     string         `json:"text,omitempty"`
+	Work     *ProjectedWork `json:"work,omitempty"`
 	File     *ProjectedFile `json:"file,omitempty"`
+}
+
+// ProjectedWork is an explicit C5 allowlist, independent of engine metadata.
+type ProjectedWork struct {
+	ID     string `json:"id,omitempty"`
+	Kind   string `json:"kind"`
+	Phase  string `json:"phase,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Target string `json:"target,omitempty"`
 }
 
 type ProjectedFile struct {

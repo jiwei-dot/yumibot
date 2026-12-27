@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
@@ -14,19 +15,24 @@ import (
 
 func TestPolicyEnforcement(t *testing.T) {
 	turn := contract.Turn{ID: "main", RootTurnID: "main", ThreadID: "thread", UserID: "owner", Engine: contract.EngineCodex, Model: "chosen", Effort: "high", Status: contract.TurnRunning}
+	turn.CreatedAt = time.Now().UTC()
 	secret := "account-45 upstream /srv/private stack trace Bearer TOPSECRET"
 	events := []contract.TurnEvent{
 		{Kind: contract.EventStatus, Status: turn.Status, Text: secret},
 		{Kind: contract.EventProgress, Text: "bash /workspace/raw"},
-		{Kind: contract.EventDetail, Text: "tool started\nAPI_KEY=TOPSECRET"},
+		{Kind: contract.EventDetail, Text: "tool started\nAPI_KEY=TOPSECRET", Work: &contract.WorkDetail{
+			ID: "operation", Kind: "command", Phase: "running", Name: "Ran command", Target: "TOKEN=TOPSECRET",
+		}},
 		{Kind: contract.EventAnswer, Text: "Done"},
 		{Kind: contract.EventFile, Text: secret, File: &contract.AttachmentRef{UserID: "owner", ThreadID: "thread", ID: "file", Name: "/workspace/private/report.csv", WorkspacePath: "/workspace/private/report.csv", SizeBytes: 42}},
 		{Kind: contract.EventError, Text: secret},
 		{Kind: "future", Text: secret},
+		{Kind: contract.EventStatus, Status: turn.Status, ProviderThreadID: "provider-id"},
+		{Kind: contract.EventProgress, Text: "Working…"},
 	}
 	for i := range events {
 		events[i].TurnID = turn.ID
-		events[i].ProviderThreadID = "provider-id"
+		events[i].Time = turn.CreatedAt.Add(time.Duration(i+1) * time.Second)
 		events[i].Sequence = int64(i + 1)
 	}
 	for mask := range 8 {
@@ -50,9 +56,9 @@ func TestPolicyEnforcement(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				forbidden := []string{"account-45", "upstream", "/srv", "stack trace", "TOPSECRET", "provider-id", "/workspace/private", "owner", "thread"}
+				forbidden := []string{"account-45", "upstream", "/srv", "stack trace", "TOPSECRET", "provider-id", "/workspace/private", "owner", "thread", "Working…"}
 				if !p.ShowExecutionDetails {
-					forbidden = append(forbidden, "codex", "chosen", "tool started", "bash", "detail", "engine", "model", "effort", "high")
+					forbidden = append(forbidden, "codex", "chosen", "tool started", "bash", "detail", "engine", "model", "effort", "high", "operation", "parent_turn_id", `"work"`)
 				}
 				for _, s := range forbidden {
 					if strings.Contains(string(b), s) {
@@ -62,7 +68,7 @@ func TestPolicyEnforcement(t *testing.T) {
 			}
 			rest := Projector{}.Project(p, contract.ProjectionInput{Turn: &turn})
 			check("REST", rest)
-			if rest.TurnID != turn.ID || rest.Status != turn.Status || p.ShowExecutionDetails && (rest.Engine != turn.Engine || rest.Model != turn.Model || rest.Effort != turn.Effort) {
+			if rest.CreatedAt != turn.CreatedAt || rest.TurnID != turn.ID || rest.Status != turn.Status || p.ShowExecutionDetails && (rest.Engine != turn.Engine || rest.Model != turn.Model || rest.Effort != turn.Effort) {
 				t.Fatal(rest)
 			}
 			history := Project(p, contract.ProjectionInput{Turn: &turn, Events: events})
@@ -77,17 +83,21 @@ func TestPolicyEnforcement(t *testing.T) {
 				t.Fatal("live/replay mismatch")
 			}
 			if p.ShowExecutionDetails {
-				if len(live) != 6 || live[2].Kind != contract.EventDetail || live[2].Text != "tool started\n[redacted]" {
+				if len(live) != 6 || live[1].Text != events[1].Text || live[2].Kind != contract.EventDetail || live[2].Text != "tool started\n[redacted]" {
 					t.Fatal(live)
 				}
-				live = append(live[:2:2], live[3:]...)
+				want := contract.ProjectedWork{ID: "operation", Kind: "command", Phase: "running", Name: "Ran command", Target: "[redacted]"}
+				if live[2].Work == nil || *live[2].Work != want {
+					t.Fatal(live[2])
+				}
+				live = append(live[:1:1], live[3:]...)
 			}
-			if len(live) != 5 || live[0].Status != turn.Status || live[1].Text == "" || live[2].Text != "Done" || live[3].File == nil || *live[3].File != (contract.ProjectedFile{ID: "file", Name: "report.csv", SizeBytes: 42}) || live[4].Text != history.Error.Message {
+			if len(live) != 4 || live[0].Status != turn.Status || live[1].Time != events[3].Time || live[1].Text != "Done" || live[2].File == nil || *live[2].File != (contract.ProjectedFile{ID: "file", Name: "report.csv", SizeBytes: 42}) || live[3].Text != history.Error.Message {
 				t.Fatal(live)
 			}
 			reconnect := Project(p, contract.ProjectionInput{Turn: &turn, Events: events[3:]})
 			check("reconnect", reconnect)
-			if !reflect.DeepEqual(reconnect.Events, live[2:]) {
+			if !reflect.DeepEqual(reconnect.Events, live[1:]) {
 				t.Fatal(reconnect)
 			}
 			errOut := Project(p, contract.ProjectionInput{Err: fmt.Errorf("%s: %w", secret, context.DeadlineExceeded)})
@@ -100,7 +110,7 @@ func TestPolicyEnforcement(t *testing.T) {
 			child.ParentTurnID = turn.ID
 			out := Project(p, contract.ProjectionInput{Turn: &child, Events: []contract.TurnEvent{{TurnID: "sub", Kind: contract.EventAnswer, Text: "child answer"}}, Err: fmt.Errorf("%s", secret)})
 			check("child", out)
-			if p.ShowExecutionDetails && len(out.Events) != 1 || !p.ShowExecutionDetails && !reflect.DeepEqual(out, contract.ProjectedResponse{}) {
+			if p.ShowExecutionDetails && (len(out.Events) != 1 || out.ParentTurnID != turn.ID || out.CreatedAt != turn.CreatedAt) || !p.ShowExecutionDetails && !reflect.DeepEqual(out, contract.ProjectedResponse{}) {
 				t.Fatal(out)
 			}
 		})

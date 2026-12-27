@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS turn_events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turns ON DELETE CASCADE,
  sequence INTEGER NOT NULL, time DATETIME NOT NULL, kind TEXT NOT NULL,
  status TEXT NOT NULL, text TEXT NOT NULL, provider_thread_id TEXT NOT NULL,
- file_json TEXT, UNIQUE(turn_id,sequence)
+ file_json TEXT, work_json TEXT, UNIQUE(turn_id,sequence)
 );
 CREATE INDEX IF NOT EXISTS turn_status ON turn_events(turn_id,sequence) WHERE kind='status';
 CREATE TABLE IF NOT EXISTS attachments (
@@ -97,14 +97,23 @@ func Open(filename string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db}
-	// Older databases predate per-turn effort. Serialize upgrades with writes.
+	// Serialize schema checks and upgrades with other writers.
 	if err := s.write(context.Background(), func(tx *sql.Tx) error {
-		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='effort')`).Scan(&exists); err != nil || exists {
-			return err
+		for _, migration := range []struct{ table, column, sql string }{
+			{"turns", "effort", "ALTER TABLE turns ADD COLUMN effort TEXT NOT NULL DEFAULT ''"},
+			{"turn_events", "work_json", "ALTER TABLE turn_events ADD COLUMN work_json TEXT"},
+		} {
+			var exists bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, migration.table, migration.column).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				if _, err := tx.Exec(migration.sql); err != nil {
+					return err
+				}
+			}
 		}
-		_, err := tx.Exec("ALTER TABLE turns ADD COLUMN effort TEXT NOT NULL DEFAULT ''")
-		return err
+		return nil
 	}); err != nil {
 		db.Close()
 		return nil, err

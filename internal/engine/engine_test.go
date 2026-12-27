@@ -175,6 +175,9 @@ data: {"candidates":[{"content":{"parts":[{"text":" two"}]},"finishReason":"STOP
 				if err != nil || ev.TurnID != "turn" || strings.Contains(ev.Text, "sensitive") {
 					t.Fatal(ev, err)
 				}
+				if (ev.Kind == contract.EventDetail) != (ev.Work != nil) || strings.Contains(ev.Text, "private") {
+					t.Fatal(ev)
+				}
 				kinds[ev.Kind]++
 				if ev.Kind == contract.EventAnswer {
 					answer += ev.Text
@@ -186,7 +189,10 @@ data: {"candidates":[{"content":{"parts":[{"text":" two"}]},"finishReason":"STOP
 			if answer != tc.answer || session != tc.session {
 				t.Fatal(answer, session)
 			}
-			if session != "" && (kinds[contract.EventStatus] != 1 || kinds[contract.EventProgress] == 0 || kinds[contract.EventDetail] == 0) {
+			if session == "" && (len(kinds) != 1 || kinds[contract.EventAnswer] != 2) {
+				t.Fatal(kinds)
+			}
+			if session != "" && (kinds[contract.EventStatus] != 1 || kinds[contract.EventProgress] != 0 || kinds[contract.EventDetail] == 0) {
 				t.Fatal(kinds)
 			}
 		})
@@ -300,6 +306,114 @@ func TestEffortFlags(t *testing.T) {
 		in.Turn.Effort = bad
 		if _, err := (Claude{}).BuildRunSpec(in); err == nil {
 			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+func parsed(t *testing.T, runner contract.EngineRunner, data string) []contract.TurnEvent {
+	t.Helper()
+	var events []contract.TurnEvent
+	for ev, err := range runner.ParseStream("turn", chunks(data, 0)) {
+		if err != nil || ev.Kind == contract.EventProgress || ev.Kind == contract.EventError {
+			t.Fatal(ev, err)
+		}
+		events = append(events, ev)
+	}
+	return events
+}
+
+func TestCleanAnswerStreams(t *testing.T) {
+	for _, tc := range []struct {
+		r          contract.EngineRunner
+		data, want string
+	}{
+		{Codex{}, `{"type":"thread.started","thread_id":"session"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"1","type":"agent_message"}}
+{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"answer"}}
+{"type":"turn.completed"}`, "answer"},
+		{Claude{}, `{"type":"system","subtype":"init","session_id":"session"}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"partial"}}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"snapshot"}]}}
+{"type":"result","result":"final"}`, "final"},
+		{Grok{}, `{"type":"system","session_id":"session"}
+{"type":"content_block_delta","delta":{"text":"partial"}}
+{"type":"assistant","message":{"content":"snapshot"}}`, "snapshot"},
+		{Claude{}, `{"type":"system","session_id":"session"}
+{"type":"content_block_delta","delta":{"text":"part "}}
+{"type":"content_block_delta","delta":{"text":"two"}}`, "part two"},
+	} {
+		events := parsed(t, tc.r, tc.data)
+		if len(events) != 2 || events[0].ProviderThreadID != "session" || events[0].Kind != contract.EventStatus ||
+			events[1].Kind != contract.EventAnswer || events[1].Text != tc.want || events[1].Work != nil {
+			t.Fatal(tc.r.Kind(), events)
+		}
+	}
+}
+
+func TestCodexWork(t *testing.T) {
+	data := `{"type":"item.started","item":{"type":"command_execution","id":"cmd","command":"ls"}}
+{"type":"item.completed","item":{"type":"command_execution","id":"cmd","exit_code":2}}
+{"type":"item.completed","item":{"type":"file_change","id":"files","changes":[{"path":"/workspace/main.go"},{"path":"main_test.go"}]}}
+{"type":"item.completed","item":{"type":"patch","id":"patch","path":"/workspace/doc","status":"failed"}}
+{"type":"item.started","item":{"type":"reasoning","id":"summary","text":"  "}}
+{"type":"item.completed","item":{"type":"reasoning","id":"summary","text":"Checking tests"}}
+{"type":"item.completed","item":{"type":"agent_message","id":"comment","phase":"commentary","text":"Looking up docs"}}
+{"type":"item.completed","item":{"type":"mcp_tool_call","id":"delegate","tool":"delegate_task","arguments":{"engine_hint":"codex","prompt":"private"}}}
+{"type":"item.completed","item":{"type":"tool_call","id":"wait","tool":"wait_task","arguments":{"task_ids":["1","2"]}}}
+{"type":"item.completed","item":{"type":"tool_call","id":"cancel","tool":"cancel_task","arguments":{"task_id":"3"}}}
+{"type":"item.completed","item":{"type":"mcp_tool_call","id":"lookup","tool":"lookup","arguments":{"query":"term"}}}
+{"type":"item.started","item":{"type":"future_item"}}`
+	want := []contract.WorkDetail{
+		{ID: "cmd", Kind: "command", Phase: "running", Name: "Ran command", Target: "ls"},
+		{ID: "cmd", Kind: "command", Phase: "failed", Name: "Ran command", Target: "ls"},
+		{ID: "files", Kind: "file", Phase: "succeeded", Name: "Edited file", Target: "main.go, main_test.go"},
+		{ID: "patch", Kind: "file", Phase: "failed", Name: "Edited file", Target: "doc"},
+		{ID: "summary", Kind: "reasoning", Phase: "succeeded"},
+		{ID: "comment", Kind: "commentary", Phase: "succeeded"},
+		{ID: "delegate", Kind: "delegation", Phase: "succeeded", Name: "delegate_task", Target: "codex"},
+		{ID: "wait", Kind: "delegation", Phase: "succeeded", Name: "wait_task", Target: "1, 2"},
+		{ID: "cancel", Kind: "delegation", Phase: "succeeded", Name: "cancel_task", Target: "3"},
+		{ID: "lookup", Kind: "tool", Phase: "succeeded", Name: "lookup", Target: "term"},
+	}
+	events := parsed(t, Codex{}, data)
+	if len(events) != len(want) {
+		t.Fatal(events)
+	}
+	texts := map[string]string{"summary": "Checking tests", "comment": "Looking up docs"}
+	for i, e := range events {
+		if e.Kind != contract.EventDetail || e.Work == nil || *e.Work != want[i] || e.Text != texts[want[i].ID] {
+			t.Fatalf("item %d: %+v, work %+v", i, e, e.Work)
+		}
+	}
+}
+
+func TestStreamJSONToolLifecycle(t *testing.T) {
+	data := `{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"cmd","name":"Bash","input":{}}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"cmd","input":{"command":"ls"}},{"type":"tool_use","name":"Read","id":"doc","input":{"file_path":"/workspace/doc"}}]}}
+{"type":"tool_progress","tool_use_id":"cmd","tool_name":"Bash"}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"doc","content":"private"},{"type":"tool_result","tool_use_id":"cmd","is_error":true}]}}
+{"type":"tool_use","tool_use_id":"task","tool_name":"mcp__yumibot__delegate_task","tool_input":{"prompt":"private"}}
+{"type":"tool_result","tool_use_id":"task","is_error":true}
+{"type":"result","result":"done"}`
+	want := []contract.WorkDetail{
+		{ID: "cmd", Kind: "command", Phase: "running", Name: "Ran command"},
+		{ID: "doc", Kind: "file", Phase: "running", Name: "Read", Target: "doc"},
+		{ID: "doc", Kind: "file", Phase: "succeeded", Name: "Read", Target: "doc"},
+		{ID: "cmd", Kind: "command", Phase: "failed", Name: "Ran command", Target: "ls"},
+		{ID: "task", Kind: "delegation", Phase: "running", Name: "mcp__yumibot__delegate_task"},
+		{ID: "task", Kind: "delegation", Phase: "failed", Name: "mcp__yumibot__delegate_task"},
+	}
+	for _, r := range []contract.EngineRunner{Claude{}, Grok{}} {
+		events := parsed(t, r, data)
+		if len(events) != len(want)+1 || events[len(want)].Kind != contract.EventAnswer || events[len(want)].Text != "done" {
+			t.Fatal(events)
+		}
+		for i, work := range want {
+			e := events[i]
+			if e.Kind != contract.EventDetail || e.Work == nil || *e.Work != work || e.Text != "" {
+				t.Fatalf("%s item %d: %+v, work %+v", r.Kind(), i, e, e.Work)
+			}
 		}
 	}
 }

@@ -64,6 +64,7 @@ type Turn struct {
 	Effort        string     `json:"effort,omitempty"`
 	RequestedMode string     `json:"requested_mode"`
 	Status        TurnStatus `json:"status"`
+	CreatedAt     time.Time  `json:"created_at,omitzero"`
 }
 
 type TurnEventKind string
@@ -77,6 +78,29 @@ const (
 	EventError    TurnEventKind = "error"
 )
 
+// WorkDetail identifies a single operation across engine lifecycle events.
+type WorkDetail struct {
+	ID     string `json:"id,omitempty"`
+	Kind   string `json:"kind"`            // reasoning | command | file | tool | delegation | commentary
+	Phase  string `json:"phase,omitempty"` // running | succeeded | failed | canceled
+	Name   string `json:"name,omitempty"`
+	Target string `json:"target,omitempty"`
+}
+
+const MaxWorkTargetRunes = 240
+
+// BriefTarget bounds a work label without splitting a UTF-8 character.
+func BriefTarget(target string) string {
+	n := 0
+	for i := range target {
+		if n == MaxWorkTargetRunes {
+			return target[:i]
+		}
+		n++
+	}
+	return target
+}
+
 // TurnEvent is internal. Sequence orders replay within a turn.
 type TurnEvent struct {
 	TurnID           string         `json:"turn_id"`
@@ -86,6 +110,7 @@ type TurnEvent struct {
 	Status           TurnStatus     `json:"status,omitempty"`
 	Text             string         `json:"text,omitempty"`
 	ProviderThreadID string         `json:"provider_thread_id,omitempty"`
+	Work             *WorkDetail    `json:"work,omitempty"`
 	File             *AttachmentRef `json:"file,omitempty"`
 }
 

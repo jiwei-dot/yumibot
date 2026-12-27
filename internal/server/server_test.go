@@ -390,7 +390,15 @@ func TestThreadOwnershipAndFiles(t *testing.T) {
 	contains(t, run.Stdin, true, "read", ref.WorkspacePath)
 	f.call(t, b, "POST", "/api/turns/"+run.TurnID+"/cancel", "", 403)
 	f.call(t, a, "POST", "/api/turns/"+run.TurnID+"/cancel", "", 200)
-	contains(t, f.call(t, a, "GET", "/api/threads/"+th, "", 200), true, "canceled")
+	history := f.call(t, a, "GET", "/api/threads/"+th, "", 200)
+	contains(t, history, true, "canceled", `"prompt":"read"`)
+	contains(t, history, false, ".uploads", "Attachment:")
+	saved, err := f.db.Turn(t.Context(), a.ID, th, run.TurnID)
+	check(t, err)
+	if saved.Prompt != "read" || saved.CreatedAt.IsZero() {
+		t.Fatal(saved)
+	}
+	contains(t, body, true, saved.CreatedAt.Format(time.RFC3339Nano))
 	f.call(t, a, "DELETE", "/api/threads/"+th, "", 204)
 	f.call(t, a, "GET", "/api/threads/"+th, "", 404)
 }
@@ -419,16 +427,18 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 	a, b := f.register(t, "admin"), f.register(t, "friend")
 	th := f.create(t, b)
 	root := contract.Turn{ID: "main", RootTurnID: "main", UserID: b.ID, ThreadID: th, SandboxID: "box", Engine: contract.EngineCodex, Model: "private-model", Status: contract.TurnRunning}
+	root.CreatedAt = time.Now().UTC()
 	child := root
 	child.ID, child.ParentTurnID = "child", "main"
+	child.CreatedAt = root.CreatedAt.Add(time.Second)
 	check(t, f.db.CreateTurn(t.Context(), root, "root prompt"))
 	check(t, f.db.CreateTurn(t.Context(), child, "private child prompt"))
 	events := []contract.TurnEvent{
-		{TurnID: "main", Sequence: 1, Kind: contract.EventDetail, Text: "detail-log"},
+		{TurnID: "main", Sequence: 1, Kind: contract.EventDetail, Text: "detail-log", Work: &contract.WorkDetail{ID: "cmd-1", Kind: "command", Phase: "running", Name: "Ran command", Target: "ls"}},
 		{TurnID: "child", Sequence: 1, Kind: contract.EventAnswer, Text: "child-output"},
 		{TurnID: "main", Sequence: 2, Kind: contract.EventProgress, Text: "shell-progress"},
 		{TurnID: "main", Sequence: 3, Kind: contract.EventError, Text: "secret-error"},
-		{TurnID: "main", Sequence: 4, Kind: contract.EventAnswer, Text: "finished\nAuthorization: Bearer secret-key"},
+		{TurnID: "main", Sequence: 4, Time: root.CreatedAt.Add(3 * time.Second), Kind: contract.EventAnswer, Text: "finished\nAuthorization: Bearer secret-key"},
 	}
 	for _, e := range events {
 		check(t, f.db.AppendEvent(t.Context(), e))
@@ -447,7 +457,11 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 			endpoint := "/api/threads/" + th
 			history := f.call(t, b, "GET", endpoint, "", 200)
 			contains(t, history, true, "root prompt", "created_at")
-			if strings.Count(history, "created_at") != 1 {
+			wantTimes := 1
+			if p.ShowExecutionDetails {
+				wantTimes++
+			}
+			if strings.Count(history, "created_at") != wantTimes {
 				t.Fatal(history)
 			}
 			conn := f.dial(t, b, "/api/events")
@@ -475,7 +489,9 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 				contains(t, out, true, "finished", "[redacted]", "request_failed")
 				contains(t, out, false, "private child prompt", "secret-key", "secret-error", "sandbox_id", "user_id")
 				contains(t, out, p.ShowExecutionDetails, "codex", "private-model", "detail-log", "child-output", "shell-progress")
-				contains(t, out, !p.ShowExecutionDetails, "Working…")
+				contains(t, out, false, "Working…")
+				contains(t, out, true, `"created_at":"`+root.CreatedAt.Format(time.RFC3339Nano), `"time":"`+events[4].Time.Format(time.RFC3339Nano))
+				contains(t, out, p.ShowExecutionDetails, `"parent_turn_id":"main"`, child.CreatedAt.Format(time.RFC3339Nano), `"work":{"id":"cmd-1"`, `"target":"ls"`)
 			}
 			f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"codex:gpt-5.3-codex"}`, 400)
 			if !p.AllowModelSelection {
@@ -522,7 +538,7 @@ func TestOrchestratorEmitAndDelegation(t *testing.T) {
 	if child.ParentTurnID != root.TurnID || child.RootTurnID != root.TurnID {
 		t.Fatal(child)
 	}
-	contains(t, readEvent(t, c), true, child.TurnID, "running")
+	contains(t, readEvent(t, c), true, child.TurnID, "running", `"parent_turn_id":"`+root.TurnID, `"created_at"`, `"time"`)
 	f.call(t, a, "PUT", "/api/admin/policy", `{"policy":{},"allowed_models":[]}`, 200)
 	delegate(403)
 	f.call(t, a, "POST", "/api/turns/"+root.TurnID+"/cancel", "", 200)

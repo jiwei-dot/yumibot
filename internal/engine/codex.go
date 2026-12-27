@@ -61,7 +61,14 @@ func codexJSON(s *stream, line []byte) error {
 	var msg struct {
 		Type     string
 		ThreadID string `json:"thread_id"`
-		Item     struct{ Type, Text, Command, Phase, Tool string }
+		Item     struct {
+			ID, Type, Text, Command         string
+			Phase, Status, Tool, Name, Path string
+			ExitCode                        int    `json:"exit_code"`
+			FilePath                        string `json:"file_path"`
+			Changes                         []struct{ Path string }
+			Arguments, Input                json.RawMessage
+		}
 	}
 	if err := json.Unmarshal(line, &msg); err != nil {
 		return err
@@ -69,27 +76,60 @@ func codexJSON(s *stream, line []byte) error {
 	switch msg.Type {
 	case "thread.started":
 		s.session(msg.ThreadID)
-	case "turn.started":
-		s.send(contract.EventProgress, "Working…")
-	case "item.started":
-		s.send(contract.EventProgress, msg.Item.Type)
-		s.send(contract.EventDetail, msg.Item.Command)
-	case "item.completed":
-		i := msg.Item
-		switch i.Type {
-		case "agent_message":
-			if i.Phase == "commentary" {
-				s.send(contract.EventProgress, i.Text)
-			} else {
-				s.send(contract.EventAnswer, i.Text)
-			}
-		case "error":
-			s.fail()
-		default:
-			s.send(contract.EventDetail, first(i.Text, i.Command, i.Tool, i.Type))
-		}
 	case "turn.failed", "error":
 		s.fail()
+	case "item.started", "item.completed":
+		i := msg.Item
+		w := contract.WorkDetail{ID: i.ID, Phase: "running"}
+		if msg.Type == "item.completed" {
+			w.Phase = "succeeded"
+			if i.ExitCode != 0 || i.Status == "failed" || i.Status == "error" {
+				w.Phase = "failed"
+			} else if i.Status == "canceled" || i.Status == "cancelled" {
+				w.Phase = "canceled"
+			}
+		}
+		switch i.Type {
+		case "agent_message":
+			if msg.Type != "item.completed" {
+				return nil
+			}
+			if i.Phase != "commentary" {
+				s.send(contract.EventAnswer, i.Text)
+				return nil
+			}
+			w.Kind = "commentary"
+		case "reasoning":
+			w.Kind = "reasoning"
+		case "command_execution":
+			w.Kind, w.Name, w.Target = "command", "Ran command", i.Command
+		case "file_change", "patch":
+			w.Kind, w.Name = "file", "Edited file"
+			var paths []string
+			for _, change := range i.Changes {
+				if change.Path != "" {
+					paths = append(paths, relativePath(change.Path))
+				}
+			}
+			w.Target = first(strings.Join(paths, ", "), relativePath(first(i.Path, i.FilePath)))
+		case "mcp_tool_call", "tool_call", "tool_use", "tool", "dynamic_tool_call":
+			w.Name = first(i.Tool, i.Name)
+			w.Kind = toolKind(w.Name)
+			w.Target = first(toolTarget(i.Arguments), toolTarget(i.Input))
+		case "error":
+			s.fail()
+			return nil
+		default:
+			return nil
+		}
+		var text string
+		if w.Kind == "reasoning" || w.Kind == "commentary" {
+			if strings.TrimSpace(i.Text) == "" {
+				return nil
+			}
+			text = i.Text
+		}
+		s.detail(w, text)
 	}
 	return nil
 }

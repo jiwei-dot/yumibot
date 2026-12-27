@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jiwei/agent-sandbox/internal/contract"
@@ -54,7 +55,12 @@ func NewOrchestrator(cfg Config) *Orchestrator {
 type RootRequest struct {
 	UserID, SandboxID, ThreadID string
 	Prompt, Model               string
+	EnginePrompt                string // Optional input with resolved attachments, never persisted.
 	Effort                      string `json:"effort,omitempty"`
+}
+
+type turnPrompt struct {
+	display, engine string
 }
 
 var (
@@ -116,13 +122,16 @@ func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (cont
 		},
 		runner: runner, release: release, gate: &sync.RWMutex{},
 	}
-	if err := o.start(ctx, t, req.Prompt, ""); err != nil {
+	if req.EnginePrompt == "" {
+		req.EnginePrompt = req.Prompt
+	}
+	if err := o.start(ctx, t, turnPrompt{display: req.Prompt, engine: req.EnginePrompt}, ""); err != nil {
 		return contract.Turn{}, err
 	}
 	return t.turn, nil
 }
 
-func (o *Orchestrator) start(ctx context.Context, t *task, prompt string, hint contract.EngineKind) error {
+func (o *Orchestrator) start(ctx context.Context, t *task, prompt turnPrompt, hint contract.EngineKind) error {
 	t.gate.RLock()
 	engine, err := o.launch(ctx, t, prompt, hint)
 	t.gate.RUnlock()
@@ -138,7 +147,7 @@ func (o *Orchestrator) start(ctx context.Context, t *task, prompt string, hint c
 	return nil
 }
 
-func (o *Orchestrator) launch(ctx context.Context, t *task, prompt string, hint contract.EngineKind) (contract.EngineRunner, error) {
+func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt, hint contract.EngineKind) (contract.EngineRunner, error) {
 	p := o.cfg.Policy()
 	base := context.Background()
 	if t.parent != nil {
@@ -160,6 +169,7 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt string, hint 
 		return nil, err
 	}
 	t.turn.Engine, t.turn.Model, t.turn.Status = engine.Kind(), model, contract.TurnRunning
+	t.turn.CreatedAt = time.Now().UTC()
 	turn := t.turn
 	var history Handoff
 	if t.parent == nil && o.cfg.History != nil {
@@ -168,7 +178,7 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt string, hint 
 			return nil, err
 		}
 	}
-	if err = o.cfg.Store.CreateTurn(ctx, turn, prompt); err != nil {
+	if err = o.cfg.Store.CreateTurn(ctx, turn, prompt.display); err != nil {
 		return nil, err
 	}
 	t.ctx, t.cancel = context.WithCancel(base)
@@ -194,7 +204,7 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt string, hint 
 		return nil, errors.New("empty turn lease")
 	}
 	t.leaseToken = lease.Token
-	session, input := BuildHandoff(history, prompt)
+	session, input := BuildHandoff(history, prompt.engine)
 	spec, err := engine.BuildRunSpec(contract.RunBuildInput{
 		Turn: turn, Prompt: input, SessionID: session,
 		GatewayURL: o.cfg.GatewayURL, DelegateURL: delegateURL, Lease: lease,
@@ -236,6 +246,31 @@ func (o *Orchestrator) record(ctx context.Context, t *task, ev contract.TurnEven
 	return nil
 }
 
+// Copy work before scrubbing because the parser may reuse it for completion.
+func scrubEngineEvent(ev contract.TurnEvent, token string) contract.TurnEvent {
+	scrub := func(text string) string {
+		return strings.ReplaceAll(text, token, "[redacted]")
+	}
+	ev.Text = scrub(ev.Text)
+	if ev.Work != nil {
+		w := *ev.Work
+		w.ID, w.Name = scrub(w.ID), scrub(w.Name)
+		w.Kind, w.Phase = scrub(w.Kind), scrub(w.Phase)
+		// A parser may already have shortened a command mid-lease.
+		if utf8.RuneCountInString(w.Target) == contract.MaxWorkTargetRunes {
+			for n := min(len(token), len(w.Target)); n > 0; n-- {
+				if prefix, ok := strings.CutSuffix(w.Target, token[:n]); ok {
+					w.Target = prefix + "[redacted]"
+					break
+				}
+			}
+		}
+		w.Target = contract.BriefTarget(scrub(w.Target))
+		ev.Work = &w
+	}
+	return ev
+}
+
 func (o *Orchestrator) consume(t *task, engine contract.EngineRunner) {
 	var answer strings.Builder
 	err := o.record(t.ctx, t, contract.TurnEvent{Kind: contract.EventStatus, Status: contract.TurnRunning})
@@ -261,7 +296,7 @@ func (o *Orchestrator) consume(t *task, engine contract.EngineRunner) {
 				err = errors.New("engine failure")
 				break
 			}
-			ev.Text = strings.ReplaceAll(ev.Text, t.leaseToken, "[redacted]")
+			ev = scrubEngineEvent(ev, t.leaseToken)
 			if err = o.record(t.ctx, t, ev); err != nil {
 				break
 			}

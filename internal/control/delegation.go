@@ -49,7 +49,7 @@ func (o *Orchestrator) delegate(ctx context.Context, parent *task, req contract.
 		ID: uuid.NewString(), ParentTurnID: p.ID, RootTurnID: p.RootTurnID,
 		UserID: p.UserID, SandboxID: p.SandboxID, ThreadID: p.ThreadID, RequestedMode: "auto",
 	}}
-	if err := o.start(ctx, child, req.Prompt, req.EngineHint); err != nil {
+	if err := o.start(ctx, child, turnPrompt{display: req.Prompt, engine: req.Prompt}, req.EngineHint); err != nil {
 		return contract.DelegateResult{}, err
 	}
 	if req.Mode == contract.DelegateModeAsync {

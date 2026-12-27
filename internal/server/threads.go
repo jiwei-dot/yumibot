@@ -3,7 +3,6 @@ package server
 import (
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/control"
@@ -49,8 +48,7 @@ func (s *Server) deleteThread(w http.ResponseWriter, r *http.Request, u store.Us
 
 type projectedTurn struct {
 	contract.ProjectedResponse
-	Prompt    string    `json:"prompt,omitempty"`
-	CreatedAt time.Time `json:"created_at,omitzero"`
+	Prompt string `json:"prompt,omitempty"`
 }
 
 func (s *Server) thread(w http.ResponseWriter, r *http.Request, u store.User) error {
@@ -72,7 +70,7 @@ func (s *Server) thread(w http.ResponseWriter, r *http.Request, u store.User) er
 		}
 		view := projectedTurn{ProjectedResponse: projected}
 		if t.ParentTurnID == "" {
-			view.Prompt, view.CreatedAt = t.Prompt, t.CreatedAt
+			view.Prompt = t.Prompt
 		}
 		out = append(out, view)
 	}
@@ -113,7 +111,10 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, u store.User) err
 		return err
 	}
 	// StartRootTurn validates the current selection before acquiring the sandbox.
-	turn, err := s.turns.StartRootTurn(ctx, control.RootRequest{UserID: u.ID, ThreadID: th.ID, SandboxID: info.ID, Model: in.Model, Effort: in.Effort, Prompt: prompt.String()})
+	turn, err := s.turns.StartRootTurn(ctx, control.RootRequest{
+		UserID: u.ID, ThreadID: th.ID, SandboxID: info.ID, Model: in.Model, Effort: in.Effort,
+		Prompt: in.Prompt, EnginePrompt: prompt.String(),
+	})
 	if err != nil {
 		return err
 	}

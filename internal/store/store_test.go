@@ -411,7 +411,7 @@ func TestUpgradeTurnsWithoutEffort(t *testing.T) {
 	u := user(t, s, "old")
 	th, err := s.CreateThread(t.Context(), u.ID, "before upgrade")
 	must(t, err)
-	turn := contract.Turn{ID: "root", RootTurnID: "root", UserID: u.ID, ThreadID: th.ID, Engine: contract.EngineCodex, Model: "gpt-5.4"}
+	turn := contract.Turn{ID: "root", RootTurnID: "root", UserID: u.ID, ThreadID: th.ID, Engine: contract.EngineCodex, Model: "gpt-5.4", CreatedAt: time.Now().UTC()}
 	must(t, s.CreateTurn(t.Context(), turn, "hello"))
 	_, err = s.db.Exec("ALTER TABLE turns DROP COLUMN effort")
 	must(t, err)
@@ -423,5 +423,45 @@ func TestUpgradeTurnsWithoutEffort(t *testing.T) {
 	must(t, err)
 	if got.Turn != turn || got.Prompt != "hello" {
 		t.Fatal(got)
+	}
+}
+
+func TestUpgradeWorkAndReplay(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "zeno.db")
+	s, err := Open(path)
+	must(t, err)
+	u := user(t, s, "alice")
+	th, err := s.CreateThread(ctx, u.ID, "legacy")
+	must(t, err)
+	root := contract.Turn{ID: "root", RootTurnID: "root", UserID: u.ID, ThreadID: th.ID, Status: contract.TurnRunning}
+	must(t, s.CreateTurn(ctx, root, "question"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: root.ID, Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning, ProviderThreadID: "session"}))
+	_, err = s.db.Exec("ALTER TABLE turn_events DROP COLUMN work_json")
+	must(t, err)
+	must(t, s.Close())
+
+	s, err = Open(path)
+	must(t, err)
+	child := root
+	child.ID, child.ParentTurnID, child.CreatedAt = "child", root.ID, time.Now().UTC()
+	must(t, s.CreateTurn(ctx, child, "private"))
+	event := contract.TurnEvent{TurnID: child.ID, Sequence: 1, Time: child.CreatedAt.Add(123 * time.Millisecond), Kind: contract.EventDetail,
+		Work: &contract.WorkDetail{ID: "one", Kind: "file", Phase: "succeeded", Name: "Edited", Target: "文档.md"}}
+	must(t, s.AppendEvent(ctx, event))
+	must(t, s.Close())
+
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	rows, err := s.Turns(ctx, u.ID, th.ID)
+	must(t, err)
+	if len(rows) != 2 || len(rows[0].Events) != 1 || rows[0].Events[0].Work != nil || rows[0].Events[0].ProviderThreadID != "session" {
+		t.Fatal(rows)
+	}
+	live, err := s.Event(ctx, u.ID, th.ID, child.ID, event.Sequence)
+	must(t, err)
+	if rows[1].Turn != child || *live.Turn != child || !reflect.DeepEqual(rows[1].Events, []contract.TurnEvent{event}) || !reflect.DeepEqual(live.Events, rows[1].Events) {
+		t.Fatal(rows[1], live)
 	}
 }

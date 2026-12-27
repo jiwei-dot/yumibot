@@ -54,30 +54,39 @@ func Project(p contract.ProductPolicy, in contract.ProjectionInput) contract.Pro
 		if !p.ShowExecutionDetails && (t.ParentTurnID != "" || (t.RootTurnID != "" && t.RootTurnID != t.ID)) {
 			return out
 		}
-		out.TurnID, out.Status = t.ID, t.Status
+		out.TurnID, out.Status, out.CreatedAt = t.ID, t.Status, t.CreatedAt
 		if p.ShowExecutionDetails {
+			out.ParentTurnID = t.ParentTurnID
 			out.Engine, out.Model, out.Effort = t.Engine, t.Model, t.Effort
 		}
 		for _, ev := range in.Events {
 			if ev.TurnID != t.ID {
 				continue
 			}
-			e := contract.ProjectedEvent{TurnID: t.ID, Sequence: ev.Sequence, Kind: ev.Kind}
+			e := contract.ProjectedEvent{TurnID: t.ID, Sequence: ev.Sequence, Time: ev.Time, Kind: ev.Kind}
 			switch ev.Kind {
 			case contract.EventStatus:
+				if ev.ProviderThreadID != "" {
+					continue // Internal session checkpoint.
+				}
 				e.Status = ev.Status
 			case contract.EventProgress:
-				// Progress can contain arbitrary CLI output. In compact mode expose only
-				// the progress signal, independent of the adapter's command formatting.
-				e.Text = "Working…"
-				if p.ShowExecutionDetails {
-					e.Text = scrub(ev.Text)
+				// Older histories may contain CLI output or synthetic activity.
+				if !p.ShowExecutionDetails || ev.Text == "Working…" {
+					continue
 				}
+				e.Text = scrub(ev.Text)
 			case contract.EventDetail:
 				if !p.ShowExecutionDetails {
 					continue
 				}
 				e.Text = scrub(ev.Text)
+				if w := ev.Work; w != nil {
+					e.Work = &contract.ProjectedWork{
+						ID: scrub(w.ID), Kind: scrub(w.Kind), Phase: scrub(w.Phase),
+						Name: scrub(w.Name), Target: scrub(w.Target),
+					}
+				}
 			case contract.EventAnswer:
 				e.Text = scrub(ev.Text)
 			case contract.EventFile:
