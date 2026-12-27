@@ -158,7 +158,7 @@ func (s *Server) Control(secret string) http.Handler {
 }
 
 func (s *Server) admin(mux *http.ServeMux) {
-	models := &modelCache{server: s}
+	models := s.models
 	mux.HandleFunc("GET /control/models/{engine}", models.serve)
 	mux.HandleFunc("GET /control/availability", func(w http.ResponseWriter, r *http.Request) {
 		engines, err := s.pool.AvailableEngines(s.workerReady)

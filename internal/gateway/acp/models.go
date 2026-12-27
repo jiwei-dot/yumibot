@@ -83,11 +83,13 @@ func (s session) models() ([]Model, error) {
 			cfg.choices(add)
 		}
 	}
-	if len(list) == 0 && s.Models.AvailableModels == nil {
-		return nil, ErrProtocol
-	}
-	for _, m := range s.Models.AvailableModels {
-		add(m.ModelID, m.Name)
+	if len(list) == 0 {
+		if s.Models.AvailableModels == nil {
+			return nil, ErrProtocol
+		}
+		for _, m := range s.Models.AvailableModels {
+			add(m.ModelID, m.Name)
+		}
 	}
 	for i, m := range list {
 		if m.ID == current || current == "" && len(list) == 1 {

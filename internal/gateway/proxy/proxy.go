@@ -40,10 +40,13 @@ type Server struct {
 	networkMu sync.Mutex
 	flows     *oauth.FlowManager
 	worker    *acp.Runner
+	models    *modelCache
 }
 
 func New(db *store.Store, l *ledger.Ledger, p *pool.Scheduler, o *oauth.Manager, g UpstreamPolicy) *Server {
-	return &Server{db: db, ledger: l, pool: p, oauth: o, guard: g, client: g.Client(), flows: oauth.NewFlowManager(db, g)}
+	s := &Server{db: db, ledger: l, pool: p, oauth: o, guard: g, client: g.Client(), flows: oauth.NewFlowManager(db, g)}
+	s.models = &modelCache{server: s}
+	return s
 }
 
 // Close stops any sign-in processes still waiting for user input.
@@ -101,6 +104,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer cancel()
+	if r.Method == http.MethodGet && r.URL.Path == "/xai/v1/models" {
+		type item struct {
+			ID     string `json:"id"`
+			Object string `json:"object"`
+		}
+		discovered := s.models.get(ctx, contract.EngineGrok, false)
+		data := make([]item, 0, len(discovered))
+		for _, m := range discovered {
+			data = append(data, item{ID: m.ID, Object: "model"})
+		}
+		reply(w, map[string]any{"object": "list", "data": data}, nil)
+		return
+	}
 	engine, path := route(r.URL.Path)
 	if engine == "" || r.Method != http.MethodPost {
 		http.Error(w, "unsupported endpoint", 404)
