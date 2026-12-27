@@ -4,10 +4,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/policy"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/policy"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 func (s *Server) listThreads(w http.ResponseWriter, r *http.Request, u store.User) error {

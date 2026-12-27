@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
-	"github.com/jiwei/agent-sandbox/internal/policy"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/policy"
 )
 
 // authorize checks the current switch and binds C1 claims back to a live run.

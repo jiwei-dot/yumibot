@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 )
 
 func (f *fixture) availability(t *testing.T, engines ...string) {

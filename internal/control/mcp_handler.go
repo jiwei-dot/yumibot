@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/policy"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/policy"
 )
 
 // MCPHandler exposes the stateless JSON response mode of Streamable HTTP.

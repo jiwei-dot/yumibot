@@ -13,7 +13,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/contract"
 	"golang.org/x/sys/unix"
 )
 

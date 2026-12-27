@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 )
 
 func must(t *testing.T, err error) {
@@ -27,17 +27,109 @@ func must(t *testing.T, err error) {
 }
 func database(t *testing.T) *Store {
 	t.Helper()
-	db, err := Open(filepath.Join(t.TempDir(), "zeno.db"))
+	db, err := Open(filepath.Join(t.TempDir(), "yumibot.db"))
 	must(t, err)
 	t.Cleanup(func() { must(t, db.Close()) })
 	return db
 }
 func user(t *testing.T, s *Store, name string) User {
 	t.Helper()
-	u, err := s.CreateUser(t.Context(), name+"@example.org", name, []byte("hash"))
+	ctx := t.Context()
+	users, err := s.Users(ctx)
+	must(t, err)
+	var code string
+	if len(users) > 0 {
+		_, code, err = s.CreateInvite(ctx, users[0].ID, "", 1, nil)
+		must(t, err)
+	}
+	u, err := s.CreateUserWithInvite(ctx, name+"@example.org", name, []byte("hash"), code)
 	must(t, err)
 	return u
 }
+
+func TestConcurrentRegistration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "yumibot.db")
+	first, err := Open(path)
+	must(t, err)
+	defer first.Close()
+	second, err := Open(path)
+	must(t, err)
+	defer second.Close()
+	stores := []*Store{first, second}
+	// Race independent connections for bootstrap and then the last invite use.
+	var code string
+	for _, role := range []string{"admin", "user"} {
+		var wg sync.WaitGroup
+		var successes atomic.Int32
+		for i := range 10 {
+			wg.Go(func() {
+				name := fmt.Sprintf("%s%d", role, i)
+				u, err := stores[i%2].CreateUserWithInvite(ctx, name+"@example.org", name, []byte("hash"), code)
+				if err == nil && u.Role == role {
+					successes.Add(1)
+				} else if !errors.Is(err, ErrInvalidInvite) {
+					t.Errorf("unexpected registration: %+v, %v", u, err)
+				}
+			})
+		}
+		wg.Wait()
+		if successes.Load() != 1 {
+			t.Fatalf("created %d %s accounts", successes.Load(), role)
+		}
+		if role == "admin" {
+			users, err := first.Users(ctx)
+			must(t, err)
+			_, code, err = first.CreateInvite(ctx, users[0].ID, "", 1, nil)
+			must(t, err)
+		}
+	}
+}
+
+func TestInviteStorage(t *testing.T) {
+	s := database(t)
+	ctx := t.Context()
+	admin := user(t, s, "admin")
+	for _, opts := range []struct {
+		label string
+		uses  int
+	}{{"", 0}, {"", 1001}, {"a\nb", 1}, {"a\t", 1}, {strings.Repeat("x", 81), 1}} {
+		if _, _, err := s.CreateInvite(ctx, admin.ID, opts.label, opts.uses, nil); !errors.Is(err, ErrInvalidInviteOptions) {
+			t.Fatalf("options %+v: %v", opts, err)
+		}
+	}
+	expiry := time.Now().Add(time.Hour).In(time.FixedZone("west", -8*3600))
+	invite, code, err := s.CreateInvite(ctx, admin.ID, "  team  ", 1000, &expiry)
+	must(t, err)
+	if !invite.Active || invite.Label != "team" || len(code) != 27 || !strings.HasPrefix(code, "ym-") || invite.CodePrefix != code[:7] {
+		t.Fatal(invite)
+	}
+	var hash []byte
+	var prefix string
+	must(t, s.db.QueryRow("SELECT code_hash,code_prefix FROM invites WHERE id=?", invite.ID).Scan(&hash, &prefix))
+	want := sha256.Sum256([]byte(code))
+	if string(hash) != string(want[:]) || prefix != code[:7] {
+		t.Fatal("incorrect invite hash or prefix")
+	}
+	u, err := s.CreateUserWithInvite(ctx, "test@example.org", "test", []byte("hash"), " "+code+" ")
+	must(t, err)
+	if _, _, err := s.CreateInvite(ctx, u.ID, "", 1, nil); err == nil {
+		t.Fatal("non-admin minted invite")
+	}
+	must(t, s.RevokeInvite(ctx, invite.ID))
+	before, err := s.ListInvites(ctx)
+	must(t, err)
+	if len(before) != 1 || before[0].Active || before[0].UsedCount != 1 || before[0].RevokedAt == nil || before[0].ExpiresAt == nil || !before[0].ExpiresAt.Equal(expiry) {
+		t.Fatal(before)
+	}
+	must(t, s.RevokeInvite(ctx, invite.ID))
+	after, err := s.ListInvites(ctx)
+	must(t, err)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("repeat revocation changed invite")
+	}
+}
+
 func TestRegistrationAndSessions(t *testing.T) {
 	s := database(t)
 	ctx := t.Context()
@@ -46,31 +138,15 @@ func TestRegistrationAndSessions(t *testing.T) {
 	if journal != "wal" {
 		t.Fatal(journal)
 	}
-	var admins atomic.Int32
-	var wg sync.WaitGroup
-	for i := range 10 {
-		wg.Go(func() {
-			name := fmt.Sprintf("user%d", i)
-			u, err := s.CreateUser(ctx, name+"@example.org", name, []byte("hash"))
-			if err != nil {
-				t.Error(err)
-			}
-			if u.Role == "admin" {
-				admins.Add(1)
-			}
-		})
-	}
-	wg.Wait()
-	if admins.Load() != 1 {
-		t.Fatal(admins.Load())
-	}
+	u, err := s.CreateUser(ctx, "user0@example.org", "user0", []byte("hash"))
+	must(t, err)
+	_, code, err := s.CreateInvite(ctx, u.ID, "", 1, nil)
+	must(t, err)
 	for _, v := range [][2]string{{"USER0@example.org", "x"}, {"x@example.org", "USER0"}} {
-		if _, err := s.CreateUser(ctx, v[0], v[1], []byte("hash")); !errors.Is(err, ErrDuplicateUser) {
+		if _, err := s.CreateUserWithInvite(ctx, v[0], v[1], []byte("hash"), code); !errors.Is(err, ErrDuplicateUser) {
 			t.Fatal(err)
 		}
 	}
-	u, _, err := s.Credentials(ctx, "user0@example.org")
-	must(t, err)
 	must(t, s.CreateSession(ctx, u.ID, "expired", time.Now().Add(-time.Minute)))
 	if _, err = s.SessionUser(ctx, "expired"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
@@ -98,7 +174,7 @@ func TestRegistrationAndSessions(t *testing.T) {
 }
 
 func TestSettingsAndQuotas(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "zeno.db")
+	path := filepath.Join(t.TempDir(), "yumibot.db")
 	s, err := Open(path)
 	must(t, err)
 	ctx := t.Context()
@@ -338,7 +414,7 @@ func TestEventRollback(t *testing.T) {
 
 func TestRuntimePersistence(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "zeno.db")
+	path := filepath.Join(t.TempDir(), "yumibot.db")
 	s, err := Open(path)
 	must(t, err)
 	got, err := s.RuntimeSettings(ctx)
@@ -443,7 +519,7 @@ func TestUpgradeTurnsWithoutEffort(t *testing.T) {
 
 func TestUpgradeWorkAndReplay(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "zeno.db")
+	path := filepath.Join(t.TempDir(), "yumibot.db")
 	s, err := Open(path)
 	must(t, err)
 	u := user(t, s, "alice")

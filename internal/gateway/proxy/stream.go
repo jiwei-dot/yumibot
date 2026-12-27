@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/pool"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 // Only known provider usage envelopes are inspected. Never interpret arbitrary

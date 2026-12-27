@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 )
 
 const harnessCallback = "/oauth/callback?code=private-c&state=private-s"

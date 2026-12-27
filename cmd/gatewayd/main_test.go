@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 func TestPrivateStartupAndShutdown(t *testing.T) {

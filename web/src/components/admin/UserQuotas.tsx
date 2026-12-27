@@ -5,6 +5,7 @@ import type { Quota, User } from "@/api/types"
 import { SettingsForm } from "@/components/settings/SettingsForm"
 import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { InvitesSection } from "./InvitesSection"
 import { UnitInput } from "./UnitInput"
 import { useSettings } from "./useSettings"
 
@@ -81,6 +82,7 @@ export function UserQuotas() {
 
   return (
     <>
+      <InvitesSection />
       <SettingsSection title="Default limits" description="These apply to everyone without personal limits. Zero blocks that allowance.">
         {defaults.data ? <QuotaForm quota={defaults.data} saved={defaults.setData} /> : defaults.fallback}
       </SettingsSection>

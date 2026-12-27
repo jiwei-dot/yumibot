@@ -10,9 +10,9 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 func (s *Server) defaultQuota(w http.ResponseWriter, r *http.Request, _ store.User) error {

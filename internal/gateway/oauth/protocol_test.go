@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
 )
 
 func TestProviderPKCEAndRefresh(t *testing.T) {

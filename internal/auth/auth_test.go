@@ -6,8 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/store"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -25,7 +26,7 @@ func TestSessionLifecycle(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
 	w := httptest.NewRecorder()
 	const password = "long enough passphrase"
-	u, err := s.Register(w, r, " Alice@Example.org ", " Alice ", password)
+	u, err := s.Register(w, r, " Alice@Example.org ", " Alice ", password, "")
 	if err != nil || u.Role != "admin" || u.Email != "alice@example.org" || u.Username != "Alice" {
 		t.Fatal(u, err)
 	}
@@ -61,19 +62,55 @@ func TestSessionLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, err := s.Register(httptest.NewRecorder(), r, "b@example.org", "Bob", password); err != nil || got.Role != "user" {
-		t.Fatal(got, err)
+}
+
+func TestInviteRegistration(t *testing.T) {
+	s := service(t)
+	ctx := t.Context()
+	register := func(email, username, code string, want error) store.User {
+		t.Helper()
+		w := httptest.NewRecorder()
+		u, err := s.Register(w, httptest.NewRequest("POST", "/", nil), email, username, "longpassword", code)
+		if !errors.Is(err, want) || (err != nil && len(w.Result().Cookies()) != 0) {
+			t.Fatalf("register %s: got %v, want %v", username, err, want)
+		}
+		return u
 	}
-	if _, err = s.Register(httptest.NewRecorder(), r, u.Email, "different", password); !errors.Is(err, store.ErrDuplicateUser) {
+	admin := register("admin@example.org", "admin", "", nil)
+	if admin.Role != "admin" {
+		t.Fatal(admin)
+	}
+	mint := func(expires *time.Time) (store.Invite, string) {
+		t.Helper()
+		invite, code, err := s.db.CreateInvite(ctx, admin.ID, "", 1, expires)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return invite, code
+	}
+	past := time.Now().Add(-time.Hour)
+	_, expired := mint(&past)
+	invite, revoked := mint(nil)
+	if err := s.db.RevokeInvite(ctx, invite.ID); err != nil {
 		t.Fatal(err)
 	}
+	for _, code := range []string{"", "   ", "wrong", expired, revoked} {
+		register("bob@example.org", "bob", code, ErrInvalidInvite)
+	}
+	_, valid := mint(nil)
+	register(admin.Email, "bob", valid, store.ErrDuplicateUser)
+	register("bob@example.org", admin.Username, valid, store.ErrDuplicateUser)
+	if u := register("bob@example.org", "bob", valid, nil); u.Role != "user" {
+		t.Fatal(u)
+	}
+	register("eve@example.org", "eve", valid, ErrInvalidInvite)
 }
 
 func TestInvalidRegistration(t *testing.T) {
 	s := service(t)
 	for _, in := range [][3]string{{"bad", "a", "longpassword"}, {"a@example.org", " ", "longpassword"}, {"a@example.org", "a", "short"}, {"a@example.org", "a", strings.Repeat("x", 73)}} {
 		w := httptest.NewRecorder()
-		_, err := s.Register(w, httptest.NewRequest("POST", "/", nil), in[0], in[1], in[2])
+		_, err := s.Register(w, httptest.NewRequest("POST", "/", nil), in[0], in[1], in[2], "")
 		if !errors.Is(err, ErrInvalidRegistration) || len(w.Result().Cookies()) != 0 {
 			t.Fatal(err)
 		}

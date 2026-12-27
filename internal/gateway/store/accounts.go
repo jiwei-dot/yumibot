@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/contract"
 )
 
 // DSHBaseURL is the only destination for DeepSeek account tokens.

@@ -1,5 +1,6 @@
 import type {
-  Account, AccountTest, Attachment, Bootstrap, ConnectedAccount, Directory, Engine, NetworkSettings, ProviderCatalog,
+  Account, AccountTest, Attachment, AuthStatus, Bootstrap, ConnectedAccount, CreatedInvite, CreateInvite,
+  Directory, Engine, Invite, NetworkSettings, ProviderCatalog,
   OAuthComplete, OAuthStartResult, OAuthStart, Pool, Quota, RuntimeSettings, Sandbox, Thread, Turn, TurnInput, Usage, User,
 } from "./types"
 
@@ -51,8 +52,9 @@ async function request<T = void>(path: string, method = "GET", data?: unknown, s
 type Credentials = { email: string; password: string }
 
 export const api = {
+  authStatus: () => request<AuthStatus>("/auth/status"),
   login: (data: Credentials) => request("/auth/login", "POST", data),
-  register: (data: Credentials & { username: string }) => request("/auth/register", "POST", data),
+  register: (data: Credentials & { username: string; invite_code?: string }) => request("/auth/register", "POST", data),
   logout: () => request("/auth/logout", "POST"),
   me: () => request<{ user: User }>("/auth/me"),
   bootstrap: () => request<Bootstrap>("/bootstrap"),
@@ -105,6 +107,9 @@ export const admin = {
       hidden_models: models.filter(model => model.hidden).map(model => model.id),
       custom_models: models.filter(model => model.custom).map(({ id, name }) => ({ id, name: name === id ? undefined : name })),
     }),
+  invites: () => request<{ invites: Invite[] }>("/admin/invites").then(r => r.invites),
+  createInvite: (data: CreateInvite) => request<CreatedInvite>("/admin/invites", "POST", data),
+  revokeInvite: (id: string) => request("/admin/invites/" + encode(id), "DELETE"),
   users: () => request<{ users: User[] }>("/admin/users"),
   quota: (id: string, data: Quota) => request("/admin/quotas/" + encode(id), "PUT", data),
   resetQuota: (id: string) => request("/admin/quotas/" + encode(id), "DELETE"),

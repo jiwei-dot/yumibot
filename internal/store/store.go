@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/contract"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,6 +23,19 @@ CREATE TABLE IF NOT EXISTS users (
  username TEXT NOT NULL COLLATE NOCASE UNIQUE, password_hash BLOB NOT NULL,
  role TEXT NOT NULL CHECK(role IN ('admin','user')), created_at DATETIME NOT NULL
 );
+CREATE TABLE IF NOT EXISTS invites (
+ id TEXT PRIMARY KEY,
+ code_hash BLOB NOT NULL UNIQUE,
+ code_prefix TEXT NOT NULL,
+ label TEXT NOT NULL DEFAULT '',
+ max_uses INTEGER NOT NULL DEFAULT 1 CHECK(max_uses>=1),
+ used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count>=0 AND used_count<=max_uses),
+ created_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ created_at DATETIME NOT NULL,
+ expires_at DATETIME,
+ revoked_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS invite_created ON invites(created_at);
 CREATE TABLE IF NOT EXISTS sessions (
  token_hash BLOB PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
  expires_at DATETIME NOT NULL, created_at DATETIME NOT NULL

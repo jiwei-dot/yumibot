@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/contract"
 )
 
 type Codex struct{}

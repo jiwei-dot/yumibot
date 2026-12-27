@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 type refreshFunc func(context.Context, string) (store.Credential, error)

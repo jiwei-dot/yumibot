@@ -12,13 +12,13 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/jiwei/agent-sandbox/internal/auth"
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
-	"github.com/jiwei/agent-sandbox/internal/policy"
-	"github.com/jiwei/agent-sandbox/internal/sandbox"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/auth"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
+	"github.com/jiwei-dot/yumibot/internal/policy"
+	"github.com/jiwei-dot/yumibot/internal/sandbox"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 // SandboxRuntime accepts authenticated user IDs. AcquireVNC returns the private
@@ -101,6 +101,7 @@ func (s *Server) protected(admin bool, fn endpoint) http.HandlerFunc {
 // Handler is safe to expose publicly. DelegateHandler belongs on its own listener.
 func (s *Server) Handler() http.Handler {
 	m := http.NewServeMux()
+	m.HandleFunc("GET /api/auth/status", s.authStatus)
 	m.HandleFunc("POST /api/auth/register", s.signIn)
 	m.HandleFunc("POST /api/auth/login", s.signIn)
 	m.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -139,6 +140,9 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/admin/policy", s.settings)
 	admin("PUT /api/admin/policy", s.settings)
 	admin("GET /api/admin/users", s.users)
+	admin("GET /api/admin/invites", s.listInvites)
+	admin("POST /api/admin/invites", s.createInvite)
+	admin("DELETE /api/admin/invites/{id}", s.revokeInvite)
 	for _, method := range []string{"GET", "PUT"} {
 		admin(method+" /api/admin/runtime", s.runtime)
 		admin(method+" /api/admin/providers/{engine}/models", s.providerModels)
@@ -199,6 +203,11 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 	}
 	status := http.StatusInternalServerError
 	switch {
+	case errors.Is(err, auth.ErrInvalidInvite):
+		reply(w, http.StatusForbidden, contract.ProjectedResponse{Error: &contract.ProjectedError{
+			Code: "invite_required", Message: "Valid invite code required.",
+		}})
+		return
 	case errors.Is(err, auth.ErrUnauthorized):
 		status = 401
 	case errors.Is(err, control.ErrForbidden):
@@ -207,7 +216,8 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 		status = 404
 	case errors.Is(err, store.ErrDuplicateUser), errors.Is(err, store.ErrConflict):
 		status = 409
-	case errors.Is(err, auth.ErrInvalidRegistration), errors.Is(err, control.ErrInvalidRequest), errors.Is(err, policy.ErrModelNotAllowed), errors.Is(err, modelcatalog.ErrInvalid):
+	case errors.Is(err, store.ErrInvalidInviteOptions), errors.Is(err, auth.ErrInvalidRegistration),
+		errors.Is(err, control.ErrInvalidRequest), errors.Is(err, policy.ErrModelNotAllowed), errors.Is(err, modelcatalog.ErrInvalid):
 		status = 400
 	case errors.Is(err, errLarge):
 		status = 413
@@ -226,8 +236,20 @@ func decode(w http.ResponseWriter, r *http.Request, out any) error {
 	return nil
 }
 
+func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
+	initialized, err := s.auth.HasUsers(r.Context())
+	if err != nil {
+		s.failure(w, err)
+		return
+	}
+	reply(w, 200, object{"initialized": initialized})
+}
+
 func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Email, Username, Password string }
+	var in struct {
+		Email, Username, Password string
+		InviteCode                string `json:"invite_code"`
+	}
 	if err := decode(w, r, &in); err != nil {
 		s.failure(w, err)
 		return
@@ -237,7 +259,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 	status := 200
 	if r.URL.Path == "/api/auth/register" {
 		status = 201
-		u, err = s.auth.Register(w, r, in.Email, in.Username, in.Password)
+		u, err = s.auth.Register(w, r, in.Email, in.Username, in.Password, in.InviteCode)
 	} else {
 		u, err = s.auth.Login(w, r, in.Email, in.Password)
 	}

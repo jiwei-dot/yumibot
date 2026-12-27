@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/engine"
 )
 
 func TestCodexTracePersistenceAndProjection(t *testing.T) {

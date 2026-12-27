@@ -13,10 +13,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
-	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
+	"github.com/jiwei-dot/yumibot/internal/gateway/oauth"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 func TestOAuthErrorsRedactedAndRetryable(t *testing.T) {

@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
 )
 
 // DockerBin runs Docker subcommands, returning stdout. Implementations must

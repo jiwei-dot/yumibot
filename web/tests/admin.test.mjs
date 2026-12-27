@@ -383,7 +383,7 @@ test("mounted settings", async t => {
   })
 
   await t.test("search focuses rows after async load and expands advanced settings", async t => {
-    const { sent } = await shell(t, network, runtime, quota, { users: [] }, { pools: [] }, { accounts: [] }, runtime)
+    const { sent } = await shell(t, network, runtime, { invites: [] }, quota, { users: [] }, { pools: [] }, { accounts: [] }, runtime)
     for (const [term, label] of [["proxy", "Outbound proxy"], ["skills", "Skills folder"], ["budget", "Daily API budget"], ["pools", "Account pools"]]) {
       await search(term)
       assert.ok(document.activeElement.textContent.includes(label), label)
@@ -508,6 +508,50 @@ test("mounted settings", async t => {
     assert.equal(action("Apply changes"), undefined)
   })
 
+  await t.test("Invite codes search, creation, one-time sharing and revocation in Users & quotas", async t => {
+    const writeText = t.mock.fn(async () => {})
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } })
+    t.after(() => { delete navigator.clipboard })
+    const code = "ym-test+secret"
+    const invite = { id: "abc+", label: "Team", code_prefix: "ym-test", max_uses: 5, used_count: 0,
+      active: true, created_at: "2026-01-01T00:00:00Z", expires_at: "2026-01-08T00:00:00Z" }
+    const revoked = { ...invite, active: false, revoked_at: "2026-01-02T00:00:00Z" }
+    const { sent } = await shell(t, { invites: [] }, quota, { users: [] },
+      Response.json({ invite, code }, { status: 201 }), { invites: [invite] }, null, { invites: [revoked] })
+    await search("Invite codes")
+    assert.equal(byName("Users & quotas").getAttribute("aria-current"), "page")
+    const section = document.activeElement
+    assert.equal(section.querySelector("h2").textContent, "Invite codes")
+    assert.match(section.textContent, /No invite codes yet\./)
+    await input(byName("Invite label"), " Team ")
+    for (const [name, value] of [["Max uses", "5 uses"], ["Expiration", "7 days"]]) {
+      await key(byName(name), "Enter")
+      const option = [...document.querySelectorAll('[role="option"]')].find(item => item.textContent === value)
+      await key(option, "Enter")
+    }
+    await press(action("Create invite"))
+    assert.deepEqual(sent.slice(-2), [
+      ["POST", "/api/admin/invites", { label: "Team", max_uses: 5, expires_hours: 168 }],
+      ["GET", "/api/admin/invites", undefined],
+    ])
+    assert.equal(section.querySelector("code").textContent, code)
+    const row = section.querySelector('[data-slot="settings-row"]')
+    assert.match(row.textContent, /Team.*ym-test….*0 \/ 5 used.*Expires.*Active/)
+    assert.ok(!row.textContent.includes(code))
+    await press(action("Copy code"))
+    await press(action("Copy link"))
+    assert.deepEqual(writeText.mock.calls.map(call => call.arguments[0]), [code, "https://example.org/?invite=ym-test%2Bsecret"])
+    await press(action("Dismiss"))
+    assert.ok(!document.body.textContent.includes(code))
+    assert.equal(action("Copy code"), undefined)
+    await press(action("Revoke"))
+    assert.deepEqual(sent.slice(-2), [
+      ["DELETE", "/api/admin/invites/abc%2B", undefined], ["GET", "/api/admin/invites", undefined],
+    ])
+    assert.match(section.textContent, /Revoked/)
+    assert.equal(action("Revoke"), undefined)
+  })
+
   await t.test("quota inheritance distinguishes explicit zero, missing flag and reset without writes on expand", async t => {
     const zero = { daily_api_micros: 0, root_turn_api_micros: 0, requests_per_minute: 0 }
     const users = [
@@ -515,7 +559,7 @@ test("mounted settings", async t => {
       { id: "b+", username: "Ben", quota: zero, has_quota_override: true },
       { id: "c", username: "Cal", quota: zero },
     ]
-    const { sent } = await shell(t, quota, { users })
+    const { sent } = await shell(t, { invites: [] }, quota, { users })
     await press(byName("Users & quotas"))
     const row = name => [...document.querySelectorAll("button")].find(b => b.textContent.startsWith(name))
     assert.match(row("Ann").textContent, /Uses default limits/)
@@ -533,7 +577,7 @@ test("mounted settings", async t => {
     assert.equal(action("Apply personal limits"), undefined)
     assert.equal(action("Reset to defaults"), undefined)
     await press(row("Ben"))
-    assert.equal(sent.length, 2)
+    assert.equal(sent.length, 3)
     await press(action("Reset to defaults"))
     assert.deepEqual(sent.at(-1), ["DELETE", "/api/admin/quotas/b%2B", undefined])
     assert.match(row("Ben").textContent, /Uses default limits/)
@@ -852,5 +896,65 @@ test("mounted settings", async t => {
     const before = localStorage.getItem("yumibot.theme")
     await press(find('button[aria-label^="Theme:"]'))
     assert.notEqual(localStorage.getItem("yumibot.theme"), before)
+  })
+})
+
+test("mounted registration", async t => {
+  const { window, createRoot, server, input, find, action, press } = await mounted(t)
+  const { AuthScreen } = await server.ssrLoadModule("/src/components/auth/AuthScreen.tsx")
+  const account = { username: "Ann", email: "ann@example.org", password: "test-password" }
+  const inviteField = () => find("input[name=invite_code]")
+
+  async function mount(t, status, url = "/") {
+    window.history.replaceState(null, "", url)
+    const sent = mockRequests(t, [status, null])
+    const app = createRoot(find("#root"))
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(AuthScreen, { onSuccess: async () => {} })))
+    assert.deepEqual(sent, [["GET", "/api/auth/status", undefined]])
+    return sent
+  }
+
+  async function fillAccount() {
+    for (const [name, value] of Object.entries(account)) await input(find(`input[name=${name}]`), value)
+  }
+
+  await t.test("first administrator signs up without an invite code", async t => {
+    const sent = await mount(t, { initialized: false })
+    assert.match(document.body.textContent, /Create the first administrator account\./)
+    assert.equal(inviteField(), null)
+    await fillAccount()
+    await press(action("Create account"))
+    assert.deepEqual(sent[1], ["POST", "/api/auth/register", account])
+  })
+
+  await t.test("initialized deployments default to sign in and require an invite for registration", async t => {
+    const sent = await mount(t, { initialized: true })
+    assert.ok(action("Sign in"))
+    assert.equal(inviteField(), null)
+    await press(action("Create account"))
+    await fillAccount()
+    assert.ok(inviteField().required)
+    await press(action("Create account"))
+    assert.equal(sent.length, 1)
+    await input(inviteField(), " ym-manual ")
+    await press(action("Create account"))
+    assert.deepEqual(sent[1], ["POST", "/api/auth/register", { ...account, invite_code: "ym-manual" }])
+  })
+
+  await t.test("invite links open registration and scrub the prefilled code from the URL", async t => {
+    const sent = await mount(t, { initialized: true }, "/?invite=ym-test123")
+    assert.equal(window.location.search, "")
+    assert.equal(inviteField().value, "ym-test123")
+    assert.equal(inviteField().autocomplete, "off")
+    await fillAccount()
+    await press(action("Create account"))
+    assert.deepEqual(sent[1], ["POST", "/api/auth/register", { ...account, invite_code: "ym-test123" }])
+  })
+
+  await t.test("status failure keeps invite-only registration", async t => {
+    await mount(t, new Response(null, { status: 503 }))
+    await press(action("Create account"))
+    assert.ok(inviteField().required)
   })
 })

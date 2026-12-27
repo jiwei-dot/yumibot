@@ -13,10 +13,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/acp"
-	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/acp"
+	"github.com/jiwei-dot/yumibot/internal/gateway/pool"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 // SetACPWorker configures both C1 discovery and C3 turns before serving.

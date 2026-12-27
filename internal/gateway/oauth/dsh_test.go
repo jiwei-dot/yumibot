@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 const dshAuthorize = "https://platform.deepseek.com/dsh/authorize?ticket=opaque"

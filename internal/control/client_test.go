@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/contract"
 )
 
 func TestGatewayClient(t *testing.T) {

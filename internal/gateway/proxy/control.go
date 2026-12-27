@@ -12,10 +12,10 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
-	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
-	"github.com/jiwei/agent-sandbox/internal/gateway/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
+	"github.com/jiwei-dot/yumibot/internal/gateway/oauth"
+	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
 func validBody(w http.ResponseWriter, r *http.Request, dst any) bool {

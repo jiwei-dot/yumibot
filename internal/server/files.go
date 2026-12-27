@@ -11,10 +11,10 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
-	"github.com/jiwei/agent-sandbox/internal/contract"
-	"github.com/jiwei/agent-sandbox/internal/control"
-	"github.com/jiwei/agent-sandbox/internal/fsroot"
-	"github.com/jiwei/agent-sandbox/internal/store"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/fsroot"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
 func (s *Server) sandboxAction(w http.ResponseWriter, r *http.Request, u store.User) error {

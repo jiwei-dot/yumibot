@@ -1,3 +1,30 @@
+export interface AuthStatus {
+  initialized: boolean
+}
+
+export interface Invite {
+  id: string
+  code_prefix: string
+  label: string
+  max_uses: number
+  used_count: number
+  created_at: string
+  expires_at?: string
+  revoked_at?: string
+  active: boolean
+}
+
+export interface CreateInvite {
+  label?: string
+  max_uses?: number
+  expires_hours?: number
+}
+
+export interface CreatedInvite {
+  invite: Invite
+  code: string
+}
+
 export interface User {
   id: string
   email: string

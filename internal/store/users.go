@@ -6,10 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/contract"
 )
 
 type User struct {
@@ -23,16 +24,55 @@ type User struct {
 
 var ErrDuplicateUser = errors.New("email or username already registered")
 
-// Registration determines the role in the same write that claims the identity.
+const hasUsersSQL = "SELECT EXISTS(SELECT 1 FROM users)"
+
+func (s *Store) HasUsers(ctx context.Context) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, hasUsersSQL).Scan(&exists)
+	return exists, err
+}
+
 func (s *Store) CreateUser(ctx context.Context, email, username string, passwordHash []byte) (User, error) {
-	u := User{ID: uuid.NewString(), Email: email, Username: username, CreatedAt: time.Now().UTC()}
-	err := s.db.QueryRowContext(ctx, `INSERT INTO users(id,email,username,password_hash,role,created_at)
- VALUES(?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM users) THEN 'user' ELSE 'admin' END,?)
- ON CONFLICT DO NOTHING RETURNING role`, u.ID, email, username, passwordHash, u.CreatedAt).Scan(&u.Role)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = ErrDuplicateUser
+	return s.CreateUserWithInvite(ctx, email, username, passwordHash, "")
+}
+
+// Serialize bootstrap with invite redemption and roll back the claim on duplicate identities.
+func (s *Store) CreateUserWithInvite(ctx context.Context, email, username string, passwordHash []byte, inviteCode string) (User, error) {
+	u := User{ID: uuid.NewString(), Email: email, Username: username}
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, hasUsersSQL).Scan(&exists); err != nil {
+			return err
+		}
+		u.CreatedAt = time.Now().UTC()
+		role := "admin"
+		if exists {
+			role = "user"
+			code := strings.TrimSpace(inviteCode)
+			if code == "" {
+				return ErrInvalidInvite
+			}
+			hash := sha256.Sum256([]byte(code))
+			err := changed(tx.ExecContext(ctx, `UPDATE invites SET used_count=used_count+1
+ WHERE code_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND used_count<max_uses`, hash[:], u.CreatedAt))
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrInvalidInvite
+			}
+			if err != nil {
+				return err
+			}
+		}
+		err := tx.QueryRowContext(ctx, `INSERT INTO users(id,email,username,password_hash,role,created_at)
+ VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING role`, u.ID, email, username, passwordHash, role, u.CreatedAt).Scan(&u.Role)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDuplicateUser
+		}
+		return err
+	})
+	if err != nil {
+		return User{}, err
 	}
-	return u, err
+	return u, nil
 }
 
 // An explicit all-zero quota still has a settings row.
