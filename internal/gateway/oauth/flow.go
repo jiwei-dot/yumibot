@@ -44,6 +44,7 @@ type StartRequest struct {
 	AuthorizeURL string              `json:"authorize_url"`
 	TokenURL     string              `json:"token_url"`
 	DeviceURL    string              `json:"device_url"`
+	ClientSecret string              `json:"client_secret,omitempty"`
 	ClientID     string              `json:"client_id"`
 	RedirectURI  string              `json:"redirect_uri"`
 	Scopes       Scopes              `json:"scopes"`
@@ -80,6 +81,7 @@ type flow struct {
 	redirect, state, verifier, deviceCode string
 	expires, nextPoll                     time.Time
 	interval                              int
+	busy                                  bool
 }
 
 type FlowManager struct {
@@ -100,8 +102,11 @@ func random() string {
 }
 
 func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error) {
-	if r.configure() != nil || m.db.CheckPool(r.PoolID) != nil || m.upstream.Validate(r.BaseURL) != nil || m.login.Validate(r.TokenURL) != nil {
+	if r.configure() != nil || m.db.CheckPool(r.PoolID) != nil {
 		return Started{}, ErrFlow
+	}
+	if m.upstream.Validate(r.BaseURL) != nil || m.login.Validate(r.TokenURL) != nil {
+		return Started{}, failure("upstream_blocked")
 	}
 	f := &flow{
 		account: store.Account{
@@ -109,15 +114,18 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 			Auth: contract.AuthOAuthSubscription, Priority: r.Priority,
 			BaseURL: r.BaseURL, Status: store.Healthy, Metadata: store.Metadata{Label: r.Label},
 		},
-		endpoint: TokenEndpoint{Guard: m.login, Endpoint: r.TokenURL, ClientID: r.ClientID},
+		endpoint: TokenEndpoint{Guard: m.login, Endpoint: r.TokenURL, ClientID: r.ClientID, Engine: r.Engine, ClientSecret: r.ClientSecret},
 		expires:  time.Now().UTC().Add(10 * time.Minute),
 	}
 	out := Started{FlowID: random(), Mode: r.Mode}
 	params := url.Values{"client_id": {r.ClientID}, "scope": {strings.Join(r.Scopes, " ")}}
 	switch r.Mode {
 	case "pkce":
-		if m.login.Validate(r.AuthorizeURL) != nil || !validRedirect(r.RedirectURI) {
-			return Started{}, ErrFlow
+		if m.login.Validate(r.AuthorizeURL) != nil {
+			return Started{}, failure("upstream_blocked")
+		}
+		if !validRedirect(r.RedirectURI) {
+			return Started{}, failure("invalid_client")
 		}
 		f.redirect, f.state, f.verifier = r.RedirectURI, random(), random()
 		digest := sha256.Sum256([]byte(f.verifier))
@@ -130,13 +138,20 @@ func (m *FlowManager) Start(ctx context.Context, r StartRequest) (Started, error
 		case defaults[contract.EngineClaude].authorize:
 			params.Set("code", "true")
 		case defaults[contract.EngineCodex].authorize:
+			params.Set("originator", "codex_cli_rs")
 			params.Set("codex_cli_simplified_flow", "true")
 			params.Set("id_token_add_organizations", "true")
+		case defaults[contract.EngineGrok].authorize:
+			params.Set("nonce", random())
 		case defaults[contract.EngineGemini].authorize:
+			params.Set("prompt", "consent")
 			params.Set("access_type", "offline")
 		}
 		out.AuthorizeURL, out.State = r.AuthorizeURL+"?"+params.Encode(), f.state
 	case "device":
+		if r.DeviceURL == "" {
+			return Started{}, providerError{ErrorCode: "unsupported_grant_type"}.rejection()
+		}
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		if err := f.startDevice(ctx, r.DeviceURL, params, &out); err != nil {
@@ -171,6 +186,7 @@ func validRedirect(raw string) bool {
 
 func (f *flow) startDevice(ctx context.Context, endpoint string, params url.Values, out *Started) error {
 	var d struct {
+		providerError
 		DeviceCode      string `json:"device_code"`
 		UserCode        string `json:"user_code"`
 		VerificationURI string `json:"verification_uri"`
@@ -178,12 +194,18 @@ func (f *flow) startDevice(ctx context.Context, endpoint string, params url.Valu
 		ExpiresIn       int    `json:"expires_in"`
 		Interval        int    `json:"interval"`
 	}
-	status, err := post(ctx, f.endpoint.Guard, endpoint, params, &d)
+	status, err := post(ctx, f.endpoint.Guard, endpoint, params, false, &d)
+	if err != nil {
+		return err
+	}
+	if status != 200 || d.ErrorCode != "" {
+		return d.rejection()
+	}
 	if d.VerificationURI == "" {
 		d.VerificationURI = d.VerificationURL
 	}
 	u, parseErr := url.Parse(d.VerificationURI)
-	if err != nil || status != 200 || d.DeviceCode == "" || d.UserCode == "" || d.ExpiresIn <= 0 || d.Interval < 0 || d.Interval > 600 ||
+	if d.DeviceCode == "" || d.UserCode == "" || d.ExpiresIn <= 0 || d.Interval < 0 || d.Interval > 600 ||
 		parseErr != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return ErrFlow
 	}
@@ -199,36 +221,63 @@ func (f *flow) startDevice(ctx context.Context, endpoint string, params url.Valu
 }
 
 func (f *flow) grant(r CompleteRequest) (url.Values, error) {
+	r.CallbackURL = strings.TrimSpace(r.CallbackURL)
+	r.Code = strings.TrimSpace(r.Code)
+	r.State = strings.TrimSpace(r.State)
 	form := url.Values{"client_id": {f.endpoint.ClientID}}
 	if f.deviceCode != "" {
 		if r.Code != "" || r.State != "" || r.CallbackURL != "" {
-			return nil, ErrFlow
+			return nil, failure("callback_invalid")
 		}
 		form.Set("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
 		form.Set("device_code", f.deviceCode)
 		return form, nil
 	}
+	var rejection string
 	if r.CallbackURL != "" {
 		u, err := url.Parse(r.CallbackURL)
-		if err != nil || r.Code != "" || strings.Contains(r.CallbackURL, "#") {
-			return nil, ErrFlow
+		if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil || r.Code != "" || u.Fragment != "" {
+			return nil, failure("callback_invalid")
+		}
+		expected, _ := url.Parse(f.redirect)
+		loopback := func(host string) bool { return host == "localhost" || host == "127.0.0.1" }
+		if u.Scheme != expected.Scheme || u.EscapedPath() != expected.EscapedPath() ||
+			(u.Host != expected.Host && !(loopback(u.Hostname()) && loopback(expected.Hostname()) && u.Port() == expected.Port())) {
+			return nil, failure("callback_mismatch")
 		}
 		q, err := url.ParseQuery(u.RawQuery)
-		u.RawQuery = ""
-		if err != nil || u.String() != f.redirect || q.Has("error") || len(q["code"]) != 1 || len(q["state"]) != 1 ||
-			(r.State != "" && r.State != q.Get("state")) {
-			return nil, ErrFlow
+		if err != nil || len(q["state"]) != 1 || len(q["code"])+len(q["error"]) != 1 {
+			return nil, failure("callback_invalid")
 		}
-		r.Code, r.State = q.Get("code"), q.Get("state")
+		if r.State != "" && r.State != q.Get("state") {
+			return nil, failure("callback_mismatch")
+		}
+		r.Code, r.State, rejection = strings.TrimSpace(q.Get("code")), q.Get("state"), q.Get("error")
+	} else if f.account.Engine == contract.EngineClaude {
+		if code, state, ok := strings.Cut(r.Code, "#"); ok {
+			if r.State != "" && r.State != state {
+				return nil, failure("callback_mismatch")
+			}
+			r.Code, r.State = strings.TrimSpace(code), state
+		}
 	}
-	if strings.TrimSpace(r.Code) == "" || subtle.ConstantTimeCompare([]byte(r.State), []byte(f.state)) != 1 {
-		return nil, ErrFlow
+	if r.State == "" {
+		return nil, failure("callback_invalid")
+	}
+	if subtle.ConstantTimeCompare([]byte(r.State), []byte(f.state)) != 1 {
+		return nil, failure("callback_mismatch")
+	}
+	if rejection != "" {
+		return nil, providerError{ErrorCode: rejection}.rejection()
+	}
+	if r.Code == "" || strings.ContainsAny(r.Code, " #\r\n\t") || strings.Contains(r.Code, "://") {
+		return nil, failure("callback_invalid")
 	}
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", r.Code)
 	form.Set("redirect_uri", f.redirect)
 	form.Set("code_verifier", f.verifier)
-	if f.endpoint.Endpoint == defaults[contract.EngineClaude].token {
+	if f.account.Engine == contract.EngineClaude {
 		form.Set("state", f.state)
 	}
 	return form, nil
@@ -237,51 +286,79 @@ func (f *flow) grant(r CompleteRequest) (url.Values, error) {
 func (m *FlowManager) Complete(ctx context.Context, r CompleteRequest) (Completed, error) {
 	m.mu.Lock()
 	f := m.flows[r.FlowID]
-	if f == nil || !f.expires.After(time.Now()) {
+	if f == nil {
+		m.mu.Unlock()
+		return Completed{}, failure("flow_not_found")
+	}
+	if !f.expires.After(time.Now()) {
 		delete(m.flows, r.FlowID)
 		m.mu.Unlock()
-		return Completed{}, ErrFlow
+		return Completed{}, failure("flow_expired")
 	}
-	if time.Now().Before(f.nextPoll) {
-		pending := Completed{Status: "pending", Interval: f.interval}
+	if f.busy || time.Now().Before(f.nextPoll) {
+		pending := Completed{Status: "pending", Interval: max(1, f.interval)}
 		m.mu.Unlock()
 		return pending, ErrPending
 	}
 	form, err := f.grant(r)
 	if err != nil {
+		if terminal(err) {
+			delete(m.flows, r.FlowID)
+		}
 		m.mu.Unlock()
 		return Completed{}, err
 	}
-	// Claim the flow once before any network I/O. Only pending device
-	// authorizations may put it back, with a server-enforced poll interval.
-	delete(m.flows, r.FlowID)
+	// Keep the slot reserved during I/O so retries never overlap or bypass
+	// the flow limit. Only a successful exchange or terminal error consumes it.
+	f.busy = true
 	m.mu.Unlock()
+	consume := false
+	defer func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		f.busy = false
+		if consume || !f.expires.After(time.Now()) {
+			delete(m.flows, r.FlowID)
+		}
+	}()
 	if m.upstream.Validate(f.account.BaseURL) != nil {
-		return Completed{}, ErrFlow
+		return Completed{}, failure("upstream_blocked")
 	}
 	ctx, cancel := context.WithTimeout(ctx, min(15*time.Second, time.Until(f.expires)))
 	defer cancel()
 	c, reason, err := f.endpoint.exchange(ctx, form)
 	if !f.expires.After(time.Now()) {
-		return Completed{}, ErrFlow
+		return Completed{}, failure("flow_expired")
 	}
-	if f.deviceCode != "" && (reason == "authorization_pending" || reason == "slow_down") {
+	if errors.Is(err, ErrPending) {
+		if f.deviceCode == "" {
+			return Completed{}, ErrFlow
+		}
+		m.mu.Lock()
 		if reason == "slow_down" {
 			f.interval += 5
 		}
 		f.nextPoll = time.Now().Add(time.Duration(f.interval) * time.Second)
-		m.mu.Lock()
-		m.flows[r.FlowID] = f
 		pending := Completed{Status: "pending", Interval: f.interval}
 		m.mu.Unlock()
 		return pending, ErrPending
 	}
 	if err != nil {
-		return Completed{}, ErrFlow
+		consume = terminal(err)
+		return Completed{}, err
 	}
-	c.TokenURL, c.ClientID = f.endpoint.Endpoint, f.endpoint.ClientID
+	consume = true
+	c.TokenURL, c.ClientID, c.ClientSecret = f.endpoint.Endpoint, f.endpoint.ClientID, f.endpoint.ClientSecret
 	if err = m.db.PutAccount(f.account, &c); err != nil {
 		return Completed{}, ErrFlow
 	}
 	return Completed{AccountID: f.account.ID, Engine: f.account.Engine, Status: store.Healthy}, nil
+}
+
+func terminal(err error) bool {
+	switch Diagnostic(err).Code {
+	case "invalid_grant", "oauth_denied", "flow_expired", "invalid_client", "missing_client_secret":
+		return true
+	}
+	return false
 }

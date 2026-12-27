@@ -69,7 +69,7 @@ func run(ctx context.Context) error {
 		if endpoint != "" && (login.Validate(endpoint) != nil || client == "") {
 			return errors.New("invalid gateway OAuth configuration")
 		}
-		providers[kind] = oauth.TokenEndpoint{Guard: login, Endpoint: endpoint, ClientID: client}
+		providers[kind] = oauth.TokenEndpoint{Guard: login, Engine: kind, Endpoint: endpoint, ClientID: client, ClientSecret: os.Getenv(prefix + "CLIENT_SECRET")}
 	}
 	gateway := proxy.New(db, ledger.New(db), pool.New(db), oauth.New(db, providers), guard)
 	servers := []*http.Server{

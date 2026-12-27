@@ -55,9 +55,9 @@ function NetworkForm() {
       allowed_hosts: [...new Set(list(form.get("hosts")))],
     })}>
       <SettingSection title="Provider network">
-        <SettingRow title="HTTP proxy" htmlFor="proxy" description="Leave blank to connect directly."
+        <SettingRow title="Outbound proxy" htmlFor="proxy" description="Include a port and use an address reachable from the gateway. Leave blank to connect directly."
           control={<Input id="proxy" className="w-64 max-w-full font-mono tabular-nums" type="url" name="proxy"
-            defaultValue={data.outbound_proxy} placeholder="https://proxy.example.com" />} />
+            defaultValue={data.outbound_proxy} placeholder="http://proxy.example.com:3128" />} />
         <SettingRow title="Additional domains" htmlFor="hosts"
           description={data.default_hosts?.length ? <>Already allowed · <span className="font-mono tabular-nums">{data.default_hosts.join(", ")}</span></> : "Allow other provider domains."}
           control={<Textarea id="hosts" className="w-64 max-w-full font-mono tabular-nums" name="hosts"

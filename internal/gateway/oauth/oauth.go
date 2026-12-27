@@ -4,11 +4,13 @@ package oauth
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -55,13 +57,18 @@ func (m *Manager) Credential(ctx context.Context, a store.Account, rejected stri
 	if err != nil {
 		return store.Credential{}, err
 	}
+	if a.Engine == contract.EngineCodex && c.ChatGPTAccountID == "" {
+		c.ChatGPTAccountID = chatGPTAccount(c.AccessToken)
+	}
 	if c.AccessToken != rejected && (c.ExpiresAt.IsZero() || time.Until(c.ExpiresAt) > time.Minute) {
 		return c, nil
 	}
 	provider := m.providers[a.Engine]
-	if p, ok := provider.(TokenEndpoint); ok && c.TokenURL != "" {
-		// The issuer and public client selected at onboarding survive restarts.
-		p.Endpoint, p.ClientID = c.TokenURL, c.ClientID
+	if p, ok := provider.(TokenEndpoint); ok {
+		p.Engine = a.Engine
+		if c.TokenURL != "" {
+			p.Endpoint, p.ClientID, p.ClientSecret = c.TokenURL, c.ClientID, c.ClientSecret
+		}
 		provider = p
 	}
 	if provider == nil || c.RefreshToken == "" {
@@ -79,7 +86,10 @@ func (m *Manager) Credential(ctx context.Context, a store.Account, rejected stri
 	if err != nil || next.AccessToken == "" || (!next.ExpiresAt.IsZero() && !next.ExpiresAt.After(time.Now())) {
 		return store.Credential{}, ErrRefresh
 	}
-	next.TokenURL, next.ClientID = c.TokenURL, c.ClientID
+	next.TokenURL, next.ClientID, next.ClientSecret = c.TokenURL, c.ClientID, c.ClientSecret
+	if next.ChatGPTAccountID == "" {
+		next.ChatGPTAccountID = c.ChatGPTAccountID
+	}
 	if next.RefreshToken == "" {
 		next.RefreshToken = c.RefreshToken
 	}
@@ -94,51 +104,110 @@ type Policy interface {
 	Client() *http.Client
 }
 
-// TokenEndpoint implements the standard refresh grant for public clients.
-// Endpoint and ClientID come from gateway operator configuration only.
+// TokenEndpoint uses the issuer and client bound to the encrypted account.
 type TokenEndpoint struct {
-	Guard              Policy
-	Endpoint, ClientID string
+	Guard                            Policy
+	Engine                           contract.EngineKind
+	Endpoint, ClientID, ClientSecret string
 }
 
 func (p TokenEndpoint) Refresh(ctx context.Context, refresh string) (store.Credential, error) {
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {p.ClientID}}
 	c, _, err := p.exchange(ctx, form)
-	return c, err
+	if err != nil {
+		return store.Credential{}, ErrRefresh
+	}
+	return c, nil
 }
 
-func post(ctx context.Context, guard Policy, endpoint string, form url.Values, out any) (int, error) {
+func post(ctx context.Context, guard Policy, endpoint string, form url.Values, asJSON bool, out any) (int, error) {
 	if guard.Validate(endpoint) != nil {
-		return 0, ErrRefresh
+		return 0, failure("upstream_blocked")
 	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	body, contentType := form.Encode(), "application/x-www-form-urlencoded"
+	if asJSON {
+		fields := make(map[string]string, len(form))
+		for key := range form {
+			fields[key] = form.Get(key)
+		}
+		data, _ := json.Marshal(fields)
+		body, contentType = string(data), "application/json"
+	}
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(body))
 	if err != nil {
-		return 0, ErrRefresh
+		return 0, ErrFlow
 	}
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Content-Type", contentType)
 	r.Header.Set("Accept", "application/json")
 	res, err := guard.Client().Do(r)
 	if err != nil {
-		return 0, ErrRefresh
+		return 0, failure("network_unreachable")
 	}
 	defer res.Body.Close()
-	dec := json.NewDecoder(http.MaxBytesReader(nil, res.Body, 1<<20))
-	if dec.Decode(out) != nil || dec.Decode(new(any)) != io.EOF {
-		return 0, ErrRefresh
+	data, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
+	if err != nil {
+		return 0, failure("network_unreachable")
+	}
+	if len(data) > 1<<20 || json.Unmarshal(data, out) != nil {
+		return 0, ErrFlow
 	}
 	return res.StatusCode, nil
 }
 
 func (p TokenEndpoint) exchange(ctx context.Context, form url.Values) (store.Credential, string, error) {
 	var grant struct {
+		providerError
 		Access  string `json:"access_token"`
+		ID      string `json:"id_token"`
 		Refresh string `json:"refresh_token"`
 		Seconds int64  `json:"expires_in"`
-		Error   string `json:"error"`
 	}
-	status, err := post(ctx, p.Guard, p.Endpoint, form, &grant)
-	if err != nil || status != http.StatusOK || grant.Error != "" || grant.Access == "" || grant.Seconds <= 0 || grant.Seconds > 365*24*3600 {
-		return store.Credential{}, grant.Error, ErrRefresh
+	if p.ClientSecret != "" {
+		form.Set("client_secret", p.ClientSecret)
 	}
-	return store.Credential{AccessToken: grant.Access, RefreshToken: grant.Refresh, ExpiresAt: time.Now().Add(time.Duration(grant.Seconds) * time.Second)}, "", nil
+	status, err := post(ctx, p.Guard, p.Endpoint, form, p.Engine == contract.EngineClaude, &grant)
+	if err != nil {
+		return store.Credential{}, "", err
+	}
+	if status >= 500 || status == http.StatusTooManyRequests {
+		return store.Credential{}, "", ErrFlow
+	}
+	if status != http.StatusOK || grant.ErrorCode != "" {
+		switch grant.ErrorCode {
+		case "authorization_pending", "slow_down":
+			return store.Credential{}, grant.ErrorCode, ErrPending
+		default:
+			return store.Credential{}, "", grant.rejection()
+		}
+	}
+	if grant.Access == "" || grant.Seconds <= 0 || grant.Seconds > 365*24*3600 {
+		return store.Credential{}, "", ErrFlow
+	}
+	c := store.Credential{AccessToken: grant.Access, RefreshToken: grant.Refresh, ExpiresAt: time.Now().Add(time.Duration(grant.Seconds) * time.Second)}
+	if p.Engine == contract.EngineCodex {
+		c.ChatGPTAccountID = chatGPTAccount(grant.Access, grant.ID)
+	}
+	return c, "", nil
+}
+
+var accountID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// Read a routing hint only. These unverified claims never confer permissions.
+func chatGPTAccount(tokens ...string) string {
+	for _, token := range tokens {
+		parts := strings.SplitN(token, ".", 4)
+		if len(parts) != 3 {
+			continue
+		}
+		payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+		var claims struct {
+			Auth struct {
+				ID string `json:"chatgpt_account_id"`
+			} `json:"https://api.openai.com/auth"`
+		}
+		if err == nil && json.Unmarshal(payload, &claims) == nil && accountID.MatchString(claims.Auth.ID) {
+			return claims.Auth.ID
+		}
+	}
+	return ""
 }

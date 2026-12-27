@@ -235,6 +235,11 @@ func (c *adminClient) call(ctx context.Context, method, path string, body []byte
 		return errGateway
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 && (path == "oauth/start" || path == "oauth/complete") {
+		if err := oauthDiagnostic(resp.Body); err != nil {
+			return err
+		}
+	}
 	if resp.StatusCode == http.StatusBadRequest {
 		return control.ErrInvalidRequest
 	}

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react"
 import { ChevronDown } from "lucide-react"
-import { admin, oauthCompletion } from "@/api/client"
+import { toast } from "sonner"
+import { admin, oauthCompletion, oauthOptions } from "@/api/client"
 import type { Account, OAuthFlow, Pool } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -41,6 +42,7 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
   const subscription = kind === "oauth_subscription"
   const manual = !subscription || method === "token"
   const pool = account?.pool_id ?? pools.find(p => p.name === "Default")?.id ?? pools[0]?.id
+  const supportsDevice = ["grok", "gemini"].includes(provider.id)
   const baseUrl = subscription ? provider.subscriptionUrl ?? provider.url : provider.url
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -53,7 +55,7 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
         const callback = String(data.get("callback") ?? "")
         const connected = await admin.completeOAuth(oauthCompletion(flow, callback))
         if (connected.status === "pending") {
-          setError(`Authorization pending. Finish signing in and try again in ${flow.interval_seconds ?? 5} seconds.`)
+          setError(`Authorization pending. Finish signing in and try again in ${connected.interval_seconds ?? flow.interval_seconds ?? 5} seconds.`)
           return
         }
         if (!connected.account_id) throw new Error("Authorization failed. Start over to try again.")
@@ -65,7 +67,10 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
           pool_id: await ensurePool(String(data.get("pool") ?? pool ?? "")),
         }
         if (subscription && method !== "token") {
-          setFlow(await admin.startOAuth({ ...destination, mode: method }))
+          setFlow(await admin.startOAuth({
+            ...destination, mode: method, ...oauthOptions(data),
+            base_url: destination.base_url === baseUrl ? undefined : destination.base_url,
+          }))
           return
         }
         await admin.saveAccount({
@@ -74,7 +79,9 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
       }
       saved()
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Couldn’t connect this account.")
+      const message = error instanceof Error ? error.message : "Couldn’t connect this account."
+      setError(message)
+      toast.error(message)
     } finally {
       setBusy(false)
     }
@@ -105,7 +112,7 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
               </Tabs>}
               {subscription && !account && (
                 <div className="flex flex-wrap gap-1" role="group" aria-label="Connection method">
-                  {methods.map(([id, name]) => (
+                  {methods.filter(([id]) => id !== "device" || supportsDevice || advanced || method === id).map(([id, name]) => (
                     <Button type="button" key={id} size="sm" variant={method === id ? "outline" : "ghost"}
                       aria-pressed={method === id} className="flex-1 px-2 text-xs"
                       onClick={() => { setMethod(id); setError("") }}>{name}</Button>
@@ -115,6 +122,7 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
               {manual ? <AccountForm key={kind} subscription={subscription} account={account} />
                 : <p className="text-muted-foreground">{method === "device"
                   ? "Get a code to sign in on another device. Some providers only support browser sign-in."
+                  : provider.id === "grok" ? "Sign in with Grok in a new tab. If browser sign-in is unavailable, try Device code."
                   : "Sign in with your provider in a new tab, then return here to finish."}</p>}
               <Collapsible open={advanced} onOpenChange={setAdvanced}>
                 <CollapsibleTrigger asChild>
@@ -125,6 +133,15 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
                 {/* Keep defaults and edits in FormData when the section is closed. */}
                 <CollapsibleContent forceMount onInvalid={() => setAdvanced(true)}
                   className="grid gap-4 pt-3 data-[state=closed]:hidden">
+                  {!manual && <>
+                    {provider.id === "gemini" && <p className="text-xs text-muted-foreground">
+                      For a Google desktop OAuth client, enter its matching Client ID and Client Secret together.
+                    </p>}
+                    <Label>Client ID<Input name="client_id" autoComplete="off" /></Label>
+                    <Label>Client Secret<Input name="client_secret" type="password" autoComplete="new-password" /></Label>
+                    {method === "pkce" && <Label>Redirect URI<Input name="redirect_uri" type="url" /></Label>}
+                    <Label>Token URL<Input name="token_url" type="url" /></Label>
+                  </>}
                   <Label>Base URL
                     <Input key={kind} type="url" name="url" className="font-mono tabular-nums" defaultValue={account?.base_url ?? baseUrl} readOnly={!!account} required />
                   </Label>

@@ -183,6 +183,10 @@ var (
 )
 
 func (s *Server) failure(w http.ResponseWriter, err error) {
+	if signIn, ok := err.(signInError); ok {
+		reply(w, http.StatusBadRequest, contract.ProjectedResponse{Error: signIn.public})
+		return
+	}
 	status := http.StatusInternalServerError
 	switch {
 	case errors.Is(err, auth.ErrUnauthorized):

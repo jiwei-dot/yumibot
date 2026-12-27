@@ -18,10 +18,14 @@ import (
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
 
-func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
+func validBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
-	if dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF {
+	return dec.Decode(dst) == nil && dec.Decode(new(any)) == io.EOF
+}
+
+func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if !validBody(w, r, dst) {
 		http.Error(w, "invalid request", 400)
 		return false
 	}
@@ -39,6 +43,21 @@ func reply(w http.ResponseWriter, data any, err error) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(data)
+}
+
+func oauthReply(w http.ResponseWriter, data any, err error) {
+	if err == nil {
+		reply(w, data, nil)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if errors.Is(err, oauth.ErrPending) {
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(data)
+		return
+	}
+	w.WriteHeader(http.StatusBadRequest)
+	json.NewEncoder(w).Encode(contract.ProjectedResponse{Error: oauth.Diagnostic(err)})
 }
 
 func bearer(r *http.Request) string {
@@ -141,23 +160,21 @@ func (s *Server) admin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /control/accounts/{id}/test", s.testAccount)
 	mux.HandleFunc("POST /control/oauth/start", func(w http.ResponseWriter, r *http.Request) {
 		var req oauth.StartRequest
-		if decode(w, r, &req) {
-			v, err := s.flows.Start(r.Context(), req)
-			reply(w, v, err)
+		if !validBody(w, r, &req) {
+			oauthReply(w, nil, oauth.ErrFlow)
+			return
 		}
+		v, err := s.flows.Start(r.Context(), req)
+		oauthReply(w, v, err)
 	})
 	mux.HandleFunc("POST /control/oauth/complete", func(w http.ResponseWriter, r *http.Request) {
 		var req oauth.CompleteRequest
-		if decode(w, r, &req) {
-			v, err := s.flows.Complete(r.Context(), req)
-			if errors.Is(err, oauth.ErrPending) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusAccepted)
-				json.NewEncoder(w).Encode(v)
-				return
-			}
-			reply(w, v, err)
+		if !validBody(w, r, &req) {
+			oauthReply(w, nil, oauth.ErrFlow)
+			return
 		}
+		v, err := s.flows.Complete(r.Context(), req)
+		oauthReply(w, v, err)
 	})
 	putPool := func(w http.ResponseWriter, r *http.Request) {
 		var p store.Pool

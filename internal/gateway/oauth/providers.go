@@ -22,6 +22,8 @@ type provider struct {
 	base, authorize, token, device, client, redirect, scopes string
 }
 
+const CodeAssistURL = "https://cloudcode-pa.googleapis.com"
+
 var defaults = map[contract.EngineKind]provider{
 	contract.EngineClaude: {
 		base: "https://api.anthropic.com", authorize: "https://claude.ai/oauth/authorize",
@@ -39,7 +41,7 @@ var defaults = map[contract.EngineKind]provider{
 		redirect: "http://127.0.0.1:56121/callback", scopes: "openid profile email offline_access grok-cli:access api:access",
 	},
 	contract.EngineGemini: {
-		base: "https://generativelanguage.googleapis.com", authorize: "https://accounts.google.com/o/oauth2/v2/auth",
+		base: CodeAssistURL, authorize: "https://accounts.google.com/o/oauth2/v2/auth",
 		token: "https://oauth2.googleapis.com/token", device: "https://oauth2.googleapis.com/device/code",
 		client:   "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
 		redirect: "http://127.0.0.1:8085/oauth2callback", scopes: "https://www.googleapis.com/auth/cloud-platform",
@@ -55,9 +57,15 @@ func (r *StartRequest) configure() error {
 	r.Mode = cmp.Or(r.Mode, "pkce")
 	r.BaseURL = cmp.Or(r.BaseURL, os.Getenv(prefix+"BASE_URL"), p.base)
 	r.AuthorizeURL = cmp.Or(r.AuthorizeURL, os.Getenv(prefix+"AUTHORIZE_URL"), p.authorize)
-	r.TokenURL = cmp.Or(r.TokenURL, os.Getenv(prefix+"TOKEN_URL"), p.token)
+	issuer := cmp.Or(os.Getenv(prefix+"TOKEN_URL"), p.token)
+	r.TokenURL = cmp.Or(r.TokenURL, issuer)
 	r.DeviceURL = cmp.Or(r.DeviceURL, os.Getenv(prefix+"DEVICE_URL"), p.device)
-	r.ClientID = cmp.Or(r.ClientID, os.Getenv(prefix+"CLIENT_ID"), p.client)
+	client := cmp.Or(os.Getenv(prefix+"CLIENT_ID"), p.client)
+	r.ClientID = cmp.Or(r.ClientID, client)
+	// An operator-supplied endpoint must never receive another client's secret.
+	if r.TokenURL == issuer && r.ClientID == client {
+		r.ClientSecret = cmp.Or(r.ClientSecret, os.Getenv(prefix+"CLIENT_SECRET"))
+	}
 	r.RedirectURI = cmp.Or(r.RedirectURI, os.Getenv(prefix+"REDIRECT_URI"), p.redirect)
 	if len(r.Scopes) == 0 {
 		r.Scopes = strings.Fields(cmp.Or(os.Getenv(prefix+"SCOPES"), p.scopes))

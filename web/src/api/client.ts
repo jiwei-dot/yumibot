@@ -4,6 +4,10 @@ import type {
 } from "./types"
 
 const encode = encodeURIComponent
+const oauthDiagnostics = new Set([
+  "flow_not_found", "flow_expired", "callback_invalid", "callback_mismatch", "oauth_denied",
+  "network_unreachable", "missing_client_secret", "invalid_grant", "invalid_client", "provider_rejected", "upstream_blocked",
+])
 
 async function request<T = void>(path: string, method = "GET", data?: unknown): Promise<T> {
   const multipart = data instanceof FormData
@@ -20,7 +24,9 @@ async function request<T = void>(path: string, method = "GET", data?: unknown): 
     let message = "Couldn’t complete that request. Please try again."
     try {
       const error = JSON.parse(payload).error
-      if (typeof error?.message === "string" && !/^\/admin\/(accounts|oauth)/.test(path)) {
+      const signIn = path === "/admin/oauth/start" || path === "/admin/oauth/complete"
+      if (typeof error?.message === "string" && !path.startsWith("/admin/accounts")
+        && (!signIn || oauthDiagnostics.has(error.code))) {
         message = error.message
       }
     } catch { /* Never expose raw server errors. */ }
@@ -59,6 +65,14 @@ export const api = {
 
 type Settings = Pick<Bootstrap, "policy" | "allowed_models">
 type Credential = { api_key: string } | { access_token: string; refresh_token?: string }
+
+export function oauthOptions(data: FormData) {
+  const field = (key: string) => String(data.get(key) ?? "").trim() || undefined
+  return {
+    client_id: field("client_id"), client_secret: field("client_secret"),
+    redirect_uri: field("redirect_uri"), token_url: field("token_url"),
+  }
+}
 
 export function oauthCompletion(flow: OAuthFlow, input: string): OAuthComplete {
   const flow_id = flow.flow_id

@@ -44,12 +44,14 @@ const (
 )
 
 type Credential struct {
-	TokenURL     string    `json:"token_url,omitempty"`
-	ClientID     string    `json:"client_id,omitempty"`
-	APIKey       string    `json:"api_key,omitempty"`
-	AccessToken  string    `json:"access_token,omitempty"`
-	RefreshToken string    `json:"refresh_token,omitempty"`
-	ExpiresAt    time.Time `json:"expires_at,omitzero"`
+	ClientSecret     string    `json:"client_secret,omitempty"`
+	ChatGPTAccountID string    `json:"chatgpt_account_id,omitempty"`
+	TokenURL         string    `json:"token_url,omitempty"`
+	ClientID         string    `json:"client_id,omitempty"`
+	APIKey           string    `json:"api_key,omitempty"`
+	AccessToken      string    `json:"access_token,omitempty"`
+	RefreshToken     string    `json:"refresh_token,omitempty"`
+	ExpiresAt        time.Time `json:"expires_at,omitzero"`
 }
 
 func (Credential) String() string { return "[credential]" }
@@ -109,7 +111,7 @@ func (a Account) binding() []byte {
 }
 
 func (s *Store) seal(a Account, c Credential) ([]byte, error) {
-	if strings.ContainsAny(c.APIKey+c.AccessToken+c.RefreshToken, "\r\n\x00") {
+	if strings.ContainsAny(c.APIKey+c.AccessToken+c.RefreshToken+c.ClientSecret+c.ChatGPTAccountID, "\r\n\x00") {
 		return nil, ErrInvalid
 	}
 	switch a.Auth {

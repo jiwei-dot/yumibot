@@ -11,7 +11,9 @@ export function OAuthStep({ flow }: { flow: OAuthFlow }) {
     <div className="grid gap-4">
       <div className="grid justify-items-start gap-3 rounded-xl border bg-muted p-4">
         <p>{device ? "Enter this code on the verification page, then come back and click Complete."
-          : "Sign in with your provider. Copy the redirect URL even if the page fails to load."}</p>
+          : <>After approval, “Connection refused” (<code className="break-all">ERR_CONNECTION_REFUSED</code>) on
+            localhost or 127.0.0.1 is normal. Copy the full URL from your browser’s address bar and paste it below.
+            If you see a code instead, include any <code>#state</code> after it.</>}</p>
         {device && <code className="select-all text-xl font-semibold tracking-widest">{flow.user_code}</code>}
         {url && /^https:\/\//i.test(url) && (
           <Button asChild variant="outline">

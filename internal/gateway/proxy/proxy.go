@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -204,11 +205,7 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 		result.Status = "canceled"
 		return pool.Other, "", "", false
 	}
-	req, err := upstream(ctx, call, a, cred)
-	if err != nil {
-		return pool.Other, "", "", false
-	}
-	resp, err := s.client.Do(req)
+	resp, err := s.sendUpstream(ctx, call, a, cred)
 	if err != nil {
 		if ctx.Err() != nil {
 			result.Status = "canceled"
@@ -216,7 +213,7 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 		return pool.Other, "", "", false
 	}
 	defer resp.Body.Close()
-	scrub := newScrubber(a.ID, cred.APIKey, cred.AccessToken, cred.RefreshToken, call.token)
+	scrub := newScrubber(a.ID, cred.APIKey, cred.AccessToken, cred.RefreshToken, cred.ClientSecret, cred.ChatGPTAccountID, call.token)
 	for _, name := range []string{"X-Request-Id", "Request-Id"} {
 		if v := resp.Header.Get(name); v != "" && len(v) <= 256 {
 			result.ProviderRequestID = string(scrub.filter([]byte(v), true))
@@ -241,12 +238,22 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 	return "", "", "", true
 }
 
+func (s *Server) sendUpstream(ctx context.Context, call inference, a store.Account, c store.Credential) (*http.Response, error) {
+	if codeAssist(a) {
+		return s.generateGemini(ctx, call, a, c)
+	}
+	req, err := upstream(ctx, call, a, c)
+	if err != nil {
+		return nil, err
+	}
+	return s.client.Do(req)
+}
+
 func upstream(ctx context.Context, call inference, a store.Account, c store.Credential) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL(a, call.path), bytes.NewReader(call.body))
 	if err != nil {
 		return nil, err
 	}
-	applyCredential(req, a, c)
 	// Rebuild headers from scratch. Never relay sandbox auth, cookies,
 	// forwarding metadata, alternate upstream hosts or user query credentials.
 	req.Header.Set("Content-Type", "application/json")
@@ -255,7 +262,7 @@ func upstream(ctx context.Context, call inference, a store.Account, c store.Cred
 	}
 	if a.Engine == contract.EngineClaude {
 		for _, h := range []string{"Anthropic-Version", "Anthropic-Beta"} {
-			if v := call.r.Header.Get(h); v != "" {
+			if v := strings.Join(call.r.Header.Values(h), ","); v != "" {
 				req.Header.Set(h, v)
 			}
 		}
@@ -266,7 +273,16 @@ func upstream(ctx context.Context, call inference, a store.Account, c store.Cred
 	if a.Engine == contract.EngineGemini && call.r.URL.Query().Get("alt") == "sse" {
 		req.URL.RawQuery = "alt=sse"
 	}
+	applyCredential(req, a, c)
 	return req, nil
+}
+
+// Keep this in sync with the CLI pinned in Dockerfile.sandbox.
+const codexVersion = "0.180.0"
+
+func codexBackend(a store.Account) bool {
+	return a.Engine == contract.EngineCodex && a.Auth == contract.AuthOAuthSubscription &&
+		strings.TrimRight(a.BaseURL, "/") == "https://chatgpt.com/backend-api/codex"
 }
 
 func upstreamURL(a store.Account, path string) string {
@@ -274,7 +290,7 @@ func upstreamURL(a store.Account, path string) string {
 	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
 		path = strings.TrimPrefix(path, "/v1")
 	}
-	if base == "https://chatgpt.com/backend-api/codex" {
+	if codexBackend(a) {
 		path = strings.TrimPrefix(path, "/v1")
 	}
 	return base + path
@@ -284,6 +300,35 @@ func applyCredential(req *http.Request, a store.Account, c store.Credential) {
 	switch {
 	case a.Auth == contract.AuthOAuthSubscription:
 		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
+		switch {
+		case codexBackend(a):
+			if c.ChatGPTAccountID != "" {
+				req.Header.Set("ChatGPT-Account-Id", c.ChatGPTAccountID)
+			}
+			req.Header.Set("Originator", "codex_cli_rs")
+			req.Header.Set("User-Agent", "codex_cli_rs/"+codexVersion)
+			req.Header.Set("OpenAI-Beta", "responses=experimental")
+			if req.URL.Path == "/backend-api/codex/responses" {
+				req.Header.Set("Accept", "text/event-stream")
+			}
+		case a.Engine == contract.EngineClaude:
+			if req.Header.Get("Anthropic-Version") == "" {
+				req.Header.Set("Anthropic-Version", "2023-06-01")
+			}
+			const beta = "oauth-2025-04-20"
+			current := req.Header.Get("Anthropic-Beta")
+			for item := range strings.SplitSeq(current, ",") {
+				if strings.TrimSpace(item) == beta {
+					return
+				}
+			}
+			req.Header.Set("Anthropic-Beta", strings.Trim(current+","+beta, ","))
+		case a.Engine == contract.EngineGemini:
+			req.Header.Set("X-Goog-Api-Client", "yumibot/1.0")
+			if project := os.Getenv("GATEWAY_GEMINI_PROJECT_ID"); project != "" && req.URL.Host == "generativelanguage.googleapis.com" {
+				req.Header.Set("X-Goog-User-Project", project)
+			}
+		}
 	case a.Engine == contract.EngineClaude:
 		req.Header.Set("X-Api-Key", c.APIKey)
 	case a.Engine == contract.EngineGemini:

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { admin, oauthCompletion } from "../src/api/client.ts"
+import { admin, oauthCompletion, oauthOptions } from "../src/api/client.ts"
 
 function mockRequests(t, responses) {
   const sent = []
@@ -72,4 +72,36 @@ test("each permission PUT preserves the other switches and the saved model list"
       policy: { ...policy, [key]: !policy[key] }, allowed_models: ["manual"],
     }])
   }
+})
+
+test("OAuth advanced inputs travel only in the start body and blank fields are omitted", async t => {
+  const data = new FormData()
+  const flow = { flow_id: "flow", mode: "pkce", state: "state" }
+  const sent = mockRequests(t, [flow, flow, { status: "healthy", account_id: "new" }])
+  await admin.startOAuth(oauthOptions(data))
+  const settings = {
+    client_id: "desktop", client_secret: "fixture-secret", redirect_uri: "http://localhost:8085/callback",
+    token_url: "https://oauth.example/token",
+  }
+  for (const [key, value] of Object.entries(settings)) data.set(key, " " + value + " ")
+  await admin.startOAuth(oauthOptions(data))
+  await admin.completeOAuth(oauthCompletion(flow, "  fixture-code#state\n"))
+  assert.deepEqual(sent, [
+    ["POST", "/api/admin/oauth/start", {}],
+    ["POST", "/api/admin/oauth/start", settings],
+    ["POST", "/api/admin/oauth/complete", { flow_id: "flow", code: "fixture-code#state", state: "state" }],
+  ])
+  const callback_url = "http://localhost:8085/callback?state=state&code=fixture-code#"
+  assert.deepEqual(oauthCompletion(flow, "\n" + callback_url + " "), { flow_id: "flow", callback_url })
+})
+
+test("OAuth shows projected diagnostics and suppresses unrecognized errors", async t => {
+  let error = { code: "network_unreachable", message: "Gateway could not reach the provider's sign-in server. If this machine needs a proxy, configure Outbound proxy in System & Network." }
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error }, { status: 400 }))
+  await assert.rejects(admin.completeOAuth({}), e => e.message === error.message)
+  error = { code: "missing_client_secret", message: "This provider's OAuth client requires a Client Secret. Add it under Advanced or use an API key." }
+  await assert.rejects(admin.startOAuth({}), e => e.message === error.message)
+  await assert.rejects(admin.saveAccount({}), e => e.message !== error.message)
+  error = { code: "unknown", message: "sensitive" }
+  await assert.rejects(admin.completeOAuth({}), e => !e.message.includes("sensitive"))
 })

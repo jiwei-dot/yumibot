@@ -39,13 +39,36 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL(a, "/v1/models"), nil)
+	if codeAssist(a) {
+		project, resp, err := s.assistProject(ctx, a, c)
+		if err != nil {
+			result.Message = "connection failed"
+			return
+		}
+		resp.Body.Close()
+		result.StatusCode = resp.StatusCode
+		result.OK = resp.StatusCode == 200 && project != ""
+		if result.OK {
+			result.Message = "upstream reachable"
+		} else if resp.StatusCode == 401 {
+			result.Message = "authentication failed"
+		} else {
+			result.Message = "Check Gemini Code Assist access and the gateway’s Google Cloud project."
+		}
+		return
+	}
+	endpoint := upstreamURL(a, "/v1/models")
+	if codexBackend(a) {
+		endpoint += "?client_version=" + codexVersion
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return
 	}
 	if a.Engine == contract.EngineClaude {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
 	}
+	req.Header.Set("Accept", "application/json")
 	applyCredential(req, a, c)
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -56,6 +79,10 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	result.StatusCode = resp.StatusCode
 	switch resp.StatusCode {
 	case 200, 400, 404, 405:
+		if codexBackend(a) && resp.StatusCode != 200 {
+			result.Message = "upstream rejected probe"
+			return
+		}
 		result.OK = true
 		result.Message = "upstream reachable"
 	case 401, 403:

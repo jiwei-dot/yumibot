@@ -136,6 +136,7 @@ export interface OAuthStart {
   token_url?: string
   device_url?: string
   client_id?: string
+  client_secret?: string
   redirect_uri?: string
   scopes?: string[]
   base_url?: string
@@ -160,8 +161,6 @@ export interface OAuthComplete {
   state?: string
 }
 
-export interface ConnectedAccount {
-  account_id: string
-  engine_family: string
-  status: string
-}
+export type ConnectedAccount =
+  | { status: "pending"; interval_seconds?: number }
+  | { status: "healthy"; account_id: string; engine_family: string }

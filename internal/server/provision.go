@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -69,6 +70,25 @@ func (s *Server) network(w http.ResponseWriter, r *http.Request, _ store.User) e
 		cfg.AllowedHosts = []string{}
 	}
 	reply(w, 200, cfg)
+	return nil
+}
+
+type signInError struct{ public *contract.ProjectedError }
+
+func (e signInError) Error() string { return e.public.Code }
+
+func oauthDiagnostic(body io.Reader) error {
+	var envelope struct {
+		Error contract.ProjectedError `json:"error"`
+	}
+	data, err := io.ReadAll(io.LimitReader(body, 4097))
+	if err != nil || len(data) > 4096 || json.Unmarshal(data, &envelope) != nil {
+		return nil
+	}
+	// Rebuild exclusively from known constants. Never trust C1's message.
+	if safe := contract.OAuthDiagnostic(envelope.Error.Code, envelope.Error.Message); safe != nil {
+		return signInError{safe}
+	}
 	return nil
 }
 
@@ -150,7 +170,8 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request, _ store.Use
 	// Never expose an upstream diagnostic that might echo authorization data.
 	switch result.Message {
 	case "credential unavailable", "account unavailable", "connection failed",
-		"upstream reachable", "authentication failed", "upstream rejected probe":
+		"upstream reachable", "authentication failed", "upstream rejected probe",
+		"Check Gemini Code Assist access and the gateway’s Google Cloud project.":
 	default:
 		result.Message = http.StatusText(result.StatusCode)
 		if result.OK {
