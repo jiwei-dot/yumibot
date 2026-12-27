@@ -240,3 +240,9 @@ func (s *Store) InvalidateSession(ctx context.Context, userID, threadID string, 
  WHERE account_fingerprint<>excluded.account_fingerprint`, engine, fingerprint, time.Now().UTC(), userID, threadID)
 	return err
 }
+
+// CheckRootTurn rejects foreign turns and descendants without loading history.
+func (s *Store) CheckRootTurn(ctx context.Context, userID, rootID string) error {
+	var id string
+	return s.db.QueryRowContext(ctx, `SELECT id FROM turns WHERE user_id=? AND id=? AND root_turn_id=id AND parent_turn_id IS NULL`, userID, rootID).Scan(&id)
+}

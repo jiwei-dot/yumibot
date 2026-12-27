@@ -24,7 +24,44 @@ type update struct {
 
 type subscribers struct {
 	sync.Mutex
-	users map[string]map[chan update]struct{}
+	users       map[string]map[chan update]struct{}
+	connections map[string]map[*websocket.Conn]struct{}
+}
+
+// Track both event and VNC sockets so a paused account loses access even
+// during a blocked write or an idle connection.
+func (b *subscribers) track(id string, conn *websocket.Conn) func() {
+	b.Lock()
+	defer b.Unlock()
+	if b.connections == nil {
+		b.connections = make(map[string]map[*websocket.Conn]struct{})
+	}
+	if b.connections[id] == nil {
+		b.connections[id] = make(map[*websocket.Conn]struct{})
+	}
+	b.connections[id][conn] = struct{}{}
+	return func() {
+		b.Lock()
+		defer b.Unlock()
+		delete(b.connections[id], conn)
+		if len(b.connections[id]) == 0 {
+			delete(b.connections, id)
+		}
+	}
+}
+
+func (b *subscribers) closeUser(id string) {
+	b.Lock()
+	for ch := range b.users[id] {
+		close(ch)
+	}
+	delete(b.users, id)
+	connections := b.connections[id]
+	delete(b.connections, id)
+	b.Unlock()
+	for conn := range connections {
+		conn.Close()
+	}
 }
 
 func (b *subscribers) subscribe(id string) (chan update, func()) {
@@ -87,6 +124,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, u store.User) er
 		return nil
 	}
 	defer conn.Close()
+	defer s.live.track(u.ID, conn)()
+	if _, err = s.auth.Authenticate(r); err != nil {
+		return nil
+	}
 	watchPeer(conn)
 	conn.SetReadLimit(1024)
 	done := make(chan struct{})
@@ -153,6 +194,12 @@ func (s *Server) vnc(w http.ResponseWriter, r *http.Request, u store.User) error
 		return nil
 	}
 
+	defer s.live.track(u.ID, conn)()
+	if _, err = s.auth.Authenticate(r); err != nil {
+		stream.Close()
+		conn.Close()
+		return nil
+	}
 	watchPeer(conn)
 	conn.SetReadLimit(16 << 20)
 	// Closing both sockets unblocks either direction, even during a partial

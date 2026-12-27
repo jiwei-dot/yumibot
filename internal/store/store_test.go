@@ -191,7 +191,7 @@ func TestSettingsAndQuotas(t *testing.T) {
 	if err = s.SaveQuota(ctx, "absent", q); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
-	if err = s.SaveQuota(ctx, b.ID, contract.UserQuota{DailyAPIMicros: -1}); err == nil {
+	if err = s.SaveQuota(ctx, b.ID, contract.UserQuota{DailyAPIMicros: -2}); err == nil {
 		t.Fatal("negative quota")
 	}
 	must(t, s.Close())
@@ -211,7 +211,8 @@ func TestSettingsAndQuotas(t *testing.T) {
 	users, err := s.Users(ctx)
 	must(t, err)
 	a.HasQuotaOverride = true
-	if !reflect.DeepEqual(users, []UserQuota{{a, q}, {b, contract.UserQuota{}}}) {
+	invited, _ := contract.PresetQuota(contract.PresetInvited)
+	if !reflect.DeepEqual(users, []UserQuota{{a, q}, {b, invited}}) {
 		t.Fatalf("%+v", users)
 	}
 	must(t, s.DeleteUser(ctx, a.ID))
@@ -558,5 +559,78 @@ func TestUpgradeWorkAndReplay(t *testing.T) {
 	must(t, err)
 	if rows[1].Turn != child || *live.Turn != child || !reflect.DeepEqual(rows[1].Events, []contract.TurnEvent{event}) || !reflect.DeepEqual(live.Events, rows[1].Events) {
 		t.Fatal(rows[1], live)
+	}
+}
+
+func TestQuotaUpgradeAndPresetRedemption(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	s, err := Open(path)
+	must(t, err)
+	admin, legacy := user(t, s, "admin"), user(t, s, "old")
+	_, code, err := s.CreateInvite(ctx, admin.ID, "legacy", 1, nil)
+	must(t, err)
+	th, err := s.CreateThread(ctx, legacy.ID, "legacy")
+	must(t, err)
+	must(t, s.CreateTurn(ctx, contract.Turn{ID: "root", RootTurnID: "root", ThreadID: th.ID, UserID: legacy.ID}, "prompt"))
+	_, err = s.db.Exec(`ALTER TABLE users DROP COLUMN status;
+ ALTER TABLE invites DROP COLUMN quota_preset;
+ ALTER TABLE user_quotas DROP COLUMN policy_json;
+ UPDATE user_quotas SET daily_api_micros=12,root_turn_api_micros=7,requests_per_minute=9;
+ INSERT INTO settings(key,value_json) VALUES('quota/'||?,'{"daily_api_micros":77}')`, admin.ID)
+	must(t, err)
+	must(t, s.Close())
+	for range 2 {
+		s, err = Open(path)
+		must(t, err)
+		q, err := s.Quota(ctx, legacy.ID)
+		must(t, err)
+		if !reflect.DeepEqual(q, contract.UserQuota{DailyAPIMicros: 12, RootTurnAPIMicros: 7, RequestsPerMinute: 9}) {
+			t.Fatal(q)
+		}
+		q, err = s.Quota(ctx, admin.ID)
+		must(t, err)
+		if q.DailyAPIMicros != 77 {
+			t.Fatal(q)
+		}
+		must(t, s.CheckRootTurn(ctx, legacy.ID, "root"))
+		must(t, s.Close())
+	}
+	s, err = Open(path)
+	must(t, err)
+	u, err := s.CreateUserWithInvite(ctx, "new@example.org", "new", []byte("hash"), code)
+	must(t, err)
+	q, err := s.EffectiveQuota(ctx, u.ID)
+	must(t, err)
+	invited, _ := contract.PresetQuota(contract.PresetInvited)
+	if u.Status != contract.UserActive || !u.HasQuotaOverride || !reflect.DeepEqual(q, invited) {
+		t.Fatal(u, q)
+	}
+	must(t, s.ResetQuota(ctx, admin.ID))
+	custom, _ := contract.PresetQuota(contract.PresetTrusted)
+	custom.AllowedModels = []string{"codex:m"}
+	custom.Revision = 17
+	custom.MaxActiveRoots = contract.IntPtr(0)
+	custom.RootBudgetMicros = contract.Int64Ptr(-1)
+	must(t, s.SaveQuota(ctx, u.ID, custom))
+	must(t, s.Close())
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	q, err = s.EffectiveQuota(ctx, u.ID)
+	must(t, err)
+	if !reflect.DeepEqual(q, custom) {
+		t.Fatal(q)
+	}
+	var daily, root int64
+	var rpm int
+	must(t, s.db.QueryRow("SELECT daily_api_micros,root_turn_api_micros,requests_per_minute FROM user_quotas WHERE user_id=?", u.ID).Scan(&daily, &root, &rpm))
+	if daily != custom.DailyAPIMicros || root != custom.RootTurnAPIMicros || rpm != custom.RequestsPerMinute {
+		t.Fatal(daily, root, rpm)
+	}
+	q, err = s.EffectiveQuota(ctx, admin.ID)
+	must(t, err)
+	if q.Preset != contract.PresetAdmin {
+		t.Fatal(q)
 	}
 }

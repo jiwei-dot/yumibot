@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS users (
  username TEXT NOT NULL COLLATE NOCASE UNIQUE, password_hash BLOB NOT NULL,
  role TEXT NOT NULL CHECK(role IN ('admin','user')), created_at DATETIME NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_quotas (
+ user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+ daily_api_micros INTEGER NOT NULL, root_turn_api_micros INTEGER NOT NULL,
+ requests_per_minute INTEGER NOT NULL, policy_json TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS invites (
  id TEXT PRIMARY KEY,
  code_hash BLOB NOT NULL UNIQUE,
@@ -114,6 +119,9 @@ func Open(filename string) (*Store, error) {
 	// Serialize schema checks and upgrades with other writers.
 	if err := s.write(context.Background(), func(tx *sql.Tx) error {
 		for _, migration := range []struct{ table, column, sql string }{
+			{"users", "status", "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"},
+			{"invites", "quota_preset", "ALTER TABLE invites ADD COLUMN quota_preset TEXT NOT NULL DEFAULT 'invited'"},
+			{"user_quotas", "policy_json", "ALTER TABLE user_quotas ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''"},
 			{"turns", "effort", "ALTER TABLE turns ADD COLUMN effort TEXT NOT NULL DEFAULT ''"},
 			{"turns", "title", "ALTER TABLE turns ADD COLUMN title TEXT NOT NULL DEFAULT ''"},
 			{"turns", "role", "ALTER TABLE turns ADD COLUMN role TEXT NOT NULL DEFAULT ''"},
@@ -129,7 +137,18 @@ func Open(filename string) (*Store, error) {
 				}
 			}
 		}
-		return nil
+		// Older control stores kept JSON overrides under quota/<user ID>.
+		// Remove migrated keys in this transaction so a reset survives reopening.
+		_, err := tx.Exec(`
+ INSERT INTO user_quotas(user_id,daily_api_micros,root_turn_api_micros,requests_per_minute,policy_json)
+ SELECT u.id,COALESCE(json_extract(s.value_json,'$.daily_api_micros'),0),
+ COALESCE(json_extract(s.value_json,'$.root_turn_api_micros'),0),
+ COALESCE(json_extract(s.value_json,'$.requests_per_minute'),0),s.value_json
+ FROM users u JOIN settings s ON s.key='quota/'||u.id WHERE true ON CONFLICT(user_id) DO NOTHING;
+ DELETE FROM settings WHERE key IN (SELECT 'quota/'||user_id FROM user_quotas);
+ UPDATE user_quotas SET policy_json=json_object('daily_api_micros',daily_api_micros,
+ 'root_turn_api_micros',root_turn_api_micros,'requests_per_minute',requests_per_minute) WHERE policy_json='';`)
+		return err
 	}); err != nil {
 		db.Close()
 		return nil, err
