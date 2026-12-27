@@ -7,6 +7,7 @@ import (
 	"iter"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -70,6 +71,9 @@ func TestBuildRunSpec(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if strings.Contains(strings.Join(spec.Args, " "), in.Lease.Token) {
+				t.Fatal("lease in argv")
+			}
 			if slices.Contains(spec.Args, "--model") || slices.Contains(spec.Args, "-m") {
 				t.Fatal("empty model override")
 			}
@@ -81,15 +85,15 @@ func TestBuildRunSpec(t *testing.T) {
 				}
 				var config struct {
 					MCPServers map[string]struct {
-						Type, URL string
-						Headers   map[string]string
+						Type, URL     string
+						HeadersHelper string
 					}
 				}
 				if err := json.Unmarshal([]byte(spec.Args[len(spec.Args)-1]), &config); err != nil {
 					t.Fatal(err)
 				}
 				server := config.MCPServers["yumibot"]
-				if len(config.MCPServers) != 1 || server.Type != "http" || server.URL != in.DelegateURL || server.Headers["Authorization"] != "Bearer turn-lease" {
+				if len(config.MCPServers) != 1 || server.Type != "http" || server.URL != in.DelegateURL || !strings.Contains(server.HeadersHelper, "process.env.CLAUDE_MCP_TOKEN") || spec.Env["CLAUDE_MCP_TOKEN"] != in.Lease.Token {
 					t.Fatal(config)
 				}
 			case contract.EngineCodex:
@@ -100,13 +104,13 @@ func TestBuildRunSpec(t *testing.T) {
 					"-c", `model_providers.yumibot.env_key="CODEX_API_KEY"`,
 					"-c", `model_providers.yumibot.wire_api="responses"`,
 					"-c", "model_providers.yumibot.supports_websockets=false",
-					"exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "-c", `mcp_servers.yumibot.url="http://control:8081/mcp"`, "-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`, "prior", "-",
+					"exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "-c", `mcp_servers.yumibot.url="http://control:8081/mcp"`, "-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`, "-c", "developer_instructions=" + strconv.Quote(delegationGuidance), "prior", "-",
 				}
 				if !slices.Equal(spec.Args, want) || spec.Stdin != in.Prompt || spec.Env["CODEX_MCP_TOKEN"] != "turn-lease" {
 					t.Fatal(spec)
 				}
 			case contract.EngineGrok:
-				if !slices.Equal(spec.Args[len(spec.Args)-2:], []string{"--resume", "prior"}) {
+				if spec.Env["YUMIBOT_MCP_URL"] != in.DelegateURL || !slices.Equal(spec.Args[len(spec.Args)-2:], []string{"--resume", "prior"}) {
 					t.Fatal(spec.Args)
 				}
 			case contract.EngineAntigravity:

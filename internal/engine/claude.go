@@ -31,10 +31,11 @@ func (Claude) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) 
 		spec.Args = append(spec.Args, "--resume", in.SessionID)
 	}
 	if in.DelegateURL != "" {
+		spec.Env["CLAUDE_MCP_TOKEN"] = in.Lease.Token
 		config, err := json.Marshal(map[string]any{"mcpServers": map[string]any{
 			"yumibot": map[string]any{
 				"type": "http", "url": in.DelegateURL,
-				"headers": map[string]string{"Authorization": "Bearer " + in.Lease.Token},
+				"headersHelper": `node -e 'console.log(JSON.stringify({Authorization:"Bearer "+process.env.CLAUDE_MCP_TOKEN}))'`,
 			},
 		}})
 		if err != nil {

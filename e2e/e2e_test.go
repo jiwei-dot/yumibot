@@ -43,6 +43,8 @@ const (
 	key         = "api-key-canary"
 	subID       = "private-subscription"
 	apiID       = "private-api"
+	grokID      = "private-grok"
+	grokKey     = "grok-key-canary"
 	childAnswer = "private child verification"
 	rootAnswer  = "Created sales.csv and report.md"
 )
@@ -76,6 +78,19 @@ func gateway(t *testing.T) (c1, c3 string) {
 		if r.Method == "GET" && r.URL.Path == "/v1/models" && auth == "Bearer "+access && api == "" {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"data":[{"id":"claude-sonnet-4-6"},{"id":"claude-opus-4-6"}]}`)
+			return
+		}
+		if auth == "Bearer "+grokKey && api == "" {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/models":
+				fmt.Fprint(w, `{"data":[{"id":"grok-4"}]}`)
+			case "/v1/responses":
+				fmt.Fprint(w, `{"text":"verify","usage":{"input_tokens":5,"output_tokens":6,"cost_micros":17}}`)
+			default:
+				t.Error("unexpected Grok route", r.URL.Path)
+				w.WriteHeader(400)
+			}
 			return
 		}
 		var in struct{ Task string }
@@ -117,7 +132,7 @@ func gateway(t *testing.T) (c1, c3 string) {
 }
 
 func privateData(b []byte) bool {
-	for _, v := range []string{secret, access, refresh, key, subID, apiID} {
+	for _, v := range []string{secret, access, refresh, key, subID, apiID, grokID, grokKey} {
 		if bytes.Contains(b, []byte(v)) {
 			return true
 		}
@@ -137,8 +152,16 @@ func (stoppedDocker) Run(_ context.Context, args ...string) ([]byte, error) {
 }
 
 type runner struct {
-	dir  string
-	runs sync.Map
+	dir        string
+	crossModel bool
+	runs       sync.Map
+}
+
+func runToken(spec contract.RunSpec) string {
+	if spec.Command == "grok" {
+		return spec.Env["XAI_API_KEY"]
+	}
+	return spec.Env["ANTHROPIC_API_KEY"]
 }
 
 func (s *runner) handler(t *testing.T) http.Handler {
@@ -146,7 +169,7 @@ func (s *runner) handler(t *testing.T) http.Handler {
 	mux.HandleFunc("POST /runs", func(w http.ResponseWriter, r *http.Request) {
 		var spec contract.RunSpec
 		b, err := io.ReadAll(r.Body)
-		if err != nil || privateData(b) || json.Unmarshal(b, &spec) != nil || spec.Command != "claude" || spec.Env["ANTHROPIC_API_KEY"] == "" {
+		if err != nil || privateData(b) || json.Unmarshal(b, &spec) != nil || (spec.Command != "claude" && spec.Command != "grok") || runToken(spec) == "" || strings.Contains(strings.Join(spec.Args, " "), runToken(spec)) {
 			t.Error("invalid run or credential leaked to C2")
 			w.WriteHeader(400)
 			return
@@ -207,13 +230,17 @@ func (s *runner) cli(ctx context.Context, spec contract.RunSpec) (string, error)
 	if spec.ParentTurnID != "" {
 		task = "child"
 	}
-	token := spec.Env["ANTHROPIC_API_KEY"]
+	token := runToken(spec)
+	endpoint, header, value, prompt := spec.Env["ANTHROPIC_BASE_URL"]+"/v1/messages", "X-Api-Key", token, spec.Stdin
+	if spec.Command == "grok" {
+		endpoint, header, value, prompt = spec.Env["GROK_XAI_API_BASE_URL"]+"/responses", "Authorization", "Bearer "+token, spec.Args[1]
+	}
 	var out struct{ Text string }
-	if err := post(ctx, spec.Env["ANTHROPIC_BASE_URL"]+"/v1/messages", "X-Api-Key", token, fmt.Sprintf(`{"task":%q}`, task), &out); err != nil {
+	if err := post(ctx, endpoint, header, value, fmt.Sprintf(`{"task":%q}`, task), &out); err != nil {
 		return "", err
 	}
 	if task == "child" {
-		if spec.Stdin != "Verify sales.csv" || out.Text != "verify" {
+		if prompt != "Verify sales.csv" || out.Text != "verify" {
 			return "", errors.New("missing child instructions")
 		}
 		cmd := exec.CommandContext(ctx, "sh", "-ec", `test "$(tail -1 sales.csv)" = "May,42"; printf '# Verified sales\n' > report.md; tail -1 sales.csv >> report.md`)
@@ -233,8 +260,8 @@ func (s *runner) cli(ctx context.Context, spec contract.RunSpec) (string, error)
 	var config struct {
 		MCPServers struct {
 			Yumibot struct {
-				URL     string
-				Headers map[string]string
+				URL           string
+				HeadersHelper string
 			}
 		}
 	}
@@ -243,15 +270,71 @@ func (s *runner) cli(ctx context.Context, spec contract.RunSpec) (string, error)
 		return "", errors.New("missing MCP config")
 	}
 	mcp := config.MCPServers.Yumibot
-	var reply struct {
-		Result struct{ StructuredContent contract.DelegateResult }
+	helper := exec.CommandContext(ctx, "sh", "-c", mcp.HeadersHelper)
+	helper.Env = []string{"PATH=" + os.Getenv("PATH"), "CLAUDE_MCP_TOKEN=" + spec.Env["CLAUDE_MCP_TOKEN"]}
+	data, err := helper.Output()
+	var headers map[string]string
+	if err != nil || json.Unmarshal(data, &headers) != nil || headers["Authorization"] != "Bearer "+token {
+		return "", errors.New("invalid Claude MCP header helper")
 	}
-	const rpc = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"prompt":"Verify sales.csv","mode":"wait"}}}`
-	if err := post(ctx, mcp.URL, "Authorization", mcp.Headers["Authorization"], rpc, &reply); err != nil {
+	call := func(name, args string, out any) error {
+		rpc := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, args)
+		var reply struct {
+			Result struct{ StructuredContent json.RawMessage }
+		}
+		if err := post(ctx, mcp.URL, "Authorization", headers["Authorization"], rpc, &reply); err != nil {
+			return err
+		}
+		return json.Unmarshal(reply.Result.StructuredContent, out)
+	}
+	var caps struct {
+		Selection bool `json:"allow_model_selection"`
+		Providers []struct {
+			Engine string
+			Models []struct {
+				ID      string
+				Efforts []string
+			}
+		}
+	}
+	if err := call("orchestrator_capabilities", "{}", &caps); err != nil {
 		return "", err
 	}
-	child := reply.Result.StructuredContent
-	if child.Status != contract.TurnSucceeded || child.Answer != childAnswer || child.TaskID == "" {
+	if caps.Selection != s.crossModel || len(caps.Providers) == 0 {
+		return "", errors.New("unexpected delegation policy")
+	}
+	target := ""
+	if s.crossModel {
+		for _, p := range caps.Providers {
+			for _, model := range p.Models {
+				if p.Engine == "grok" && model.ID == "grok-4" && slices.Contains(model.Efforts, "high") {
+					target = `,"engine":"grok","model":"grok-4","effort":"high"`
+				}
+			}
+		}
+		if target == "" {
+			return "", errors.New("missing live cross-model target")
+		}
+	}
+	var child contract.DelegateResult
+	if err := call("delegate_task", `{"task":"Verify sales.csv","mode":"async","role":"reviewer"`+target+`}`, &child); err != nil {
+		return "", err
+	}
+	if child.TaskID == "" || child.Status != contract.TurnRunning {
+		return "", errors.New("missing async task")
+	}
+	var status contract.TaskStatusResult
+	if err := call("task_status", fmt.Sprintf(`{"task_id":%q}`, child.TaskID), &status); err != nil {
+		return "", err
+	}
+	if status.TaskID != child.TaskID || status.Role != "reviewer" || (s.crossModel && (status.Engine != contract.EngineGrok || status.Model != "grok-4" || status.Effort != "high")) {
+		return "", errors.New("incorrect child status")
+	}
+	var waited contract.WaitTasksResult
+	if err := call("wait_task", fmt.Sprintf(`{"task_ids":[%q]}`, child.TaskID), &waited); err != nil {
+		return "", err
+	}
+	if len(waited.Tasks) != 1 || waited.Tasks[0].TaskID != child.TaskID || waited.Tasks[0].Status != contract.TurnSucceeded || waited.Tasks[0].Answer != childAnswer {
 		return "", errors.New("delegation did not return the child result")
 	}
 	return rootAnswer, nil
@@ -343,7 +426,7 @@ func salesReport(t *testing.T, explicit bool) {
 	manager := sandbox.NewManager(sandbox.Config{DataDir: data, DockerBin: stoppedDocker{}})
 	started := make(chan *runner, 1)
 	acquire := func(ctx context.Context, user, sandboxID string) (contract.TurnRunnerClient, func(), error) {
-		mock := &runner{dir: manager.WorkspaceDir(user)}
+		mock := &runner{dir: manager.WorkspaceDir(user), crossModel: explicit}
 		select {
 		case started <- mock:
 		default:
@@ -377,6 +460,7 @@ func salesReport(t *testing.T, explicit bool) {
 	path := "/api/threads/" + th.Thread.ID
 	var selection string
 	if explicit {
+		admin.json("PUT", "/api/admin/accounts/"+grokID, `{"pool_id":"main","engine_family":"grok","base_url":"https://example.com","auth_kind":"api_key","metadata":{"reserve_micros":100},"credential":{"api_key":"`+grokKey+`"}}`, 204, nil)
 		admin.json("PUT", "/api/admin/policy", `{"policy":{"allow_model_selection":true,"allow_multi_agent":true}}`, 200, nil)
 		admin.json("PUT", "/api/admin/providers/claude/models", `{"revision":0,"hidden_models":["claude-opus-4-6"],"custom_models":[{"id":"custom"}]}`, 200, nil)
 		bootstrap := string(friend.json("GET", "/api/bootstrap", "", 200, nil))
@@ -446,6 +530,7 @@ func salesReport(t *testing.T, explicit bool) {
 	}
 
 	mock := <-started
+	var rootLease string
 	for _, turn := range []string{root, child} {
 		v, ok := mock.runs.Load(turn)
 		if !ok {
@@ -456,10 +541,19 @@ func salesReport(t *testing.T, explicit bool) {
 			if !slices.Contains(args, "claude-sonnet-4-6") || !slices.Contains(args, "--effort") || !slices.Contains(args, "high") || rows[0].Effort != "high" {
 				t.Fatal("lost requested effort or model")
 			}
+		} else if explicit {
+			if rows[1].Engine != contract.EngineGrok || !slices.Contains(args, "grok-4") || !slices.Contains(args, "--reasoning-effort") || !slices.Contains(args, "high") {
+				t.Fatal("lost cross-model selection")
+			}
 		} else if slices.Contains(args, "--effort") {
 			t.Fatal("unexpected effort override")
 		}
-		token := v.(contract.RunSpec).Env["ANTHROPIC_API_KEY"]
+		token := runToken(v.(contract.RunSpec))
+		if turn == root {
+			rootLease = token
+		} else if rootLease == token {
+			t.Fatal("child reused parent lease")
+		}
 		if _, err := gw.VerifyLease(t.Context(), token, contract.ScopeGatewayProxy); err == nil || strings.Contains(projection.String(), token) {
 			t.Fatal("lease still valid after completion or visible to friend")
 		}
@@ -483,14 +577,23 @@ func salesReport(t *testing.T, explicit bool) {
 		}
 	}
 	u := result.Usage
-	if len(u.Attempts) != 3 || u.CostMicros != 17 || u.InputTokens != 8 || u.OutputTokens != 10 {
+	wantAttempts := 3
+	if explicit {
+		wantAttempts = 2
+	}
+	if len(u.Attempts) != wantAttempts || u.CostMicros != 17 || u.InputTokens != 8 || u.OutputTokens != 10 {
 		t.Fatalf("incorrect usage: %+v", u)
 	}
-	a, b, c := u.Attempts[0], u.Attempts[1], u.Attempts[2]
+	a, b, c := u.Attempts[0], u.Attempts[1], u.Attempts[len(u.Attempts)-1]
+	childAccount := apiID
+	if explicit {
+		childAccount = grokID
+	} else if b.TurnID != child || b.AccountID != subID || b.AuthKind != contract.AuthOAuthSubscription || b.Status != "rate_limited" || b.RequestID != c.RequestID {
+		t.Fatalf("incorrect retry attribution: %+v", b)
+	}
 	if a.TurnID != root || a.AccountID != subID || a.AuthKind != contract.AuthOAuthSubscription || a.Status != "succeeded" || a.CostMicros != 0 ||
-		b.TurnID != child || b.AccountID != subID || b.AuthKind != contract.AuthOAuthSubscription || b.Status != "rate_limited" ||
-		c.TurnID != child || c.AccountID != apiID || c.AuthKind != contract.AuthAPIKey || c.Status != "succeeded" || c.CostMicros != 17 ||
-		a.RequestID == b.RequestID || b.RequestID == "" || b.RequestID != c.RequestID {
+		c.TurnID != child || c.AccountID != childAccount || c.AuthKind != contract.AuthAPIKey || c.Status != "succeeded" || c.CostMicros != 17 ||
+		a.RequestID == b.RequestID || b.RequestID == "" {
 		t.Fatalf("incorrect root/child retry attribution: %+v", u.Attempts)
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
@@ -219,5 +221,66 @@ func TestKillTree(t *testing.T) {
 		if *chunks[len(chunks)-1].ExitCode != -1 {
 			t.Fatalf("root cancellation missed %s", id)
 		}
+	}
+}
+
+func TestIsolatedGrokConfig(t *testing.T) {
+	home, tmp, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("PATH", bin)
+	cli := filepath.Join(bin, "grok")
+	const script = `#!/bin/sh
+set -eu
+echo "$GROK_HOME"
+if test -n "${YUMIBOT_MCP_URL:-}"; then
+  test "$(stat -c %a "$GROK_HOME/config.toml")" = 600
+  cat "$GROK_HOME/config.toml"
+  echo session > "$GROK_HOME/sessions/checkpoint"
+else
+  test ! -e "$GROK_HOME/config.toml"
+  cat "$GROK_HOME/sessions/checkpoint"
+fi
+`
+	if err := os.WriteFile(cli, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := setup(t)
+	spec := contract.RunSpec{Command: "grok", TurnID: "first", Env: map[string]string{"YUMIBOT_MCP_URL": "http://control/mcp", "XAI_API_KEY": "unique-fake-lease"}}
+	run := func() (string, string) {
+		c.start(t, spec)
+		chunks := c.collect(t, spec.TurnID)
+		var output strings.Builder
+		for _, chunk := range chunks {
+			output.Write(chunk.Data)
+		}
+		if *chunks[len(chunks)-1].ExitCode != 0 {
+			t.Fatal("Grok setup failed", output.String())
+		}
+		dir, body, ok := strings.Cut(output.String(), "\n")
+		if !ok || filepath.Dir(dir) != tmp {
+			t.Fatal("unexpected Grok home", dir)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatal("temporary config retained", err)
+		}
+		return dir, body
+	}
+	first, config := run()
+	if strings.Contains(config, spec.Env["XAI_API_KEY"]) || !strings.Contains(config, `Authorization = "Bearer ${XAI_API_KEY}"`) || !strings.Contains(config, `url = "${YUMIBOT_MCP_URL}"`) || !strings.Contains(config, "[mcp_servers.yumibot]") {
+		t.Fatal("expected secret-free config template")
+	}
+	spec.TurnID = "second"
+	delete(spec.Env, "YUMIBOT_MCP_URL")
+	second, body := run()
+	if second == first || body != "session\n" {
+		t.Fatal("lost session or reused config")
+	}
+	if err := os.Remove(cli); err != nil {
+		t.Fatal(err)
+	}
+	c.request(t, "POST", "/runs", auth, strings.NewReader(`{"turn_id":"third","command":"grok","env":{"YUMIBOT_MCP_URL":"http://control/mcp"}}`), 400)
+	if files, err := os.ReadDir(tmp); err != nil || len(files) != 0 {
+		t.Fatal("failed launch left config files", files, err)
 	}
 }

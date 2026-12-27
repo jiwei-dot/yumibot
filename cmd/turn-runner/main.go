@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -66,6 +67,41 @@ func newHandler(workspace, token string) http.Handler {
 	})
 }
 
+// Grok reads MCP settings only from disk. Store references, never values.
+// Keep only the session store across runs, including policy changes, so
+// --resume works without sharing configuration, logs or a leader socket.
+const grokMCP = `[mcp_servers.yumibot]
+url = "${YUMIBOT_MCP_URL}"
+enabled = true
+[mcp_servers.yumibot.headers]
+Authorization = "Bearer ${XAI_API_KEY}"
+`
+
+func prepareGrok(cmd *exec.Cmd, delegate bool) (func(), error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	sessions := filepath.Join(home, ".local", "share", "yumibot", "grok-sessions")
+	if err := os.MkdirAll(sessions, 0700); err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp("", "yumibot-grok-")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	if err = os.Symlink(sessions, filepath.Join(dir, "sessions")); err == nil && delegate {
+		err = os.WriteFile(filepath.Join(dir, "config.toml"), []byte(grokMCP), 0600)
+	}
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	cmd.Env = append(cmd.Env, "GROK_HOME="+dir)
+	return cleanup, nil
+}
+
 func (s *runner) start(w http.ResponseWriter, r *http.Request) {
 	var spec contract.RunSpec
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
@@ -89,14 +125,24 @@ func (s *runner) start(w http.ResponseWriter, r *http.Request) {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
 	cmd.Stdout, cmd.Stderr = output{s, p, "stdout"}, output{s, p, "stderr"}
+	cleanup := func() {}
+	if spec.Command == "grok" {
+		cleanup, err = prepareGrok(cmd, spec.Env["YUMIBOT_MCP_URL"] != "")
+		if err != nil {
+			http.Error(w, "cannot prepare command", http.StatusBadRequest)
+			return
+		}
+	}
 	s.mu.Lock()
 	if s.runs[id] != nil {
 		s.mu.Unlock()
+		cleanup()
 		http.Error(w, "duplicate turn", http.StatusConflict)
 		return
 	}
 	if err := cmd.Start(); err != nil {
 		s.mu.Unlock()
+		cleanup()
 		http.Error(w, "cannot start command", http.StatusBadRequest)
 		return
 	}
@@ -107,10 +153,13 @@ func (s *runner) start(w http.ResponseWriter, r *http.Request) {
 		cmd.Wait() // os/exec drains both output writers before returning.
 		code := cmd.ProcessState.ExitCode()
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		// A group can outlive its leader if children closed their stdio.
 		syscall.Kill(-p.pgid, syscall.SIGKILL)
 		p.pgid = 0
+		s.mu.Unlock()
+		cleanup()
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		p.append(contract.RunChunk{ExitCode: &code})
 		time.AfterFunc(5*time.Minute, func() { s.expire(id) })
 	}()

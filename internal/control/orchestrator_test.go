@@ -105,9 +105,13 @@ type fakeRunner struct {
 	startErr     error
 	blockChild   bool
 	onKill       func(string)
+	onStart      func(contract.RunSpec)
 }
 
 func (r *fakeRunner) StartRun(ctx context.Context, s contract.RunSpec) (contract.RunHandle, error) {
+	if r.onStart != nil {
+		r.onStart(s)
+	}
 	if r.startErr != nil {
 		return contract.RunHandle{}, r.startErr
 	}
@@ -201,10 +205,13 @@ func setup(multi bool) *fixture {
 			return f.r, func() { f.released <- true }, nil
 		},
 		Resolve: func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
+			if name, id, ok := strings.Cut(mode, ":"); ok {
+				return fakeEngine{contract.EngineKind(name)}, id, nil
+			}
 			if hint == "" {
 				hint = contract.EngineCodex
 			}
-			return fakeEngine{hint}, "resolved-" + mode, nil
+			return fakeEngine{hint}, "", nil
 		},
 	})
 	return f
@@ -299,7 +306,7 @@ func TestRootTurn(t *testing.T) {
 }
 
 func TestDelegationAttribution(t *testing.T) {
-	f := setup(true)
+	f := setupCatalog()
 	root := f.root(t)
 	ctx := t.Context()
 	var req contract.DelegateRequest
@@ -393,6 +400,9 @@ func TestWaitModeAndSubtreeOwnership(t *testing.T) {
 	defer cancel()
 	for _, target := range []*run{a, b, root, foreign} {
 		id := target.spec.TurnID
+		if _, err := f.o.TaskStatus(ctx, a.token(), contract.TaskStatusRequest{TaskID: id}); !errors.Is(err, ErrForbidden) {
+			t.Fatal(id, err)
+		}
 		if _, err := f.o.WaitTasks(ctx, a.token(), contract.WaitTasksRequest{TaskIDs: []string{id}}); !errors.Is(err, ErrForbidden) {
 			t.Fatal(id, err)
 		}
@@ -536,14 +546,23 @@ func TestMCPAndPolicyChanges(t *testing.T) {
 	if call("", "tools/list", "{}").Code != http.StatusUnauthorized || call("invalid", "tools/list", "{}").Code != http.StatusForbidden {
 		t.Fatal("missing authentication")
 	}
+	init := call(root.token(), "initialize", "{}")
+	if !strings.Contains(init.Body.String(), instructions) {
+		t.Fatal(init.Body)
+	}
 	list := call(root.token(), "tools/list", "{}")
+	for _, word := range []string{"subagent", "child agent", "cross-model", "Codex", "Claude", "Grok", "Antigravity", "Gemini", "provider", "model", "effort"} {
+		if !strings.Contains(list.Body.String(), word) {
+			t.Fatal("missing discovery keyword", word)
+		}
+	}
 	var schema struct {
 		Result struct{ Tools []struct{ Name string } }
 	}
-	if json.Unmarshal(list.Body.Bytes(), &schema) != nil || len(schema.Result.Tools) != 3 {
+	if json.Unmarshal(list.Body.Bytes(), &schema) != nil || len(schema.Result.Tools) != 5 {
 		t.Fatal(list.Body)
 	}
-	for i, name := range []string{"delegate_task", "wait_task", "cancel_task"} {
+	for i, name := range []string{"orchestrator_capabilities", "delegate_task", "task_status", "wait_task", "cancel_task"} {
 		if schema.Result.Tools[i].Name != name {
 			t.Fatal(schema)
 		}
@@ -688,4 +707,265 @@ func TestSelectionRecheckedAfterAcquire(t *testing.T) {
 		t.Fatal(err)
 	}
 	receive(t, f.released)
+}
+
+func setupCatalog() *fixture {
+	f := setup(true)
+	f.o.cfg.Policy = func() contract.ProductPolicy {
+		return contract.ProductPolicy{AllowMultiAgent: f.multi.Load(), AllowModelSelection: true}
+	}
+	f.o.cfg.ModelCatalog = func(context.Context) ([]modelcatalog.ProviderCatalog, error) {
+		return []modelcatalog.ProviderCatalog{
+			{Engine: contract.EngineCodex, Available: true, Models: []modelcatalog.ModelOption{{ID: "gpt"}, {ID: "hidden-id", Hidden: true}}},
+			{Engine: contract.EngineClaude, Available: true, Models: []modelcatalog.ModelOption{{ID: "sonnet"}}},
+			{Engine: contract.EngineGrok, Available: true, Models: []modelcatalog.ModelOption{{ID: "grok-4"}}},
+			{Engine: contract.EngineAntigravity, Available: true, Models: []modelcatalog.ModelOption{{ID: "gemini-4-neon", Efforts: []string{"low", "high"}}}},
+			{Engine: contract.EngineGrok, Models: []modelcatalog.ModelOption{{ID: "disconnected"}}},
+		}, nil
+	}
+	return f
+}
+
+func mcpCall(o *Orchestrator, token, name, args string) *httptest.ResponseRecorder {
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, args)
+	r := httptest.NewRequest("POST", "/", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	o.MCPHandler().ServeHTTP(w, r)
+	return w
+}
+
+func TestMCPDuringStartAndRollback(t *testing.T) {
+	f := setup(true)
+	f.o.cfg.MaxTreeChildren = 1
+	f.o.cfg.MaxConcurrentChildren = 1
+	var id string
+	f.r.onStart = func(spec contract.RunSpec) {
+		id = spec.TurnID
+		r := httptest.NewRequest("POST", "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+		r.Header.Set("Authorization", "Bearer "+spec.Env["lease"])
+		init := httptest.NewRecorder()
+		f.o.MCPHandler().ServeHTTP(init, r)
+		if init.Code != 200 || !strings.Contains(init.Body.String(), instructions) {
+			t.Fatal(init)
+		}
+		w := mcpCall(f.o, spec.Env["lease"], "orchestrator_capabilities", "{}")
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"allow_multi_agent":true`) {
+			t.Fatal("early MCP failed", w)
+		}
+	}
+	root := f.root(t)
+	f.r.startErr = errors.New("runner refused")
+	if _, err := f.o.Delegate(t.Context(), root.token(), contract.DelegateRequest{Task: "work"}); !errors.Is(err, f.r.startErr) {
+		t.Fatal(err)
+	}
+	if _, ok := f.o.tasks.Load(id); ok {
+		t.Fatal("failed launch retained")
+	}
+	if _, ok := f.g.revoked.Load(id); !ok {
+		t.Fatal("failed lease not revoked")
+	}
+	if w := mcpCall(f.o, "ticket-"+id, "orchestrator_capabilities", "{}"); w.Code != 403 {
+		t.Fatal(w)
+	}
+	f.r.startErr = nil
+	f.child(t, root)
+	root.output <- "done"
+	receive(t, f.released)
+}
+
+func TestCapabilityPolicyAndDelegation(t *testing.T) {
+	f := setupCatalog()
+	var selection atomic.Bool
+	f.o.cfg.Policy = func() contract.ProductPolicy {
+		return contract.ProductPolicy{AllowMultiAgent: f.multi.Load(), AllowModelSelection: selection.Load()}
+	}
+	root := f.root(t)
+	caps := func() string {
+		w := mcpCall(f.o, root.token(), "orchestrator_capabilities", "{}")
+		var out struct {
+			Result struct {
+				Content           []struct{ Text string }
+				StructuredContent json.RawMessage
+			}
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || len(out.Result.Content) != 1 || out.Result.Content[0].Text != string(out.Result.StructuredContent) {
+			t.Fatal(w)
+		}
+		return string(out.Result.StructuredContent)
+	}
+	if data := caps(); !strings.Contains(data, `"allow_model_selection":false`) || !strings.Contains(data, "Only auto") || strings.Contains(data, `"models"`) {
+		t.Fatal(data)
+	}
+	bad := func(args string) {
+		if w := mcpCall(f.o, root.token(), "delegate_task", args); !strings.Contains(w.Body.String(), `"code":-32602`) {
+			t.Fatal(args, w)
+		}
+	}
+	for _, arg := range []string{`"engine":"codex"`, `"engine_hint":"claude"`, `"model":"gpt"`, `"effort":"high"`} {
+		bad(`{"task":"x","mode":"async",` + arg + `}`)
+	}
+	f.child(t, root)
+	selection.Store(true)
+	data := caps()
+	for _, field := range []string{"codex", "claude", "grok", "antigravity", "gemini-4-neon", `"efforts":["low","high"]`, `"max_depth":2`, `"max_concurrent_children":4`, `"max_tree_children":16`, `"can_run_child_task":true`} {
+		if !strings.Contains(data, field) {
+			t.Fatal(field, data)
+		}
+	}
+	if strings.Contains(data, "hidden-id") || strings.Contains(data, "disconnected") {
+		t.Fatal(data)
+	}
+	for _, arg := range []string{`"prompt":"other"`, `"engine":"codex","engine_hint":"claude"`, `"model":"codex:hidden-id"`, `"engine":"grok","model":"disconnected"`, `"engine":"codex","model":"gemini-4-neon"`, `"engine":"antigravity","model":"gemini-4-neon","effort":"invalid"`, `"engine":"missing"`} {
+		bad(`{"task":"x","mode":"async",` + arg + `}`)
+	}
+	for _, engine := range []contract.EngineKind{contract.EngineCodex, contract.EngineClaude, contract.EngineGrok, contract.EngineAntigravity} {
+		req := contract.DelegateRequest{Task: "review", Engine: engine, Role: "reviewer", Title: "Check", Mode: "async"}
+		if engine == contract.EngineAntigravity {
+			req.Model = "gemini-4-neon"
+			req.Effort = "high"
+		}
+		out, err := f.o.Delegate(t.Context(), root.token(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := receive(t, f.r.started)
+		issue, _ := f.g.issued.Load(out.TaskID)
+		if v.token() == root.token() || issue.(contract.LeaseRequest).RootTurnID != root.spec.TurnID || v.spec.Command != string(engine) {
+			t.Fatal(issue)
+		}
+		status := func() contract.TaskStatusResult {
+			w := mcpCall(f.o, root.token(), "task_status", fmt.Sprintf(`{"task_id":%q}`, out.TaskID))
+			var reply struct {
+				Result struct{ StructuredContent contract.TaskStatusResult }
+			}
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+				t.Fatal(w)
+			}
+			return reply.Result.StructuredContent
+		}
+		if st := status(); st.TaskID != out.TaskID || st.Engine != engine || st.Model == "" || st.Effort != req.Effort || st.Title != req.Title || st.Role != req.Role || st.Status != contract.TurnRunning || st.Summary != "" {
+			t.Fatal(st)
+		}
+		switch engine {
+		case contract.EngineAntigravity:
+			if st := status(); st.Model != req.Model {
+				t.Fatal(st)
+			}
+			grandchild := f.child(t, v)
+			if err := f.o.CancelTask(t.Context(), root.token(), contract.CancelTaskRequest{TaskID: out.TaskID}); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := f.g.revoked.Load(out.TaskID); !ok || status().Status != contract.TurnCanceled {
+				t.Fatal("not revoked")
+			}
+			if st, err := f.o.TaskStatus(t.Context(), root.token(), contract.TaskStatusRequest{TaskID: grandchild.spec.TurnID}); err != nil || st.Status != contract.TurnCanceled {
+				t.Fatal(st, err)
+			}
+		default:
+			if engine == contract.EngineGrok {
+				v.output <- "error"
+			} else {
+				v.output <- "reviewed"
+			}
+			if _, err := f.o.WaitTasks(t.Context(), root.token(), contract.WaitTasksRequest{TaskIDs: []string{out.TaskID}}); err != nil {
+				t.Fatal(err)
+			}
+			st := status()
+			if engine == contract.EngineGrok {
+				if st.Status != contract.TurnFailed || st.Error != "Task failed." {
+					t.Fatal(st)
+				}
+			} else if st.Summary != "reviewed" || st.Status != contract.TurnSucceeded {
+				t.Fatal(st)
+			}
+		}
+	}
+	if w := mcpCall(f.o, root.token(), "task_status", `{"task_id":"unknown"}`); w.Code != 403 {
+		t.Fatal(w)
+	}
+	f.multi.Store(false)
+	if w := mcpCall(f.o, root.token(), "orchestrator_capabilities", "{}"); w.Code != 403 {
+		t.Fatal(w)
+	}
+	root.output <- "done"
+	receive(t, f.released)
+}
+
+func TestChildSelectionRechecked(t *testing.T) {
+	f := setupCatalog()
+	catalog := f.o.cfg.ModelCatalog
+	var calls atomic.Int32
+	f.o.cfg.ModelCatalog = func(ctx context.Context) ([]modelcatalog.ProviderCatalog, error) {
+		if calls.Add(1) > 1 {
+			return nil, nil
+		}
+		return catalog(ctx)
+	}
+	root := f.root(t)
+	_, err := f.o.Delegate(t.Context(), root.token(), contract.DelegateRequest{Task: "x", Engine: "claude", Model: "sonnet", Mode: "async"})
+	if !errors.Is(err, policy.ErrModelNotAllowed) || len(f.r.started) != 0 {
+		t.Fatal(err)
+	}
+	root.output <- "done"
+	receive(t, f.released)
+}
+
+func TestAtomicTreeLimits(t *testing.T) {
+	f := setup(true)
+	root := f.root(t)
+	burst := func(parents []*run, want int) []*run {
+		results := make(chan error, 32)
+		for i := range cap(results) {
+			go func() {
+				_, err := f.o.Delegate(t.Context(), parents[i%len(parents)].token(), contract.DelegateRequest{Task: "x", Mode: "async"})
+				results <- err
+			}()
+		}
+		var started []*run
+		for range cap(results) {
+			err := receive(t, results)
+			if err == nil {
+				started = append(started, receive(t, f.r.started))
+			} else if !errors.Is(err, ErrChildLimit) {
+				t.Fatal(err)
+			}
+		}
+		if len(started) != want {
+			t.Fatalf("started %d want %d", len(started), want)
+		}
+		return started
+	}
+	children := burst([]*run{root}, 4)
+	first := f.child(t, children[0])
+	burst([]*run{first}, 0)
+	burst(children, 11)
+	if err := f.o.CancelTask(t.Context(), root.token(), contract.CancelTaskRequest{TaskID: children[0].spec.TurnID}); err != nil {
+		t.Fatal(err)
+	}
+	burst([]*run{root}, 0)
+	root.output <- "done"
+	receive(t, f.released)
+}
+
+func TestTaskStatusCrossUser(t *testing.T) {
+	f := setup(true)
+	f.o.cfg.Acquire = func(context.Context, string, string) (contract.TurnRunnerClient, func(), error) {
+		return f.r, func() { f.released <- true }, nil
+	}
+	root := f.root(t)
+	child := f.child(t, root)
+	req := rootRequest()
+	req.UserID, req.SandboxID, req.ThreadID = "another", "other-box", "other-thread"
+	if _, err := f.o.StartRootTurn(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	other := receive(t, f.r.started)
+	args := fmt.Sprintf(`{"task_id":%q}`, child.spec.TurnID)
+	if w := mcpCall(f.o, other.token(), "task_status", args); w.Code != http.StatusForbidden {
+		t.Fatal(w)
+	}
+	if err := f.o.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 }
