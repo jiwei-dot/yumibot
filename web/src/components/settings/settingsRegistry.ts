@@ -21,6 +21,7 @@ export const tabs = [
     ["agents", "Multiple agents", "delegate"],
   ] },
   { label: "Users & quotas", icon: Users, group: "Workspace", rows: [
+    ["invites", "Invite codes", "invite links registration new accounts"],
     ["daily", "Daily API budget", "default limits spending"],
     ["task", "API budget per task", "default limits spending"],
     ["rate", "Request limit", "default limits rate per minute"],
