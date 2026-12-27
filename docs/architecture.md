@@ -48,6 +48,10 @@
    - 闭源私有协议引擎（**Antigravity / `agy` 订阅**，走 ACP 且内置登录态）绝不硬塞宿主机或朋友容器；作为独立可插拔的 **`ACP Worker` 容器池** 接入控制面同一个 `Engine` 接口，绝不污染主路径。
 5. **从零构建干净内核，不留双套历史包袱**
    - 不在代码库里同时维护 v2 和 v3 两套逻辑；旧实现整体替换，确保每个包短小、正交、一眼看穿。
+6. **前端组件一律取自官方 `shadcn/ui`，绝不手搓基础 UI（CI 硬卡）**
+   - 所有基础交互控件（`Button / Card / Dialog / Sheet / Select / Switch / Tabs / Input / Label / Collapsible / Badge / Separator / ScrollArea / Tooltip / Sonner`）统一通过官方 `https://github.com/shadcn-ui/ui`（`web/components.json`）拉入 `web/src/components/ui/`，严禁业务层手写原生 `<select>`、自造弹窗遮罩或大段手写 CSS。
+   - Agent 过程渲染复用 `shadcn/ui` `Trace` / `AI Elements` 范式与 `Streamdown`；设置页采用 T3 Code 风格「左分组导航 + 右 `SettingRow`（左人话说明、右单控件）+ 渐进披露（高级项折叠）」。
+   - 单向依赖与体量门禁：`web/src/components/ui/` 禁止反向依赖业务或 `api/`；单业务组件严禁演变成大泥球文件。
 
 ---
 
@@ -150,5 +154,6 @@ erDiagram
 | `policy-enforcement` | 覆盖 3 个管理员开关全部 8 种组合，校验 REST、WS、历史、错误响应与断线重连；关闭协作时直调 `delegate_task` 被拒绝。 |
 | `persistence-and-limits` | 活跃任务与 VNC 观看期间不误休眠，停机再启 `/workspace` 与 `/home/ubuntu` 完整保留；单用户打满资源不影响控制面与其他人。 |
 | `proxy-policy` | 上游协议/域名白名单、`DialContext` 解析后 IP 校验、禁止重定向与请求体大小上限。 |
+| `ui-boundaries`（**前端架构门禁**） | 校验 `web/components.json` 存在、无额外手写 `.css` 大文件、`components/ui/` 零反向依赖业务/API、业务组件禁用裸 `<select>` 且单文件受行数上限约束。 |
 
 每次新增引擎或订阅驱动时，须独立补充认证、续期、限流换号、API 兜底、流式中断与换号恢复测试（真实上游联调仅使用受保护的独立测试预算账号按需运行）。
