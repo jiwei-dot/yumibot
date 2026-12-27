@@ -34,7 +34,7 @@ type network struct {
 	tunnels map[string]*http.Transport
 }
 
-const defaults = "api.anthropic.com,api.openai.com,api.x.ai,generativelanguage.googleapis.com,cloudcode-pa.googleapis.com,chatgpt.com"
+const defaults = "api.anthropic.com,api.openai.com,api.x.ai,cli-chat-proxy.grok.com,generativelanguage.googleapis.com,cloudcode-pa.googleapis.com,chatgpt.com"
 
 func New(hosts ...string) *Guard {
 	g := &Guard{network: &network{}, hosts: make(map[string]bool), lookup: net.DefaultResolver.LookupNetIP}

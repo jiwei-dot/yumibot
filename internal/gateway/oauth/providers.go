@@ -23,6 +23,7 @@ type provider struct {
 }
 
 const CodeAssistURL = "https://cloudcode-pa.googleapis.com"
+const GrokProxyURL = "https://cli-chat-proxy.grok.com"
 
 var defaults = map[contract.EngineKind]provider{
 	contract.EngineClaude: {
@@ -37,7 +38,7 @@ var defaults = map[contract.EngineKind]provider{
 		redirect: "http://localhost:1455/auth/callback", scopes: "openid profile email offline_access",
 	},
 	contract.EngineGrok: {
-		mode: "device", base: "https://api.x.ai", authorize: "https://auth.x.ai/oauth2/authorize",
+		mode: "device", base: GrokProxyURL, authorize: "https://auth.x.ai/oauth2/authorize",
 		token: "https://auth.x.ai/oauth2/token", device: "https://auth.x.ai/oauth2/device/code", client: "b1a00492-073a-47ea-816f-4c329264a828",
 		redirect: "http://127.0.0.1:56121/callback", scopes: "openid profile email offline_access grok-cli:access api:access",
 	},

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -57,6 +58,33 @@ func TestCodexSubscriptionModels(t *testing.T) {
 		!slices.Equal(got[0].Efforts, []string{"minimal", "low", "medium", "high", "xhigh"}) || got[0].DefaultEffort != "high" ||
 		got[1].ID != "other" || got[1].DefaultEffort != "" || got[1].FastMode || got[2].Name != "GPT-7 Codex" || !got[2].FastMode {
 		t.Fatal(got)
+	}
+}
+
+func checkGrokModelsRequest(t *testing.T, r *http.Request) {
+	t.Helper()
+	want := grokSubscriptionHeaders()
+	want.Set("Accept", "*/*")
+	if r.Method != "GET" || r.URL.String() != "https://cli-chat-proxy.grok.com/v1/models" || !reflect.DeepEqual(r.Header, want) {
+		t.Errorf("unexpected Grok models request %s %s %v", r.Method, r.URL, r.Header)
+	}
+}
+
+func TestGrokSubscriptionModels(t *testing.T) {
+	s, _ := testServer(t)
+	h := s.Control("admin")
+	a := store.Account{ID: "sub", PoolID: "p", Engine: contract.EngineGrok, Auth: contract.AuthOAuthSubscription, BaseURL: "https://api.x.ai/v1"}
+	if err := s.db.PutAccount(a, &store.Credential{AccessToken: "fixture-access"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"data", "models"} {
+		s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			checkGrokModelsRequest(t, r)
+			return response(200, fmt.Sprintf(`{"%s":[{"id":"grok-%s"}]}`, field, field)), nil
+		})
+		if got := getModels(t, h, "grok?refresh=1"); len(got) != 1 || got[0].ID != "grok-"+field {
+			t.Fatalf("unexpected models for %s: %v", field, got)
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -165,14 +166,77 @@ func TestClaudeSubscriptionBeta(t *testing.T) {
 	}
 }
 
+func grokSubscriptionHeaders() http.Header {
+	h := make(http.Header)
+	h.Set("Authorization", "Bearer fixture-access")
+	h.Set("User-Agent", "grok-shell/1.0.116 (linux; x86_64)")
+	h.Set("X-XAI-Token-Auth", "xai-grok-cli")
+	h.Set("X-Grok-Client-Version", "1.0.116")
+	h.Set("X-Grok-Client-Mode", "headless")
+	return h
+}
+
 func TestGrokSubscriptionHeaders(t *testing.T) {
-	r := httptest.NewRequest("POST", "/unused", nil)
-	r.Header.Set("X-Goog-User-Project", "untrusted")
-	r.Header.Set("ChatGPT-Account-Id", "untrusted")
-	a := store.Account{Engine: contract.EngineGrok, BaseURL: "https://api.x.ai", Auth: contract.AuthOAuthSubscription}
-	req, err := upstream(t.Context(), inference{r: r, path: "/v1/responses"}, a, store.Credential{AccessToken: "fixture-access"})
-	if err != nil || req.URL.String() != "https://api.x.ai/v1/responses" || req.Header.Get("Authorization") != "Bearer fixture-access" ||
-		req.Header.Get("X-Goog-User-Project") != "" || req.Header.Get("ChatGPT-Account-Id") != "" {
-		t.Fatal("incorrect subscription request")
+	const proxy = "https://cli-chat-proxy.grok.com"
+	const responses = proxy + "/v1/responses"
+	cli := grokSubscriptionHeaders()
+	cli.Set("X-Grok-Client-Identifier", "grok-shell")
+	cli.Set("X-AuthenticateResponse", "authenticate-response")
+	for _, tc := range []struct {
+		base    string
+		auth    contract.AuthKind
+		url     string
+		headers http.Header
+	}{
+		{"https://api.x.ai", contract.AuthOAuthSubscription, responses, cli},
+		{"https://api.x.ai/v1", contract.AuthOAuthSubscription, responses, cli},
+		{proxy, contract.AuthOAuthSubscription, responses, cli},
+		{proxy + "/v1", contract.AuthOAuthSubscription, responses, cli},
+		{"https://api.x.ai/v1/", contract.AuthOAuthSubscription, responses, cli},
+		{"https://api.x.ai", contract.AuthAPIKey, "https://api.x.ai/v1/responses", http.Header{"Authorization": {"Bearer fixture-key"}}},
+		{"https://up.example/custom/v1/", contract.AuthOAuthSubscription, "https://up.example/custom/v1/responses", http.Header{"Authorization": {"Bearer fixture-access"}}},
+	} {
+		t.Run(string(tc.auth)+"/"+tc.base, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/xai/v1/responses", nil)
+			for name := range cli {
+				r.Header.Set(name, "untrusted")
+			}
+			r.Header.Set("X-Grok-User-Id", "untrusted")
+			r.Header.Set("X-Goog-User-Project", "untrusted")
+			r.Header.Set("ChatGPT-Account-Id", "untrusted")
+			r.Header.Set("Accept", "text/event-stream")
+			a := store.Account{Engine: contract.EngineGrok, BaseURL: tc.base, Auth: tc.auth}
+			cred := store.Credential{AccessToken: "fixture-access", APIKey: "fixture-key"}
+			req, err := upstream(t.Context(), inference{r: r, path: "/v1/responses"}, a, cred)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := tc.headers.Clone()
+			want.Set("Content-Type", "application/json")
+			want.Set("Accept", "text/event-stream")
+			if req.Method != "POST" || req.URL.String() != tc.url || !reflect.DeepEqual(req.Header, want) {
+				t.Fatalf("got %s %s %v, want POST %s %v", req.Method, req.URL, req.Header, tc.url, want)
+			}
+		})
+	}
+}
+
+func TestGrokSubscriptionProbe(t *testing.T) {
+	s, _ := testServer(t)
+	a := store.Account{ID: "sub", PoolID: "p", Engine: contract.EngineGrok, Auth: contract.AuthOAuthSubscription, BaseURL: "https://api.x.ai"}
+	if err := s.db.PutAccount(a, &store.Credential{AccessToken: "fixture-access"}); err != nil {
+		t.Fatal(err)
+	}
+	h := s.Control("admin")
+	for _, status := range []int{200, 400, 404, 405} {
+		s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			checkGrokModelsRequest(t, r)
+			return response(status, "{}"), nil
+		})
+		w := send(h, "POST", "/control/accounts/sub/test", "admin", "")
+		var result probeResult
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.StatusCode != status || result.OK != (status == 200) {
+			t.Fatalf("probe for HTTP %d returned %d %s", status, w.Code, w.Body.String())
+		}
 	}
 }

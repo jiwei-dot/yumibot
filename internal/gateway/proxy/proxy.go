@@ -311,16 +311,34 @@ func upstream(ctx context.Context, call inference, a store.Account, c store.Cred
 	return req, nil
 }
 
-// Keep this in sync with the CLI pinned in Dockerfile.sandbox.
-const codexVersion = "0.180.0"
+// Keep these in sync with the CLIs pinned in Dockerfile.sandbox.
+const (
+	codexVersion = "0.180.0"
+	grokVersion  = "1.0.116"
+)
 
 func codexBackend(a store.Account) bool {
 	return a.Engine == contract.EngineCodex && a.Auth == contract.AuthOAuthSubscription &&
 		strings.TrimRight(a.BaseURL, "/") == "https://chatgpt.com/backend-api/codex"
 }
 
+// Older subscriptions stored the public API URL. Leave custom upstreams alone.
+func grokBackend(a store.Account) bool {
+	if a.Engine != contract.EngineGrok || a.Auth != contract.AuthOAuthSubscription {
+		return false
+	}
+	switch strings.TrimRight(a.BaseURL, "/") {
+	case "https://api.x.ai", "https://api.x.ai/v1", oauth.GrokProxyURL, oauth.GrokProxyURL + "/v1":
+		return true
+	}
+	return false
+}
+
 func upstreamURL(a store.Account, path string) string {
 	base := strings.TrimRight(a.BaseURL, "/")
+	if grokBackend(a) {
+		base = oauth.GrokProxyURL
+	}
 	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
 		path = strings.TrimPrefix(path, "/v1")
 	}
@@ -335,6 +353,17 @@ func applyCredential(req *http.Request, a store.Account, c store.Credential) {
 	case a.Auth == contract.AuthOAuthSubscription:
 		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
 		switch {
+		case grokBackend(a):
+			req.Header.Set("User-Agent", "grok-shell/"+grokVersion+" (linux; x86_64)")
+			req.Header.Set("X-XAI-Token-Auth", "xai-grok-cli")
+			req.Header.Set("X-Grok-Client-Version", grokVersion)
+			req.Header.Set("X-Grok-Client-Mode", "headless")
+			if req.Method == http.MethodPost {
+				req.Header.Set("X-Grok-Client-Identifier", "grok-shell")
+				req.Header.Set("X-AuthenticateResponse", "authenticate-response")
+			} else {
+				req.Header.Set("Accept", "*/*")
+			}
 		case codexBackend(a):
 			if c.ChatGPTAccountID != "" {
 				req.Header.Set("ChatGPT-Account-Id", c.ChatGPTAccountID)

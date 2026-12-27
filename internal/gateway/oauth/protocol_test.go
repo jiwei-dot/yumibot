@@ -142,6 +142,7 @@ func TestSecretBoundToConfiguredClient(t *testing.T) {
 }
 
 func TestGrokDefaultDeviceGrant(t *testing.T) {
+	t.Setenv("GATEWAY_GROK_BASE_URL", "")
 	calls := 0
 	p := flowPolicy{netguard.New("auth.x.ai"), func(r *http.Request) (int, string) {
 		calls++
@@ -159,13 +160,19 @@ func TestGrokDefaultDeviceGrant(t *testing.T) {
 		}
 		return 200, `{"access_token":"fake-access","expires_in":3600}`
 	}}
-	m := NewFlowManager(flowDB(t), p)
+	db := flowDB(t)
+	m := NewFlowManager(db, p)
 	start, err := m.Start(t.Context(), StartRequest{PoolID: "p", Engine: contract.EngineGrok})
 	if err != nil || start.Mode != "device" || start.CallbackKind != "" || time.Until(start.ExpiresAt) > 120*time.Second {
 		t.Fatal("device start")
 	}
-	if _, err := m.Complete(t.Context(), CompleteRequest{FlowID: start.FlowID}); err != nil || calls != 2 {
+	done, err := m.Complete(t.Context(), CompleteRequest{FlowID: start.FlowID})
+	if err != nil || calls != 2 {
 		t.Fatal("device exchange")
+	}
+	a, err := db.Account(done.AccountID)
+	if err != nil || a.BaseURL != "https://cli-chat-proxy.grok.com" {
+		t.Fatalf("Grok account base URL %q, err %v", a.BaseURL, err)
 	}
 }
 

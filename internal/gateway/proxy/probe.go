@@ -59,7 +59,7 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	result.StatusCode = resp.StatusCode
 	switch resp.StatusCode {
 	case 200, 400, 404, 405:
-		if (codexBackend(a) || a.Engine == contract.EngineAntigravity) && resp.StatusCode != 200 {
+		if (codexBackend(a) || grokBackend(a) || a.Engine == contract.EngineAntigravity) && resp.StatusCode != 200 {
 			result.Message = "upstream rejected probe"
 			return
 		}
