@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState } from "react"
+import { StrictMode, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { Orbit } from "lucide-react"
 import { api } from "@/api/client"
@@ -15,12 +15,20 @@ function App() {
   const [config, setConfig] = useState<Bootstrap | null>()
   const [failed, setFailed] = useState(false)
 
+  // Model and account saves can finish while an earlier bootstrap is in flight.
+  const generation = useRef(0)
   async function reload() {
-    setConfig(await api.bootstrap())
+    const request = ++generation.current
+    const next = await api.bootstrap()
+    if (request === generation.current) setConfig(next)
+  }
+
+  function expire() {
+    generation.current++
+    setConfig(null)
   }
 
   useEffect(() => {
-    const expire = () => setConfig(null)
     window.addEventListener("session-expired", expire)
     void reload().catch(() => setFailed(true))
     return () => window.removeEventListener("session-expired", expire)
@@ -33,7 +41,7 @@ function App() {
     </main>
   )
   if (!config) return <AuthScreen onSuccess={reload} />
-  return <AppShell config={config} reload={reload} logout={() => api.logout().then(() => setConfig(null)).catch(reportError)} />
+  return <AppShell config={config} reload={reload} logout={() => api.logout().then(expire).catch(reportError)} />
 }
 
 createRoot(document.getElementById("root")!).render(

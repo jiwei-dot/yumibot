@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { AccountForm } from "./AccountForm"
 import { OAuthStep } from "./OAuthStep"
-import type { ConnectionProps } from "./providers"
+import type { ConnectionProps } from "@/components/providers/providers"
 
 function Subscription({ provider, ensurePool, saved }: ConnectionProps) {
   const [flow, setFlow] = useState<OAuthStartResult>()

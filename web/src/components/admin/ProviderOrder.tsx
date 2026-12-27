@@ -2,8 +2,8 @@ import { ArrowDown, ArrowUp } from "lucide-react"
 import type { Engine } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
-import { providerIcons } from "./ProviderIcons"
-import type { Provider } from "./providers"
+import { providerIcons } from "@/components/providers/ProviderIcons"
+import type { Provider } from "@/components/providers/providers"
 
 export function ProviderOrder({ order, connected, change }: {
   order: Provider[]

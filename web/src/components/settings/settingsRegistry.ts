@@ -1,5 +1,5 @@
 import { ChartNoAxesColumn, Cpu, Network, PanelsTopLeft, Settings, ShieldCheck, Users } from "lucide-react"
-import { providers } from "../admin/providers"
+import { providers } from "@/components/providers/providers"
 
 export const tabs = [
   { label: "General", icon: Settings, group: "", rows: [
@@ -7,6 +7,7 @@ export const tabs = [
   ] },
   { label: "Providers", icon: PanelsTopLeft, group: "Workspace", rows: [
     ...providers.map(p => [p.engine, p.name, [p.subtitle, p.login.label, "connected accounts"].join(" ")]),
+    ["models", "Models", "custom model IDs hide show filter"],
     ["order", "Auto routing", "auto provider order default fallback priority engines"],
     ...providers.flatMap(p => [
       [`${p.engine}:key`, `${p.name} API key`, p.subtitle ? `${p.subtitle} API key credentials` : "credentials"],
@@ -16,7 +17,6 @@ export const tabs = [
   ] },
   { label: "Access", icon: ShieldCheck, group: "Workspace", rows: [
     ["selection", "Model selection", "chat permissions"],
-    ["models", "Allowed models", "model IDs"],
     ["details", "Execution details", "steps"],
     ["agents", "Multiple agents", "delegate"],
   ] },

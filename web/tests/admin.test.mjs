@@ -1,14 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { fileURLToPath } from "node:url"
-import { JSDOM } from "jsdom"
 import { act, createElement } from "react"
-import { createServer } from "vite"
+import { mounted } from "./mounted.mjs"
 import { admin, oauthCompletion } from "../src/api/client.ts"
 
 function mockRequests(t, responses) {
   const sent = []
   t.mock.method(globalThis, "fetch", async (url, { method, body }) => {
+    // Account and routing fixtures have their own request sequences.
+    const catalog = url.match(/^\/api\/admin\/providers\/(\w+)\/models$/)
+    if (catalog && method === "GET") return Response.json({ engine: catalog[1], name: catalog[1], revision: 1, models: [] })
     sent.push([method, url, body && JSON.parse(body)])
     const response = responses.shift()
     if (response instanceof Response || response instanceof Promise) return response
@@ -65,7 +66,7 @@ test("credential-bearing endpoints never echo rejected payloads in errors", asyn
   }
 })
 
-test("each permission PUT preserves the other switches and the saved model list", async t => {
+test("each permission PUT preserves other switches and sends only policy", async t => {
   const policy = { allow_model_selection: true, show_execution_details: false, allow_multi_agent: true }
   const settings = { policy, allowed_models: ["manual"] }
   const sent = mockRequests(t, [settings])
@@ -74,7 +75,7 @@ test("each permission PUT preserves the other switches and the saved model list"
     const next = { ...current, policy: { ...current.policy, [key]: !current.policy[key] } }
     await admin.savePolicy(next)
     assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/policy", {
-      policy: { ...policy, [key]: !policy[key] }, allowed_models: ["manual"],
+      policy: { ...policy, [key]: !policy[key] },
     }])
   }
 })
@@ -91,40 +92,13 @@ test("OAuth shows projected diagnostics and suppresses unrecognized errors", asy
 })
 
 test("mounted settings", async t => {
-  const { window } = new JSDOM("<div id='root'></div>", { pretendToBeVisual: true, url: "https://example.org" })
-  window.WebSocket = class { close() {} }
-  window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
-  window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
-  window.HTMLElement.prototype.scrollIntoView = () => {}
-  window.HTMLElement.prototype.hasPointerCapture = () => false
-  const globals = ["window", "document", "DocumentFragment", "HTMLElement", "HTMLSelectElement",
-    "EventTarget", "location", "WebSocket", "NodeFilter", "Element", "HTMLInputElement", "SVGElement", "HTMLButtonElement", "KeyboardEvent", "PointerEvent",
-    "ResizeObserver", "matchMedia", "localStorage", "MouseEvent", "FocusEvent", "MutationObserver", "Node",
-    "Event", "CustomEvent", "FormData", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"]
-  for (const key of globals) {
-    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: window[key] })
-    t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key])
-  }
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  t.after(() => { window.close(); delete globalThis.IS_REACT_ACT_ENVIRONMENT })
-  const { createRoot } = await import("react-dom/client")
-  const root = fileURLToPath(new URL("../", import.meta.url))
-  const server = await createServer({
-    root, configFile: false, resolve: { alias: { "@": root + "src" } },
-    server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true },
-  })
-  t.after(() => server.close())
+  const { window, createRoot, server, input, find, byName, action, press, key } = await mounted(t)
   const { ProviderHub } = await server.ssrLoadModule("/src/components/admin/ProviderHub.tsx")
   const { default: AdminSettings } = await server.ssrLoadModule("/src/components/admin/AdminSettings.tsx")
   const { ThemeProvider } = await server.ssrLoadModule("/src/components/layout/Theme.tsx")
   const container = document.getElementById("root")
   const button = name => [...container.querySelectorAll("button")].find(b => b.textContent.startsWith(name))
   const click = name => act(async () => button(name).click())
-  const input = (node, value) => act(async () => {
-    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value").set.call(node, value)
-    node.dispatchEvent(new window.Event("input", { bubbles: true }))
-  })
   const tick = (t, ms) => act(async () => t.mock.timers.tick(ms))
 
   const runtime = { memory_mb: 2048, cpus: 2, idle_pause_minutes: 10, idle_stop_minutes: 30,
@@ -134,7 +108,7 @@ test("mounted settings", async t => {
     const sent = mockRequests(t, [{ pools: [] }, { accounts: [] }, runtime, null, ...responses])
     const app = createRoot(container)
     t.after(async () => { await act(async () => app.unmount()) })
-    await act(async () => app.render(createElement(ProviderHub)))
+    await act(async () => app.render(createElement(ProviderHub, { allowSelection: true, reload: async () => {} })))
     return sent
   }
 
@@ -273,13 +247,6 @@ test("mounted settings", async t => {
     assert.equal(container.querySelector("[role=alert]").textContent, error.message)
   })
 
-  const find = selector => document.querySelector(selector)
-  const byName = label => find(`[aria-label="${label}"]`)
-  const action = text => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === text)
-  const press = node => act(async () => node.click())
-  const key = (node, key, options) => act(async () => {
-    node.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, ...options }))
-  })
   const search = async query => {
     await key(document.activeElement, "/")
     const field = byName("Search settings")
@@ -296,7 +263,7 @@ test("mounted settings", async t => {
     const close = t.mock.fn()
     const reload = t.mock.fn(async () => {})
     t.after(async () => { await act(async () => app.unmount()) })
-    await act(async () => app.render(createElement(ThemeProvider, null, createElement(AdminSettings, { close, reload }))))
+    await act(async () => app.render(createElement(ThemeProvider, null, createElement(AdminSettings, { close, reload, allowSelection: false }))))
     return { sent, close, reload }
   }
 
@@ -514,14 +481,17 @@ test("mounted settings", async t => {
     assert.equal(byName("Refresh usage").disabled, false)
   })
 
-  await t.test("Access rolls back a failed optimistic switch and deduplicates the model list", async t => {
+  await t.test("Access contains only three switches and rolls back failed optimistic changes", async t => {
     const policy = { allow_model_selection: false, show_execution_details: false, allow_multi_agent: true }
     const pending = Promise.withResolvers()
     const { sent, reload } = await shell(t, { policy, allowed_models: ["existing"] }, pending.promise)
     await press(byName("Access"))
     assert.equal(find("#allowed-models"), null)
     await press(find("#allow_model_selection"))
-    assert.ok(find("#allowed-models").disabled)
+    assert.equal(document.querySelectorAll('[role="switch"]').length, 3)
+    assert.equal(find("textarea"), null)
+    assert.equal(find("#allow_model_selection").getAttribute("aria-checked"), "true")
+    assert.ok(find("#allow_model_selection").disabled)
     assert.match(find('[data-slot="settings-page"]').textContent, /Saving…/)
     await act(async () => pending.resolve(Response.json({}, { status: 400 })))
     assert.equal(find("#allowed-models"), null)
@@ -529,19 +499,171 @@ test("mounted settings", async t => {
     assert.match(find('[data-slot="settings-page"]').textContent, /Not saved/)
     await press(find("#allow_model_selection"))
     assert.equal(action("Save models"), undefined)
-    await input(find("#allowed-models"), "existing, other\nother")
-    await press(action("Save models"))
-    assert.equal(reload.mock.callCount(), 2)
+    assert.equal(find("textarea"), null)
+    assert.equal(reload.mock.callCount(), 1)
     assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/policy", {
-      policy: { ...policy, allow_model_selection: true }, allowed_models: ["existing", "other"],
+      policy: { ...policy, allow_model_selection: true },
     }])
-    assert.equal(action("Save models"), undefined)
+  })
+
+  await t.test("models searches open Providers and Escape cancels inline creation", async t => {
+    const { close } = await shell(t, { pools: [] }, { accounts: [] }, runtime)
+    for (const term of ["models", "custom model"]) {
+      await search(term)
+      assert.equal(byName("Providers").getAttribute("aria-current"), "page")
+      assert.equal(document.activeElement, byName("Models"))
+    }
+    assert.match(byName("Models").textContent, /Model selection is currently off in Access/)
+    await press(action("Add custom model"))
+    await key(byName("Model ID"), "Escape")
+    assert.equal(byName("Model ID"), null)
+    assert.equal(close.mock.callCount(), 0)
+  })
+
+  const { ProviderModelsSection } = await server.ssrLoadModule("/src/components/admin/ProviderModelsSection.tsx")
+  const modelsPath = "/api/admin/providers/codex/models"
+  const catalog = { engine: "codex", name: "Codex", revision: 7, available: false, models: [
+    { id: "gpt-new", name: "New model", fast_mode: true },
+    { id: "gpt-old", name: "Old model", legacy: true },
+    { id: "test", name: "Custom model", custom: true },
+  ] }
+  const custom = [{ id: "test", name: "Custom model" }]
+  const checked = name => byName(name).getAttribute("aria-checked") === "true"
+
+  async function modelEditor(t, ...responses) {
+    let current = catalog
+    const sent = []
+    const reload = t.mock.fn(async () => {})
+    t.mock.method(globalThis, "fetch", async (url, { method, body }) => {
+      const data = body && JSON.parse(body)
+      sent.push([method, url, data])
+      if (method === "GET") return Response.json(current)
+      const response = await responses.shift()
+      if (response instanceof Response) return response
+      if (response?.conflict) {
+        current = response.conflict
+        return Response.json({}, { status: 409 })
+      }
+      const models = [
+        ...current.models.filter(row => !row.custom),
+        ...data.custom_models.map(row => ({ ...row, name: row.name ?? row.id, custom: true })),
+      ].map(row => ({ ...row, hidden: data.hidden_models.includes(row.id) }))
+      current = { ...current, models: models.reverse(), revision: current.revision + 1 }
+      return Response.json(current)
+    })
+    const app = createRoot(container)
+    t.after(async () => { await act(async () => app.unmount()) })
+    await act(async () => app.render(createElement(ProviderModelsSection, { engine: "codex", reload, allowSelection: false })))
+    assert.deepEqual(sent, [["GET", modelsPath, undefined]])
+    return { sent, reload }
+  }
+
+  await t.test("model filters match names and IDs, bulk edits preserve other rows and stable order", async t => {
+    const { sent, reload } = await modelEditor(t)
+    const filter = byName("Filter models")
+    const order = () => [...container.querySelectorAll("[role=switch]")].map(row => row.getAttribute("aria-label"))
+    const names = ["New model", "Old model", "Custom model"]
+    assert.deepEqual(order(), names)
+    assert.match(container.textContent, /Fast.*Legacy.*Custom/)
+    await input(filter, "GPT-")
+    assert.deepEqual(order(), names.slice(0, 2))
+    await press(action("Hide matches"))
+    assert.deepEqual(sent.at(-1), ["PUT", modelsPath, {
+      revision: 7, hidden_models: ["gpt-new", "gpt-old"], custom_models: custom,
+    }])
+    assert.match(container.textContent, /3 models · 2 hidden/)
+    await input(filter, "Old model")
+    assert.deepEqual(order(), ["Old model"])
+    await press(action("Show matches"))
+    assert.deepEqual(sent.at(-1)[2].hidden_models, ["gpt-new"])
+    await input(filter, "")
+    assert.deepEqual(order(), names)
+    await press(action("Hide all"))
+    assert.deepEqual(sent.at(-1)[2].hidden_models, ["gpt-new", "gpt-old", "test"])
+    await press(action("Show all"))
+    assert.deepEqual(sent.at(-1)[2].hidden_models, [])
+    assert.equal(reload.mock.callCount(), 4)
+  })
+
+  await t.test("rapid switches are optimistic, serialize revisions and roll back only failed writes", async t => {
+    const first = Promise.withResolvers()
+    const second = Promise.withResolvers()
+    const { sent, reload } = await modelEditor(t, first.promise, second.promise)
+    await press(byName("New model"))
+    await press(byName("Old model"))
+    assert.ok(!checked("New model") && !checked("Old model"))
+    assert.equal(sent.length, 2)
+    assert.deepEqual(sent[1][2], { revision: 7, hidden_models: ["gpt-new"], custom_models: custom })
+    await act(async () => first.resolve())
+    assert.deepEqual(sent[2][2], { revision: 8, hidden_models: ["gpt-new", "gpt-old"], custom_models: custom })
+    assert.ok(!checked("New model") && !checked("Old model"))
+    await act(async () => second.resolve(Response.json({ error: { message: "Save failed" } }, { status: 500 })))
+    assert.ok(!checked("New model") && checked("Old model"))
+    assert.equal(find("[role=alert]").textContent, "Save failed")
+    assert.equal(reload.mock.callCount(), 1)
+  })
+
+  await t.test("stale revisions refetch the server catalog before another save", async t => {
+    const { sent } = await modelEditor(t, { conflict: {
+      ...catalog, revision: 15, models: [{ id: "remote", name: "Remote model" }],
+    } })
+    await press(byName("New model"))
+    assert.deepEqual(sent.at(-1), ["GET", modelsPath, undefined])
+    assert.equal(byName("New model"), null)
+    assert.ok(checked("Remote model"))
+    assert.match(find("[role=alert]").textContent, /changed elsewhere/)
+    await press(byName("Remote model"))
+    assert.deepEqual(sent.at(-1)[2], { revision: 15, hidden_models: ["remote"], custom_models: [] })
+    assert.equal(find("[role=alert]"), null)
+  })
+
+  await t.test("custom models validate IDs inline, submit on Enter and delete without metadata", async t => {
+    const { sent, reload } = await modelEditor(t)
+    await press(action("Add custom model"))
+    const id = byName("Model ID")
+    for (const invalid of ["bad id", "codex:bad", "-bad", "a".repeat(129)]) {
+      await input(id, invalid)
+      await key(id, "Enter")
+      assert.match(find("[role=alert]").textContent, /1–128 characters/)
+    }
+    await input(id, "gpt-new")
+    await press(action("Add model"))
+    assert.match(find("[role=alert]").textContent, /already exists/)
+    assert.equal(sent.length, 1)
+    await input(id, "  my-model  ")
+    await input(byName("Display name"), "  Personal  ")
+    await key(id, "Enter", { isComposing: true })
+    assert.equal(sent.length, 1)
+    await key(byName("Display name"), "Enter")
+    assert.equal(byName("Model ID"), null)
+    assert.deepEqual(sent.at(-1)[2], {
+      revision: 7, hidden_models: [], custom_models: [...custom, { id: "my-model", name: "Personal" }],
+    })
+    assert.ok(checked("Personal"))
+    await press(byName("Delete Personal"))
+    assert.equal(byName("Personal"), null)
+    assert.deepEqual(sent.at(-1)[2], { revision: 8, hidden_models: [], custom_models: custom })
+    assert.equal(reload.mock.callCount(), 2)
+    await press(action("Add custom model"))
+    await input(byName("Model ID"), "vendor/custom")
+    await key(byName("Model ID"), "Enter")
+    assert.deepEqual(sent.at(-1)[2].custom_models, [...custom, { id: "vendor/custom" }])
+  })
+
+  await t.test("Antigravity validates provider-specific custom model syntax before saving", async t => {
+    const { sent } = await shell(t, { pools: [] }, { accounts: [] }, runtime)
+    await search("gemini")
+    await press(action("Add custom model"))
+    await input(byName("Model ID"), "vendor/custom")
+    await press(action("Add model"))
+    assert.match(find("[role=alert]").textContent, /Antigravity IDs/)
+    assert.ok(sent.every(([method]) => method === "GET"))
   })
 
   await t.test("account menu probes inline and nested edit or delete can be dismissed independently", async t => {
     const account = { id: "12345678-secret", pool_id: "p", status: "healthy", priority: 0, engine_family: "claude",
       auth_kind: "oauth_subscription", metadata: { label: "Team" }, base_url: "https://example.org" }
-    const { sent, close } = await shell(t, { pools: [{ id: "p", name: "Default" }] }, { accounts: [account] }, runtime,
+    const { sent, close, reload } = await shell(t, { pools: [{ id: "p", name: "Default" }] }, { accounts: [account] }, runtime,
       { ok: true, latency_ms: 142 }, null, { pools: [] }, { accounts: [] })
     await press(byName("Providers"))
     const page = find('[data-slot="settings-page"]')
@@ -572,6 +694,7 @@ test("mounted settings", async t => {
     await menu("Delete account")
     assert.equal(sent.length, 4)
     await press(action("Delete"))
+    assert.equal(reload.mock.callCount(), 1)
     assert.match(routing(), /Connect at least one provider/)
     assert.deepEqual(sent[4], ["DELETE", "/api/admin/accounts?id=12345678-secret", undefined])
     assert.equal(byName("Account actions"), null)

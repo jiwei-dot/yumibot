@@ -33,10 +33,11 @@ const Message = memo(function Message({ turn, details }: { turn: Turn; details: 
 interface Props {
   config: Bootstrap
   id?: string
+  openProviders: (trigger: HTMLElement) => void
   onCreated: (thread: Thread) => void
 }
 
-export function ChatThread({ config, id, onCreated }: Props) {
+export function ChatThread({ config, id, onCreated, openProviders }: Props) {
   const chat = useConversation(id, onCreated)
   const viewport = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -80,7 +81,7 @@ export function ChatThread({ config, id, onCreated }: Props) {
         {away && <Button variant="outline" size="icon-sm" className="absolute -top-12 left-1/2 -translate-x-1/2 rounded-full shadow-sm"
           aria-label="Jump to latest" onClick={scrollDown}><ArrowDown /></Button>}
         {chat.offline && <p role="status" className="mb-2 text-center text-xs text-muted-foreground">Reconnecting…</p>}
-        {!chat.loading && <Composer config={config} running={!!chat.running} onUpload={chat.upload}
+        {!chat.loading && <Composer config={config} openProviders={openProviders} running={!!chat.running} onUpload={chat.upload}
           onStop={chat.stop} onSend={async input => {
             await chat.send(input)
             sticky.current = true

@@ -4,6 +4,7 @@ import { Monitor, PanelLeft } from "lucide-react"
 import { api } from "@/api/client"
 import type { Bootstrap, Thread } from "@/api/types"
 import { ChatThread } from "@/components/chat/ChatThread"
+import type { Tab } from "@/components/settings/settingsRegistry"
 import { CloudPanel } from "@/components/sandbox/CloudPanel"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
@@ -24,6 +25,7 @@ export function AppShell({ config, reload, logout }: Props) {
   const [sidebar, setSidebar] = useState(wide.matches)
   const [cloud, setCloud] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [initialSection, setInitialSection] = useState<Tab>()
   const afterSheet = useRef(false)
   const admin = config.user.role === "admin"
   const showSettings = admin && settingsOpen
@@ -87,8 +89,9 @@ export function AppShell({ config, reload, logout }: Props) {
     return () => window.removeEventListener("keydown", shortcut, true)
   }, [admin, settingsOpen, desktop, sidebar])
 
-  function openSettings() {
-    returnFocus.current = document.activeElement as HTMLElement
+  function openSettings(section?: Tab, trigger?: HTMLElement) {
+    setInitialSection(section)
+    returnFocus.current = trigger ?? document.activeElement as HTMLElement
     if (!desktop && sidebar) {
       afterSheet.current = true
       setSidebar(false)
@@ -96,13 +99,14 @@ export function AppShell({ config, reload, logout }: Props) {
   }
 
   const nav = <Sidebar user={config.user} threads={threads ?? []} current={current}
-    select={select} remove={remove} logout={logout} openSettings={openSettings} />
+    select={select} remove={remove} logout={logout} openSettings={() => openSettings()} />
   const computer = <CloudPanel initial={config.sandbox} close={() => setCloud(false)} />
 
   return (
     <>
       {showSettings && <Suspense fallback={<p role="status" className="fixed inset-0 z-50 bg-background/60 p-6 text-muted-foreground">Loading settings…</p>}>
-        <AdminSettings close={() => setSettingsOpen(false)} reload={reload} />
+        <AdminSettings initialSection={initialSection} allowSelection={config.policy.allow_model_selection}
+          close={() => setSettingsOpen(false)} reload={reload} />
       </Suspense>}
       {/* Preserve drafts, uploads and the live conversation beneath the Settings dialog. */}
       <div className="flex h-dvh overflow-hidden [--text-sm:0.8125rem]">
@@ -131,7 +135,7 @@ export function AppShell({ config, reload, logout }: Props) {
                   <Monitor /><span className="hidden sm:inline">Computer</span>
                 </Button>
               </header>
-              {threads && <ChatThread key={key} id={current} config={config} onCreated={thread => {
+              {threads && <ChatThread key={key} id={current} config={config} openProviders={trigger => openSettings("Providers", trigger)} onCreated={thread => {
                 setThreads(prev => [thread, ...(prev ?? [])])
                 setSelection(prev => prev.key === key ? { key, id: thread.id } : prev)
               }} />}

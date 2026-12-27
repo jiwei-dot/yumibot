@@ -16,7 +16,7 @@ export interface Policy {
 export interface Bootstrap {
   user: User
   policy: Policy
-  allowed_models: string[]
+  model_catalog?: ProviderCatalog[]
   sandbox: Sandbox
 }
 
@@ -68,6 +68,7 @@ export interface Turn extends ProjectedResponse {
 export interface TurnInput {
   prompt: string
   model?: string
+  effort?: string
   attachment_ids?: string[]
 }
 
@@ -83,6 +84,25 @@ export interface Pool {
 }
 
 export type Engine = "claude" | "codex" | "grok" | "antigravity"
+
+export interface ModelOption {
+  id: string
+  name: string
+  custom?: boolean
+  legacy?: boolean
+  fast_mode?: boolean
+  efforts?: string[]
+  default_effort?: string
+  hidden?: boolean
+}
+
+export interface ProviderCatalog {
+  engine: Engine
+  name: string
+  available?: boolean
+  revision?: number
+  models: ModelOption[]
+}
 
 export interface Account {
   id: string

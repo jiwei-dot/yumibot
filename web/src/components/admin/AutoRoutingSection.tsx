@@ -4,7 +4,7 @@ import type { Account } from "@/api/types"
 import { SettingsForm } from "@/components/settings/SettingsForm"
 import { SettingsGroup, SettingsSection } from "@/components/settings/SettingsLayout"
 import { ProviderOrder } from "./ProviderOrder"
-import { providerFor, providers, type Provider } from "./providers"
+import { providerFor, providers, type Provider } from "@/components/providers/providers"
 import { useSettings } from "./useSettings"
 
 export function AutoRoutingSection({ accounts }: { accounts: Account[] }) {

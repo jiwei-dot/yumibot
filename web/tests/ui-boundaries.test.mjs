@@ -11,7 +11,7 @@ const files = readdirSync(join(root, "src"), { recursive: true, withFileTypes: t
   .map(entry => relative(root, join(entry.parentPath, entry.name)).split(sep).join("/"))
   .sort()
 const components = files.filter(file => file.startsWith("src/components/"))
-const business = /^src\/components\/(settings|admin|chat|sandbox|auth|layout)(?:\/|$)/
+const business = /^src\/components\/(settings|admin|chat|providers|sandbox|auth|layout)(?:\/|$)/
 
 function checkLength(file, limit) {
   const lines = read(file).split(/\r?\n/)
@@ -50,10 +50,10 @@ test("ui-boundaries: business components stay within 250 lines", () => {
   for (const file of components.filter(file => business.test(file))) checkLength(file, 250)
 })
 
-test("ui-boundaries: settings and admin use theme tokens and shared page primitives", () => {
+test("ui-boundaries: business components use theme tokens and shared page primitives", () => {
   const pages = new Set(["PolicySwitches", "UserQuotas", "RuntimeSettings", "NetworkSettings", "UsageOverview",
-    "ProviderHub", "ProviderDetail", "AutoRoutingSection", "GeneralSettings"])
-  for (const file of components.filter(path => /^src\/components\/(settings|admin)\//.test(path))) {
+    "ProviderModelsSection", "ProviderHub", "ProviderDetail", "AutoRoutingSection", "GeneralSettings"])
+  for (const file of components.filter(path => /^src\/components\/(settings|admin|chat|providers)\//.test(path))) {
     const source = read(file)
     assert.doesNotMatch(source, /#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})\b|oklch\s*\(/i, file)
     const name = file.split("/").at(-1).replace(/\.tsx$/, "")
@@ -69,5 +69,11 @@ test("ui-boundaries: settings and admin use theme tokens and shared page primiti
 test("ui-boundaries: primary provider rows hide internal identifiers and routing priority", () => {
   for (const file of components.filter(path => /\/admin\/(?:Provider|AccountRow)/.test(path))) {
     assert.doesNotMatch(read(file), /account\s*\.\s*id\s*\.\s*slice|Priority\s/, file)
+  }
+})
+
+test("ui-boundaries: shared providers and chat never depend on admin", () => {
+  for (const file of components.filter(path => /^src\/components\/(chat|providers)\//.test(path))) {
+    assert.doesNotMatch(read(file), /["'][^"']*\/admin\//, file)
   }
 })

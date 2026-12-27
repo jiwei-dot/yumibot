@@ -1,3 +1,5 @@
+import type { Tab } from "@/components/settings/settingsRegistry"
+import type { ModelSettings } from "./ProviderModelsSection"
 import { GeneralSettings } from "@/components/settings/GeneralSettings"
 import { SettingsShell } from "@/components/settings/SettingsShell"
 import { NetworkSettings } from "./NetworkSettings"
@@ -7,12 +9,17 @@ import { RuntimeSettings } from "./RuntimeSettings"
 import { UsageOverview } from "./UsageOverview"
 import { UserQuotas } from "./UserQuotas"
 
-export default function AdminSettings({ close, reload }: { close: () => void; reload: () => Promise<void> }) {
+interface Props extends ModelSettings {
+  close: () => void
+  initialSection?: Tab
+}
+
+export default function AdminSettings({ close, reload, allowSelection, initialSection }: Props) {
   return (
-    <SettingsShell close={close}>{tab => {
+    <SettingsShell close={close} initialSection={initialSection}>{tab => {
       switch (tab) {
         case "General": return <GeneralSettings />
-        case "Providers": return <ProviderHub />
+        case "Providers": return <ProviderHub allowSelection={allowSelection} reload={reload} />
         case "Access": return <PolicySwitches reload={reload} />
         case "Users & quotas": return <UserQuotas />
         case "Usage": return <UsageOverview />

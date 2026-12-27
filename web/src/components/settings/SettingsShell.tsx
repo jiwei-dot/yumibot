@@ -5,8 +5,14 @@ import { SearchDestination, SettingsPage } from "./SettingsLayout"
 import { SettingsNavigation } from "./SettingsNavigation"
 import type { Destination, Tab } from "./settingsRegistry"
 
-export function SettingsShell({ close, children }: { close: () => void; children: (tab: Tab) => ReactNode }) {
-  const [destination, setDestination] = useState<Destination>({ tab: "General" })
+interface Props {
+  close: () => void
+  children: (tab: Tab) => ReactNode
+  initialSection?: Tab
+}
+
+export function SettingsShell({ close, children, initialSection = "General" }: Props) {
+  const [destination, setDestination] = useState<Destination>({ tab: initialSection })
   const [query, setQuery] = useState("")
   const search = useRef<HTMLInputElement>(null)
   const pane = useRef<HTMLDivElement>(null)
@@ -28,6 +34,10 @@ export function SettingsShell({ close, children }: { close: () => void; children
         onOpenAutoFocus={e => { e.preventDefault(); pane.current?.focus() }}
         onCloseAutoFocus={e => e.preventDefault()}
         onEscapeKeyDown={e => {
+          if (e.target instanceof HTMLElement && e.target.closest("[data-escape-cancel]")) {
+            e.preventDefault()
+            return
+          }
           if (e.isComposing || query) {
             e.preventDefault()
             if (e.isComposing) return

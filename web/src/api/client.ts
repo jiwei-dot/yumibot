@@ -1,5 +1,5 @@
 import type {
-  Account, AccountTest, Attachment, Bootstrap, ConnectedAccount, Directory, NetworkSettings,
+  Account, AccountTest, Attachment, Bootstrap, ConnectedAccount, Directory, Engine, NetworkSettings, ProviderCatalog,
   OAuthComplete, OAuthStartResult, OAuthStart, Pool, Quota, RuntimeSettings, Sandbox, Thread, Turn, TurnInput, Usage, User,
 } from "./types"
 
@@ -8,6 +8,14 @@ const oauthDiagnostics = new Set([
   "antigravity_unavailable", "flow_not_found", "flow_expired", "callback_invalid", "callback_mismatch", "oauth_denied",
   "network_unreachable", "missing_client_secret", "invalid_grant", "invalid_client", "provider_rejected", "upstream_blocked", "rate_limited",
 ])
+
+export class RequestError extends Error {
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
 
 async function request<T = void>(path: string, method = "GET", data?: unknown, signal?: AbortSignal): Promise<T> {
   const multipart = data instanceof FormData
@@ -30,7 +38,7 @@ async function request<T = void>(path: string, method = "GET", data?: unknown, s
         message = signIn ? error.message.replaceAll("System & Network", "Settings → Network") : error.message
       }
     } catch { /* Never expose raw server errors. */ }
-    throw new Error(message)
+    throw new RequestError(message, res.status)
   }
   if (!payload) return undefined as T
   try {
@@ -68,7 +76,7 @@ export const api = {
   download: (path: string) => "/api/sandbox/download?path=" + encode(path),
 }
 
-type Settings = Pick<Bootstrap, "policy" | "allowed_models">
+type Settings = Pick<Bootstrap, "policy">
 type Credential = { api_key: string } | { access_token: string; refresh_token?: string }
 
 export function oauthCompletion(flow: OAuthStartResult, input: string): OAuthComplete {
@@ -81,7 +89,14 @@ export function oauthCompletion(flow: OAuthStartResult, input: string): OAuthCom
 
 export const admin = {
   policy: () => request<Settings>("/admin/policy"),
-  savePolicy: (data: Settings) => request("/admin/policy", "PUT", data),
+  savePolicy: ({ policy }: Settings) => request("/admin/policy", "PUT", { policy }),
+  providerModels: (engine: Engine) => request<ProviderCatalog>(`/admin/providers/${engine}/models`),
+  saveProviderModels: ({ engine, revision, models }: ProviderCatalog) =>
+    request<ProviderCatalog>(`/admin/providers/${engine}/models`, "PUT", {
+      revision: revision ?? 0,
+      hidden_models: models.filter(model => model.hidden).map(model => model.id),
+      custom_models: models.filter(model => model.custom).map(({ id, name }) => ({ id, name: name === id ? undefined : name })),
+    }),
   users: () => request<{ users: User[] }>("/admin/users"),
   quota: (id: string, data: Quota) => request("/admin/quotas/" + encode(id), "PUT", data),
   resetQuota: (id: string) => request("/admin/quotas/" + encode(id), "DELETE"),

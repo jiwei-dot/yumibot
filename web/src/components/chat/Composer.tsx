@@ -2,11 +2,13 @@ import { useRef, useState } from "react"
 import { ArrowUp, LoaderCircle, Paperclip, Square, X } from "lucide-react"
 import type { Attachment, Bootstrap, TurnInput } from "@/api/types"
 import { Button } from "@/components/ui/button"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { cn, reportError } from "@/lib/utils"
+import { ComposerModelPicker } from "./ComposerModelPicker"
+import { useModelSelection } from "./useModelSelection"
 
 interface Props {
+  openProviders: (trigger: HTMLElement) => void
   config: Bootstrap
   running: boolean
   onUpload: (file: File) => Promise<Attachment>
@@ -14,16 +16,14 @@ interface Props {
   onStop: () => Promise<void>
 }
 
-export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
+export function Composer({ config, running, onUpload, onSend, onStop, openProviders }: Props) {
   const [prompt, setPrompt] = useState("")
-  const [model, setModel] = useState("")
+  const selection = useModelSelection(config)
   const [files, setFiles] = useState<Attachment[]>([])
   const [uploading, setUploading] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
-  const models = config.policy.allow_model_selection ? config.allowed_models ?? [] : []
-  const selected = models.includes(model) ? model : ""
   const canSend = !busy && !running && !uploading && !!prompt.trim()
 
   function attach(list: FileList) {
@@ -40,8 +40,9 @@ export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
     try {
       await onSend({
         prompt: prompt.trim(),
-        model: selected || undefined,
-        attachment_ids: files.length ? files.map(f => f.attachment_id) : undefined,
+        ...(selection.selected && { model: selection.selected.key }),
+        ...(selection.effort && { effort: selection.effort }),
+        ...(files.length && { attachment_ids: files.map(f => f.attachment_id) }),
       })
       setPrompt("")
       setFiles([])
@@ -87,18 +88,8 @@ export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
         }} />
         <Button type="button" variant="ghost" size="icon-sm" className="rounded-full text-muted-foreground"
           aria-label="Attach files" title="Attach files" disabled={busy} onClick={() => picker.current?.click()}><Paperclip /></Button>
-        {models.length > 0 && (
-          <Select value={selected ? `model:${selected}` : "auto"}
-            onValueChange={value => setModel(value === "auto" ? "" : value.slice("model:".length))}>
-            <SelectTrigger size="sm" aria-label="Model" className="max-w-[60%] border-0 text-muted-foreground shadow-none">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="auto">Auto</SelectItem>
-              {models.map(name => <SelectItem key={name} value={`model:${name}`}>{name}</SelectItem>)}
-            </SelectContent>
-          </Select>
-        )}
+        {config.policy.allow_model_selection && <ComposerModelPicker selection={selection}
+          openProviders={config.user.role === "admin" ? openProviders : undefined} />}
         {running ? (
           <Button type="button" size="icon-sm" aria-label="Stop" disabled={busy} className="ml-auto rounded-full"
             onClick={() => {

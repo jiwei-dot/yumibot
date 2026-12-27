@@ -3,7 +3,7 @@ import { RefreshCw } from "lucide-react"
 import { admin } from "@/api/client"
 import { Button } from "@/components/ui/button"
 import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
-import { providerFor } from "./providers"
+import { providerFor } from "@/components/providers/providers"
 import { useSettings } from "./useSettings"
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 })

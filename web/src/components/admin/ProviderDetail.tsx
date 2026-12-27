@@ -9,9 +9,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { reportError } from "@/lib/utils"
 import { AccountForm } from "./AccountForm"
-import type { ConnectionProps } from "./providers"
+import type { ConnectionProps } from "@/components/providers/providers"
+import { ProviderModelsSection, type ModelSettings } from "./ProviderModelsSection"
 import { ProviderAuthCard } from "./ProviderAuthCard"
-import { providerIcons } from "./ProviderIcons"
+import { providerIcons } from "@/components/providers/ProviderIcons"
 
 function AccountRow({ account, refresh, ...connection }: ConnectionProps & { account: Account; refresh: () => void }) {
   const [result, setResult] = useState<AccountTest>()
@@ -93,12 +94,12 @@ function AccountRow({ account, refresh, ...connection }: ConnectionProps & { acc
   )
 }
 
-interface Props extends Omit<ConnectionProps, "saved"> {
+interface Props extends Omit<ConnectionProps, "saved">, ModelSettings {
   accounts: Account[]
   refresh: () => void
 }
 
-export function ProviderDetail({ provider, accounts, pools, ensurePool, refresh }: Props) {
+export function ProviderDetail({ provider, accounts, pools, ensurePool, refresh, allowSelection, reload }: Props) {
   const [session, setSession] = useState(0)
   const Icon = providerIcons[provider.engine]
   const rows = accounts.filter(account => account.engine_family === provider.engine)
@@ -123,6 +124,7 @@ export function ProviderDetail({ provider, accounts, pools, ensurePool, refresh 
           <AccountRow key={account.id} account={account} {...connection} refresh={refresh} saved={() => saved(false)} />
         )) : <p className="px-3 py-3 text-xs leading-[18px] text-muted-foreground sm:px-4">No accounts connected yet.</p>}
       </SettingsGroup>
+      <ProviderModelsSection engine={provider.engine} allowSelection={allowSelection} reload={reload} />
     </div>
   )
 }

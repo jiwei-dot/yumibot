@@ -2,13 +2,14 @@ import { useContext, useEffect, useRef, useState } from "react"
 import { admin } from "@/api/client"
 import type { Account, Pool } from "@/api/types"
 import { Button } from "@/components/ui/button"
-import { cn } from "@/lib/utils"
+import { cn, reportError } from "@/lib/utils"
 import { SearchDestination, SettingsGroup, SettingsSection, useSearchTarget } from "@/components/settings/SettingsLayout"
 import { AccountPools } from "./AccountPools"
 import { AutoRoutingSection } from "./AutoRoutingSection"
+import type { ModelSettings } from "./ProviderModelsSection"
 import { ProviderDetail } from "./ProviderDetail"
-import { providerIcons } from "./ProviderIcons"
-import { providerFor, providers, type Provider } from "./providers"
+import { providerIcons } from "@/components/providers/ProviderIcons"
+import { providerFor, providers, type Provider } from "@/components/providers/providers"
 import { useSettings } from "./useSettings"
 
 async function inventory() {
@@ -50,7 +51,7 @@ function ProviderButton({ provider, accounts, active, select }: {
   )
 }
 
-export function ProviderHub() {
+export function ProviderHub({ allowSelection, reload }: ModelSettings) {
   const { data, setData, refresh, fallback } = useSettings(inventory)
   const [selected, setSelected] = useState(providers[0])
   const destination = useContext(SearchDestination)
@@ -86,7 +87,11 @@ export function ProviderHub() {
               {providers.map(provider => <ProviderButton key={provider.engine} provider={provider} accounts={data.accounts}
                 active={selected === provider} select={() => setSelected(provider)} />)}
             </nav>
-            <ProviderDetail key={selected.engine} provider={selected} {...data} ensurePool={ensurePool} refresh={refresh} />
+            <ProviderDetail key={selected.engine} provider={selected} {...data} ensurePool={ensurePool}
+              allowSelection={allowSelection} reload={reload} refresh={() => {
+                refresh()
+                void reload().catch(reportError)
+              }} />
           </div>
         </SettingsGroup>
       </SettingsSection>
