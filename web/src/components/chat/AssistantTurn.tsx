@@ -1,6 +1,11 @@
 import { lazy, memo, Suspense } from "react"
 import { localTime } from "@/lib/usage"
 import type { ProjectedError, Turn } from "@/api/types"
+import { Badge } from "@/components/ui/badge"
+import type { CrossCheckProps } from "./CrossCheckMenu"
+import { Deliverables } from "./Deliverables"
+import { HandoffCard } from "./HandoffCard"
+import { UserMessage } from "./UserMessage"
 import { AgentTrace } from "./AgentTrace"
 import { deriveTurnView } from "./deriveTurnView"
 import { FileCards } from "./FileCards"
@@ -34,9 +39,9 @@ function TurnError({ error }: { error?: ProjectedError }) {
   )
 }
 
-interface Props {
+interface Props extends CrossCheckProps {
   threadId?: string
-  turn: Turn
+  resumed?: boolean
   details: boolean
   subagents?: Turn[]
   onSelectSubagent: (turnId: string) => void
@@ -44,22 +49,28 @@ interface Props {
 }
 
 export const AssistantTurn = memo(function AssistantTurn({
-  threadId, turn, details, subagents, onSelectSubagent, inspecting,
+  threadId, turn, details, subagents, onSelectSubagent, inspecting, resumed, disabled, onSend, providers,
 }: Props) {
   const view = deriveTurnView(turn, details, subagents)
   const { answer, files, error, live } = view
   return (
     <article className="group space-y-3">
-      {turn.prompt && <p className="mb-4 ml-auto max-h-72 w-fit max-w-[85%] overflow-y-auto rounded-xl bg-muted px-3.5 py-2.5 text-[13px] whitespace-pre-wrap wrap-anywhere">{turn.prompt}</p>}
+      <UserMessage turn={turn} threadId={threadId} />
+      {turn.review_of_turn_id && <Badge variant="secondary">Cross-check</Badge>}
       <AgentTrace view={view} details={details} events={turn.events}
         onSelectSubagent={onSelectSubagent} inspecting={inspecting} />
       {answer && <Suspense fallback={<p className="whitespace-pre-wrap wrap-anywhere">{answer}</p>}>
         <MarkdownAnswer text={answer} live={live} />
       </Suspense>}
+      {!!view.deliverables.length && <Deliverables files={view.deliverables} />}
+      {turn.status === "waiting_for_user" && view.handoff && (
+        <HandoffCard turnId={turn.turn_id} handoff={view.handoff} resumed={resumed} disabled={disabled} onSend={onSend} />
+      )}
       {!!files.length && <FileCards threadId={threadId} files={files} />}
       {turn.status === "canceled" ? <p className="text-sm text-muted-foreground">Stopped</p> :
         (error || turn.status === "failed") && <TurnError error={error} />}
-      {!live && answer && <MessageActions answer={answer} timestamp={view.finishedAt ?? view.startedAt}
+      {!live && (answer || turn.status === "succeeded") && <MessageActions
+        turn={turn} providers={providers} disabled={disabled} onSend={onSend} answer={answer} timestamp={view.finishedAt ?? view.startedAt}
         engine={details ? turn.engine : undefined} model={details ? turn.model : undefined} />}
     </article>
   )
