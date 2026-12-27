@@ -21,29 +21,51 @@ services:
     network_mode: none
     entrypoint: ["/bin/true"]
 
-  gatewayd:
-    <<: *service
+  acp-worker:
     build:
       context: .
+      dockerfile: docker/Dockerfile.acp-worker
+    image: ${GATEWAY_ACP_WORKER_IMAGE:-yumibot-acp-worker:latest}
+    pull_policy: build
+    network_mode: none
+    entrypoint: ["/bin/true"]
+
+  gatewayd:
+    <<: *service
+    depends_on:
+      acp-worker:
+        condition: service_completed_successfully
+    group_add: ["${DOCKER_GID:?set the numeric group of /var/run/docker.sock}"]
+    build:
+      context: .
+      additional_contexts:
+        acpimage: service:acp-worker
       dockerfile_inline: |
+        FROM docker:29-cli AS dockercli
         FROM golang:1.27-bookworm AS build
         WORKDIR /src
         COPY go.mod go.sum ./
         RUN go mod download
         COPY internal/contract/ internal/contract/
         COPY internal/gateway/ internal/gateway/
+        COPY internal/modelcatalog/ internal/modelcatalog/
         COPY cmd/gatewayd/ cmd/gatewayd/
         RUN CGO_ENABLED=0 go build -trimpath -o /gatewayd ./cmd/gatewayd
 
-        FROM alpine:3.23
-        RUN apk add --no-cache ca-certificates && mkdir /db && chown 1001:1001 /db
+        FROM acpimage
+        USER root
+        RUN mkdir /db && chown 1001:1001 /db
+        COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/
         COPY --from=build /gatewayd /usr/local/bin/
         USER 1001:1001
         ENTRYPOINT ["gatewayd"]
     environment:
       GATEWAY_MASTER_KEY: ${GATEWAY_MASTER_KEY:?set a base64-encoded 32-byte key}
       GATEWAY_CONTROL_SECRET: ${GATEWAY_CONTROL_SECRET:?set an independent secret of at least 32 bytes}
+      HOME: /tmp
       GATEWAY_DB: /db/gateway.db
+      GATEWAY_ACP_WORKER_IMAGE: "${GATEWAY_ACP_WORKER_IMAGE-yumibot-acp-worker:latest}"
+      GATEWAY_ACP_SLOT_VOLUME: "${COMPOSE_PROJECT_NAME}_gateway-db"
       GATEWAY_GEMINI_CLIENT_ID: "${GATEWAY_GEMINI_CLIENT_ID:-}"
       GATEWAY_GEMINI_CLIENT_SECRET: "${GATEWAY_GEMINI_CLIENT_SECRET:-}"
       GATEWAY_CODEX_CLIENT_ID: "${GATEWAY_CODEX_CLIENT_ID:-}"
@@ -55,7 +77,10 @@ services:
       GATEWAY_GEMINI_PROJECT_ID: "${GATEWAY_GEMINI_PROJECT_ID:-}"
       GATEWAY_CONTROL_ADDR: 127.0.0.1:9091
       GATEWAY_PROXY_ADDR: 0.0.0.0:9090
+    tmpfs:
+      - /tmp
     volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
       - gateway-db:/db
     networks: [gateway]
     ports:

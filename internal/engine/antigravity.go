@@ -2,84 +2,79 @@ package engine
 
 import (
 	"encoding/json"
+	"io"
 	"iter"
 	"strings"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
 )
 
-// Antigravity uses the Node runtime already present in the image. The script is
-// constant. The prompt arrives on stdin and the lease stays out of argv.
 type Antigravity struct{}
 
 func (Antigravity) Kind() contract.EngineKind { return contract.EngineAntigravity }
 
-const geminiRequest = `
+// The prompt travels on stdin. Neither the lease nor user input enters argv.
+const antigravityRequest = `
 import { readFileSync } from "node:fs";
-const { GEMINI_BASE_URL, GEMINI_MODEL, GEMINI_API_KEY } = process.env;
-const url = GEMINI_BASE_URL + "/v1beta/models/" + encodeURIComponent(GEMINI_MODEL) + ":streamGenerateContent?alt=sse";
-const response = await fetch(url, {
+import { pipeline } from "node:stream/promises";
+const { GATEWAY_URL, ANTIGRAVITY_MODEL: model, ANTIGRAVITY_EFFORT: effort, ANTIGRAVITY_LEASE } = process.env;
+const response = await fetch(GATEWAY_URL + "/antigravity/v1/turns", {
   method: "POST", redirect: "error",
-  headers: {"Content-Type":"application/json", "Accept":"text/event-stream", "X-Goog-Api-Key":GEMINI_API_KEY},
-  body: JSON.stringify({contents:[{role:"user",parts:[{text:readFileSync(0,"utf8")}]}]})
+  headers: {"Content-Type":"application/json", "Accept":"text/event-stream", Authorization:"Bearer " + ANTIGRAVITY_LEASE},
+  body: JSON.stringify({model, effort, prompt:readFileSync(0,"utf8")})
 });
 if (!response.ok) process.exit(1);
-for await (const chunk of response.body) process.stdout.write(chunk);
+await pipeline(response.body, process.stdout);
 `
 
 func (Antigravity) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
-	spec, err := runSpec(in, "node", "--input-type=module", "-e", geminiRequest)
+	spec, err := runSpec(in, "node", "--input-type=module", "-e", antigravityRequest)
 	if err != nil {
 		return spec, err
 	}
 	spec.Stdin = in.Prompt
-	spec.Env["GEMINI_BASE_URL"] = strings.TrimRight(in.GatewayURL, "/") + "/gemini"
-	spec.Env["GEMINI_API_KEY"] = in.Lease.Token
-	spec.Env["GEMINI_MODEL"] = first(in.Turn.Model, "gemini-2.5-flash")
+	spec.Env["GATEWAY_URL"] = strings.TrimRight(in.GatewayURL, "/")
+	spec.Env["ANTIGRAVITY_LEASE"] = in.Lease.Token
+	spec.Env["ANTIGRAVITY_MODEL"] = in.Turn.Model
+	spec.Env["ANTIGRAVITY_EFFORT"] = in.Turn.Effort
 	return spec, nil
 }
 
 func (Antigravity) ParseStream(id string, chunks iter.Seq2[contract.RunChunk, error]) iter.Seq2[contract.TurnEvent, error] {
-	return parseLines(id, chunks, geminiJSON)
-}
-
-func geminiJSON(s *stream, line []byte) error {
-	data := string(line)
-	if strings.HasPrefix(data, ":") || strings.HasPrefix(data, "event:") {
-		return nil
-	}
-	data = strings.TrimSpace(strings.TrimPrefix(data, "data:"))
-	if data == "[DONE]" {
-		return nil
-	}
-	var msg struct {
-		Error          json.RawMessage
-		PromptFeedback struct{ BlockReason string }
-		Candidates     []struct {
-			Content struct {
-				Parts []struct {
-					Text    string
-					Thought bool
-				}
+	return func(yield func(contract.TurnEvent, error) bool) {
+		terminal := false
+		decode := func(s *stream, line []byte) error {
+			data := string(line)
+			if strings.HasPrefix(data, ":") || strings.HasPrefix(data, "event:") {
+				return nil
 			}
-			FinishReason string
+			var e struct{ Type, Text string }
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(data, "data:")), &e); err != nil {
+				return err
+			}
+			switch e.Type {
+			case "summary":
+				s.detail(contract.WorkDetail{Kind: "reasoning", Phase: "succeeded"}, e.Text)
+			case "answer":
+				s.send(contract.EventAnswer, e.Text)
+			case "error":
+				terminal = true
+				s.fail()
+			case "done":
+				terminal = true
+				s.done = true
+			default:
+				return io.ErrUnexpectedEOF
+			}
+			return nil
 		}
-	}
-	if err := json.Unmarshal([]byte(data), &msg); err != nil {
-		return err
-	}
-	if msg.Error != nil || msg.PromptFeedback.BlockReason != "" {
-		s.fail()
-	} else if len(msg.Candidates) > 0 {
-		c := msg.Candidates[0]
-		for _, p := range c.Content.Parts {
-			if !p.Thought {
-				s.send(contract.EventAnswer, p.Text)
+		for e, err := range parseLines(id, chunks, decode) {
+			if !yield(e, err) || err != nil {
+				return
 			}
 		}
-		if c.FinishReason != "" && c.FinishReason != "STOP" && c.FinishReason != "MAX_TOKENS" {
-			s.fail()
+		if !terminal {
+			yield(contract.TurnEvent{TurnID: id}, io.ErrUnexpectedEOF)
 		}
 	}
-	return nil
 }

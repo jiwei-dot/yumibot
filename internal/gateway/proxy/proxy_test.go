@@ -11,6 +11,8 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/acp"
 	"github.com/jiwei/agent-sandbox/internal/gateway/ledger"
 	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
 	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
@@ -463,4 +466,218 @@ func TestAvailability(t *testing.T) {
 	check(`{"engines":["claude"]}`)
 	add(t, s, "key", contract.EngineAntigravity, contract.AuthAPIKey, 10)
 	check(`{"engines":["antigravity","claude"]}`)
+}
+
+const turnsPath = "/antigravity/v1/turns"
+const slotID = "297bfc73-9f6f-4b15-a1ad-68320e80e517"
+
+func addWorker(t *testing.T, s *Server, script string) string {
+	t.Helper()
+	a := store.Account{ID: slotID, PoolID: "p", Engine: contract.EngineAntigravity, Auth: contract.AuthOAuthSubscription, BaseURL: oauth.CodeAssistURL}
+	if err := s.db.PutAccount(a, &store.Credential{AntigravitySlot: slotID}); err != nil {
+		t.Fatal(err)
+	}
+	dir := s.slotDir(a)
+	if err := os.MkdirAll(filepath.Join(dir, "initialized"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.SetACPWorker(&acp.Runner{Command: func(path string) *exec.Cmd {
+		if path != dir {
+			t.Error("wrong account")
+		}
+		cmd := exec.Command("sh", "-c", `set -e
+read -r init
+echo '{"id":1,"result":{"protocolVersion":1}}'
+read -r session
+echo '{"id":2,"result":{"sessionId":"s"}}'
+read -r request
+case "$request" in *set_config_option*)
+ echo '{"id":3,"result":{"configOptions":[]}}'
+ read -r request;;
+esac
+`+script)
+		cmd.Dir = dir
+		return cmd
+	}})
+	return dir
+}
+
+func geminiAccount(t *testing.T, s *Server) {
+	t.Helper()
+	a := store.Account{ID: "gemini-fallback", PoolID: "p", Engine: contract.EngineAntigravity, Auth: contract.AuthAPIKey, BaseURL: "https://generativelanguage.googleapis.com", Metadata: store.Metadata{ReserveMicros: 100, InputMicrosPerMillion: 1000000, OutputMicrosPerMillion: 2000000}}
+	if err := s.db.PutAccount(a, &store.Credential{APIKey: "private-key"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerTurn(t *testing.T) {
+	s, token := testServer(t)
+	h := s.Control("admin")
+	dir := addWorker(t, s, fmt.Sprintf(`
+echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"checking %s"}}}}'
+echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer %s"}}}}'
+echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}'
+echo '{"id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":6,"thoughtTokens":7}}}'
+`, slotID, token[:16], token[16:]))
+	available := func(want bool) {
+		t.Helper()
+		w := send(h, "GET", "/control/availability", "admin", "")
+		if w.Code != 200 || strings.Contains(w.Body.String(), "antigravity") != want {
+			t.Fatal(w.Body.String())
+		}
+	}
+	available(true)
+	worker := s.worker
+	s.SetACPWorker(nil)
+	available(false)
+	s.SetACPWorker(worker)
+	if w := send(s, "POST", "/gemini/v1beta/models/gemini-pro:generateContent", token, "{}"); w.Code != 503 {
+		t.Fatal("raw route selected ACP")
+	}
+	geminiAccount(t, s)
+	s.client.Transport = transport(func(*http.Request) (*http.Response, error) { t.Fatal("unexpected fallback"); return nil, nil })
+	w := send(s, "POST", turnsPath, token, `{"model":"gemini-4-neon","effort":"high","prompt":"hello"}`)
+	if w.Code != 200 || !w.Flushed || w.Header().Get("Content-Type") != "text/event-stream" || w.Body.String() != `data: {"type":"summary","text":"checking [redacted]"}
+
+data: {"type":"answer","text":"answer "}
+
+data: {"type":"answer","text":"[redacted]"}
+
+data: {"type":"done"}
+
+` {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	usage, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
+	if err != nil || len(usage.Attempts) != 1 || usage.InputTokens != 5 || usage.OutputTokens != 13 || usage.Attempts[0].Status != "succeeded" {
+		t.Fatal(err, usage)
+	}
+	if err := os.Remove(filepath.Join(dir, "initialized")); err != nil {
+		t.Fatal(err)
+	}
+	available(true)
+	if err := s.db.MarkUnhealthy("gemini-fallback"); err != nil {
+		t.Fatal(err)
+	}
+	available(false)
+}
+
+func TestTurnsStrictAndLeaseBound(t *testing.T) {
+	s, token := testServer(t)
+	geminiAccount(t, s)
+	if w := send(s, "POST", turnsPath, "wrong", `{"prompt":"ok"}`); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	for _, body := range []string{`{"prompt":"a","prompt":"b"}`, `{"prompt":"ok","model":null}`, `{"prompt":"ok","account_id":"other"}`, `{"prompt":"ok","slot":"/db"}`, `{"prompt":"ok","args":["--login"]}`, `{"prompt":"ok","url":"http://localhost"}`, `{"model":"../admin","prompt":"ok"}`, `{"prompt":"ok"}{}`, `{"prompt":" "}`, `{"prompt":"ok","effort":"--flag"}`} {
+		if w := send(s, "POST", turnsPath, token, body); w.Code != 400 {
+			t.Fatal(w.Code, body)
+		}
+	}
+	if w := send(s, "POST", turnsPath, token, strings.Repeat("x", 4<<20+1)); w.Code != 413 {
+		t.Fatal(w.Code)
+	}
+	if w := send(s, "POST", turnsPath, token, `{"model":"claude-foo","prompt":"a"}`); w.Code != 503 {
+		t.Fatal(w.Code)
+	}
+	if err := s.db.SyncUserQuota("u", contract.UserQuota{}); err != nil {
+		t.Fatal(err)
+	}
+	if w := send(s, "POST", turnsPath, token, `{"prompt":"hello"}`); w.Code != 429 {
+		t.Fatal(w.Code)
+	}
+	if _, err := s.ledger.VerifyLease(token, contract.ScopeGatewayProxy); err == nil {
+		t.Fatal("quota did not revoke lease")
+	}
+}
+
+func TestTurnsFallback(t *testing.T) {
+	for _, mode := range []string{"only-key", "quota", "partial", "tool"} {
+		t.Run(mode, func(t *testing.T) {
+			s, token := testServer(t)
+			geminiAccount(t, s)
+			if mode != "only-key" {
+				script := `echo '{"id":4,"error":{"message":"RESOURCE_EXHAUSTED private"}}'`
+				if mode == "partial" {
+					script = `echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}'
+` + script
+				}
+				if mode == "tool" {
+					script = `echo '{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","title":"private"}}}'
+read -r cancel`
+				}
+				addWorker(t, s, script)
+			}
+			calls := 0
+			s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				body, _ := io.ReadAll(r.Body)
+				if r.URL.String() != "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse" || r.Header.Get("X-Goog-Api-Key") != "private-key" || r.Header.Get("Authorization") != "" || !bytes.Contains(body, []byte(`"thinkingLevel":"HIGH"`)) || !bytes.Contains(body, []byte(`"text":"hello"`)) {
+					t.Fatal(r.URL, string(body))
+				}
+				return response(200, `data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"checking"},{"text":"private-key"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"thoughtsTokenCount":1}}
+
+`), nil
+			})
+			w := send(s, "POST", turnsPath, token, `{"model":"gemini-3-pro","prompt":"hello","effort":"high"}`)
+			out := w.Body.String()
+			if w.Code != 200 || strings.Contains(out, "private") {
+				t.Fatal(w.Code, out)
+			}
+			if mode == "partial" || mode == "tool" {
+				if calls != 0 || !strings.Contains(out, `"type":"error"`) || strings.Contains(out, `"done"`) {
+					t.Fatal(calls, out)
+				}
+				return
+			}
+			if calls != 1 || !strings.Contains(out, `"type":"summary"`) || !strings.Contains(out, `"type":"answer","text":"[redacted]"`) || !strings.Contains(out, `"type":"done"`) {
+				t.Fatal(calls, out)
+			}
+			got, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
+			want := 1
+			if mode == "quota" {
+				want = 2
+			}
+			if err != nil || len(got.Attempts) != want || got.InputTokens != 4 || got.OutputTokens != 3 || got.Attempts[want-1].CostMicros != 10 {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
+func TestWorkerLeaseRevocation(t *testing.T) {
+	s, token := testServer(t)
+	dir := addWorker(t, s, `echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"started"}}}}'
+read -r cancel
+echo "$cancel" >canceled`)
+	server := httptest.NewServer(s)
+	defer server.Close()
+	req, _ := http.NewRequest("POST", server.URL+turnsPath, strings.NewReader(`{"prompt":"go"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	client := http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	s.ledger.RevokeTree("root")
+	body, err := io.ReadAll(resp.Body)
+	canceled, _ := os.ReadFile(filepath.Join(dir, "canceled"))
+	if err != nil || !bytes.Contains(canceled, []byte("session/cancel")) || !bytes.Contains(body, []byte(`"type":"error"`)) {
+		t.Fatal(string(body), string(canceled), err)
+	}
+	got, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
+	if err != nil || len(got.Attempts) != 1 || got.Attempts[0].Status != "canceled" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestGeminiRejectionReleasesReservation(t *testing.T) {
+	s, token := testServer(t)
+	geminiAccount(t, s)
+	s.client.Transport = transport(func(*http.Request) (*http.Response, error) { return response(400, "private-key"), nil })
+	w := send(s, "POST", turnsPath, token, `{"prompt":"hello"}`)
+	got, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
+	if err != nil || len(got.Attempts) != 1 || got.Attempts[0].CostMicros != 0 || !strings.Contains(w.Body.String(), `"type":"error"`) || strings.Contains(w.Body.String(), "private-key") {
+		t.Fatal(got, err, w.Body.String())
+	}
 }

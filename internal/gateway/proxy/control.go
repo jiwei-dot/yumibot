@@ -161,7 +161,7 @@ func (s *Server) admin(mux *http.ServeMux) {
 	models := &modelCache{server: s}
 	mux.HandleFunc("GET /control/models/{engine}", models.serve)
 	mux.HandleFunc("GET /control/availability", func(w http.ResponseWriter, r *http.Request) {
-		engines, err := s.pool.AvailableEngines()
+		engines, err := s.pool.AvailableEngines(s.workerReady)
 		result := map[string]any{"engines": engines}
 		if r.Header.Get("X-Include-Cached-Models") == "1" {
 			result["cached_models"] = models.snapshot(engines)

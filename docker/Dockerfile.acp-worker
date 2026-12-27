@@ -1,0 +1,16 @@
+FROM golang:1.27-bookworm AS bridge
+COPY internal/gateway/acp/bridge/main.go /src/main.go
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bridge /src/main.go
+
+FROM debian:bookworm-slim
+# SHA-512 from Google's linux_amd64.json manifest for 1.6.4.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 3 https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz -o /tmp/cli.tar.gz \
+    && echo "ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272  /tmp/cli.tar.gz" | sha512sum -c - \
+    && tar -xzf /tmp/cli.tar.gz -C /usr/local/bin --no-same-owner antigravity \
+    && chmod 0755 /usr/local/bin/antigravity && rm /tmp/cli.tar.gz \
+    && groupadd -g 1000 worker && useradd -u 1000 -g 1000 -M -d /slot -s /usr/sbin/nologin worker
+COPY --from=bridge /bridge /usr/local/bin/acp-bridge
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/antigravity"]

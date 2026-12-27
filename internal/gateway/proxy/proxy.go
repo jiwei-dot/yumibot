@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/acp"
 	"github.com/jiwei/agent-sandbox/internal/gateway/ledger"
 	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
 	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
@@ -38,6 +39,7 @@ type Server struct {
 	client    *http.Client
 	networkMu sync.Mutex
 	flows     *oauth.FlowManager
+	worker    *acp.Runner
 }
 
 func New(db *store.Store, l *ledger.Ledger, p *pool.Scheduler, o *oauth.Manager, g UpstreamPolicy) *Server {
@@ -68,6 +70,10 @@ func route(path string) (contract.EngineKind, string) {
 				return contract.EngineGrok, suffix
 			}
 			return contract.EngineCodex, suffix
+		}
+	case "antigravity":
+		if suffix == "/v1/turns" {
+			return contract.EngineAntigravity, suffix
 		}
 	case "gemini":
 		if geminiPath.MatchString(suffix) {
@@ -104,7 +110,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported encoding", 415)
 		return
 	}
-	body, err := netguard.ReadBody(r, MaxBodyBytes)
+	limit := int64(MaxBodyBytes)
+	if path == "/v1/turns" {
+		limit = 4 << 20
+	}
+	body, err := netguard.ReadBody(r, limit)
 	if err != nil {
 		http.Error(w, "invalid or oversized request", 413)
 		return
@@ -116,14 +126,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.IdempotencyKey = hex.EncodeToString(digest[:])
 	}
 	call := inference{r: r.WithContext(ctx), request: req, path: path, body: body, token: token}
+	var ready func(store.Account) bool
+	if path == "/v1/turns" {
+		call.turn = decodeTurn(body)
+		if call.turn == nil || r.URL.RawQuery != "" {
+			http.Error(w, "invalid turn", 400)
+			return
+		}
+		ready = s.workerReady
+	}
 	tried := map[string]bool{}
 	for ctx.Err() == nil {
-		a, err := s.pool.Next(engine, tried)
+		a, err := s.pool.NextWithWorker(engine, tried, ready)
 		if err != nil {
 			http.Error(w, "upstream unavailable", 503)
 			return
 		}
 		tried[a.ID] = true
+		if call.turn != nil && a.Auth == contract.AuthAPIKey && !compatibleGemini(a, call.turn.Model) {
+			continue
+		}
 		if s.try(w, call, a) {
 			return
 		}
@@ -137,6 +159,7 @@ type inference struct {
 	path    string
 	body    []byte
 	token   string
+	turn    *acp.Request
 }
 
 // try returns true once a response is committed or retry is unsafe. Only
@@ -157,7 +180,14 @@ func (s *Server) try(w http.ResponseWriter, call inference, a store.Account) boo
 			return true
 		}
 		result := store.Result{Status: "failed"}
-		failure, retryAfter, used, committed := s.forward(w, call, a, rejected, &result)
+		var failure pool.Failure
+		var retryAfter, used string
+		var committed bool
+		if call.turn != nil {
+			failure, retryAfter, committed = s.turn(w, call, a, &result)
+		} else {
+			failure, retryAfter, used, committed = s.forward(w, call, a, rejected, &result)
+		}
 		if err = s.ledger.Settle(hold.ID, result); err != nil {
 			s.ledger.RevokeTree(call.request.Claims.RootTurnID)
 			if errors.Is(err, store.ErrOverrun) {
@@ -165,10 +195,15 @@ func (s *Server) try(w http.ResponseWriter, call inference, a store.Account) boo
 			}
 			if !committed {
 				http.Error(w, "ledger unavailable", 503)
+			} else if call.turn != nil {
+				endTurn(w, false)
 			}
 			return true
 		}
 		if committed {
+			if call.turn != nil {
+				endTurn(w, result.Status == "succeeded" && call.r.Context().Err() == nil)
+			}
 			return true
 		}
 		if call.r.Context().Err() != nil {

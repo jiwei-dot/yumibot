@@ -37,7 +37,14 @@ func Eligible(a store.Account, now time.Time) bool {
 		(a.Auth == contract.AuthAPIKey || (a.Auth == contract.AuthOAuthSubscription && a.Engine != contract.EngineAntigravity))
 }
 
-func (p *Scheduler) AvailableEngines() ([]contract.EngineKind, error) {
+// EligibleWorker is intentionally separate from raw HTTP eligibility. An
+// ACP slot never authorizes a request to the Gemini pass-through endpoint.
+func EligibleWorker(a store.Account, now time.Time, ready func(store.Account) bool) bool {
+	return ready != nil && a.Engine == contract.EngineAntigravity && a.Auth == contract.AuthOAuthSubscription &&
+		a.Status == store.Healthy && !a.CooldownUntil.After(now) && ready(a)
+}
+
+func (p *Scheduler) AvailableEngines(ready func(store.Account) bool) ([]contract.EngineKind, error) {
 	accounts, err := p.db.Accounts("")
 	if err != nil {
 		return nil, err
@@ -45,7 +52,7 @@ func (p *Scheduler) AvailableEngines() ([]contract.EngineKind, error) {
 	now := time.Now()
 	engines := []contract.EngineKind{}
 	for _, a := range accounts {
-		if Eligible(a, now) && !slices.Contains(engines, a.Engine) {
+		if (Eligible(a, now) || EligibleWorker(a, now, ready)) && !slices.Contains(engines, a.Engine) {
 			engines = append(engines, a.Engine)
 		}
 	}
@@ -56,6 +63,10 @@ func (p *Scheduler) AvailableEngines() ([]contract.EngineKind, error) {
 // Next rotates within the highest eligible priority tier. A per-request
 // exclusion set also bounds retries if cooldown expires during a long request.
 func (p *Scheduler) Next(engine contract.EngineKind, exclude map[string]bool) (store.Account, error) {
+	return p.NextWithWorker(engine, exclude, nil)
+}
+
+func (p *Scheduler) NextWithWorker(engine contract.EngineKind, exclude map[string]bool, ready func(store.Account) bool) (store.Account, error) {
 	accounts, err := p.db.Accounts(engine)
 	if err != nil {
 		return store.Account{}, err
@@ -64,7 +75,7 @@ func (p *Scheduler) Next(engine contract.EngineKind, exclude map[string]bool) (s
 	for _, kind := range []contract.AuthKind{contract.AuthOAuthSubscription, contract.AuthAPIKey} {
 		var tier []store.Account
 		for _, a := range accounts {
-			if a.Auth != kind || exclude[a.ID] || !Eligible(a, now) {
+			if a.Auth != kind || exclude[a.ID] || !(Eligible(a, now) || EligibleWorker(a, now, ready)) {
 				continue
 			}
 			if len(tier) > 0 && a.Priority != tier[0].Priority {

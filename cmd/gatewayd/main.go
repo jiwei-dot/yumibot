@@ -11,12 +11,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/acp"
 	"github.com/jiwei/agent-sandbox/internal/gateway/ledger"
 	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
 	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
@@ -73,6 +75,23 @@ func run(ctx context.Context) error {
 	}
 	gateway := proxy.New(db, ledger.New(db), pool.New(db), oauth.New(db, providers), guard)
 	defer gateway.Close()
+	image, configured := os.LookupEnv("GATEWAY_ACP_WORKER_IMAGE")
+	if !configured {
+		image = acp.DefaultImage
+	}
+	if image != "" {
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := exec.CommandContext(probe, "docker", "image", "inspect", "--", image).Run()
+		cancel()
+		if err == nil {
+			gateway.SetACPWorker(&acp.Runner{Image: image, Volume: os.Getenv("GATEWAY_ACP_SLOT_VOLUME"), OutboundProxy: func() (string, error) {
+				network, err := db.Network()
+				return network.OutboundProxy, err
+			}})
+		} else if configured {
+			log.Print("ACP worker image unavailable, subscription turns disabled")
+		}
+	}
 	servers := []*http.Server{
 		{Addr: control, Handler: gateway.Control(secret), WriteTimeout: 30 * time.Second},
 		{Addr: env("GATEWAY_PROXY_ADDR", "127.0.0.1:9090"), Handler: gateway},

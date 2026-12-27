@@ -9,8 +9,11 @@ Run one gateway process per database. Give its OS user a private writable direct
 | `GATEWAY_DB` | Defaults to `gateway.db` in the working directory. Protect the accompanying WAL and shared memory files too. |
 | `GATEWAY_CONTROL_ADDR` | Defaults to `127.0.0.1:9091`. Only IPv4 loopback is accepted. |
 | `GATEWAY_PROXY_ADDR` | Defaults to `127.0.0.1:9090`. For containers, bind to the dedicated private gateway interface and restrict network access to the sandboxes. |
-| `GATEWAY_UPSTREAM_HOSTS` | Comma-separated exact HTTPS hostnames added to the five built-in inference hosts. |
-| `GATEWAY_<ENGINE>_TOKEN_URL`, `GATEWAY_<ENGINE>_CLIENT_ID` | Optional public-client settings for CLAUDE, CODEX, GROK or GEMINI. Configure both to refresh manually provisioned tokens. |
+| `GATEWAY_UPSTREAM_HOSTS` | Comma-separated exact HTTPS hostnames added to the built-in inference hosts. |
+| `GATEWAY_ACP_WORKER_IMAGE` | Defaults to `yumibot-acp-worker:latest`. Set an empty value to disable subscription inference. The gateway checks Docker and the local image at startup. |
+| `GATEWAY_ANTIGRAVITY_BIN` | CLI for interactive sign-in. Defaults to `antigravity` on PATH. |
+| `GATEWAY_ACP_SLOT_VOLUME` | Compose sets this to its gateway database volume name. Leave unset on the host for an absolute slot bind mount. |
+| `GATEWAY_<ENGINE>_TOKEN_URL`, `GATEWAY_<ENGINE>_CLIENT_ID` | Optional public-client settings for CLAUDE, CODEX or GROK. Configure both to refresh manually provisioned tokens. |
 
 ## C1
 
@@ -49,22 +52,41 @@ For an `oauth_subscription`, supply `access_token`, `refresh_token` and RFC 3339
 
 ### Network settings
 
-PUT applies atomically to new requests, including token exchanges and refreshes. List exact hostnames without schemes, wildcards or paths. The built-in inference hosts are `api.anthropic.com`, `api.openai.com`, `api.x.ai`, `generativelanguage.googleapis.com` and `chatgpt.com`. The OAuth client also permits the built-in provider login hosts. Approve custom issuer hosts before starting a flow.
+PUT applies atomically to new requests, including token exchanges and refreshes. List exact hostnames without schemes, wildcards or paths. The built-in inference hosts are `api.anthropic.com`, `api.openai.com`, `api.x.ai`, `generativelanguage.googleapis.com`, `cloudcode-pa.googleapis.com` and `chatgpt.com`. The OAuth client also permits the built-in provider login hosts. Approve custom issuer hosts before starting a flow.
 
-Use an empty proxy string for direct connections or an explicit `http://host:port`, `https://host:port` or `socks5://host:port`. Local operator proxies are permitted. The gateway resolves upstream DNS locally and tunnels to a checked public IP with the original TLS hostname. Proxy environment variables are ignored. The database encrypts the setting. Send the full proxy URL including credentials on replacement. Never submit the masked password from GET.
+Use an empty proxy string for direct connections or an explicit `http://host:port`, `https://host:port` or `socks5://host:port`. Local operator proxies are permitted. Direct connections use checked public IPs. A configured proxy resolves approved hostnames remotely, so use a trusted proxy and restrict its access to private destinations. Proxy environment variables are ignored. The database encrypts the setting. Send the full proxy URL including credentials on replacement. Never submit the masked password from GET.
 
 ### Subscription onboarding
 
-1. Create a pool. POST `{"pool_id":"primary","engine_family":"codex"}` to `/control/oauth/start`. Supported families are `claude`, `codex`, `grok` and `gemini`. Optional fields are `label`, `priority`, `mode`, `base_url`, `authorize_url`, `token_url`, `device_url`, `client_id`, `redirect_uri` and `scopes` (array or space-separated string). Explicit provider fields take precedence over `GATEWAY_<ENGINE>_<FIELD>` environment settings, then built-in defaults. The label appears as `metadata.label` on the saved account.
+1. Create a pool. POST `{"pool_id":"primary","engine_family":"codex"}` to `/control/oauth/start`. Supported families are `claude`, `codex`, `grok` and `antigravity`. Antigravity uses the code flow below. Optional fields are `label`, `priority`, `mode`, `base_url`, `authorize_url`, `token_url`, `device_url`, `client_id`, `redirect_uri` and `scopes` (array or space-separated string). Explicit provider fields take precedence over `GATEWAY_<ENGINE>_<FIELD>` environment settings, then built-in defaults. The label appears as `metadata.label` on the saved account.
 2. In the default `pkce` mode, open the returned `authorize_url` in the admin browser. Keep the returned `flow_id`, `state` and RFC 3339 `expires_at`. Paste the full redirect URL, even if the browser cannot load its loopback destination. POST `{"flow_id":"…","callback_url":"…"}` or `{"flow_id":"…","code":"…","state":"…"}` to `/control/oauth/complete`. The redirect must match the configured URI and contain a single code and state.
 3. For `mode: "device"`, use a provider with an RFC 8628 device endpoint. Start returns `flow_id`, `mode`, `verification_uri`, `user_code`, `interval_seconds` and `expires_at`. Open the verification URI and enter the user code. POST `{"flow_id":"…"}` to complete. On HTTP 202 with `{"status":"pending","interval_seconds":5}`, wait the indicated interval before repeating.
 4. Success returns `{"account_id":"…","engine_family":"codex","status":"healthy"}`. The gateway encrypts the tokens and renewal settings together. Flows expire after at most ten minutes. Restart the flow after expiry or a failed exchange.
 
 The gateway implements public-client grants. Use a client, redirect and scopes authorized by the provider for your deployment. A provider may require separate registration or restrict a grant or subscription. The test endpoint performs a ten-second models probe without altering scheduling status. HTTP 200, 400, 404 and 405 show connectivity. HTTP 401 and 403 indicate authentication failure. A zero status means no upstream HTTP response was available.
 
+### Antigravity subscriptions
+
+Build the pinned Linux AMD64 worker from the repository root before starting gatewayd.
+
+```sh
+docker build -f docker/Dockerfile.acp-worker -t yumibot-acp-worker:latest .
+ACP_TEST_IMAGE=yumibot-acp-worker:latest go test ./internal/gateway/acp -run TestDockerRelay
+```
+
+For a host deployment, run gatewayd as UID 1000 with a local Docker daemon and Antigravity CLI 1.6.4 installed for sign-in. The worker runs as UID 1000 and needs write access to the private slot. Compose builds both images, includes the CLI in gatewayd, and uses Docker volume subpaths to preserve the existing gateway UID 1001. Set `DOCKER_GID` to the socket group. Docker socket access gives gatewayd host-level privileges. Only deploy trusted gateway code and worker images. Each worker receives one slot and has no Docker socket, gateway database, or other account mounts.
+
+1. Start a C1 flow with `{"pool_id":"primary","engine_family":"antigravity"}`. Open the returned URL and complete it with `{"flow_id":"…","code":"…"}`. Only the interactive login runs directly in gatewayd.
+2. Protect the `antigravity/<account UUID>` directory next to the database like a credential. A healthy, ready slot outside cooldown makes Antigravity available through `GET /control/availability` when the worker is enabled. A healthy Gemini API key also enables the engine. The account test checks local readiness. Model discovery uses an isolated ACP session.
+3. Send `POST /antigravity/v1/turns` on C3 with a scoped bearer lease and up to 4 MiB of JSON, for example `{"model":"gemini-4-neon","effort":"high","prompt":"Hello"}`. Model and effort are optional. SSE events carry `summary` or `answer` text followed by `done` on success. An `error` ends a failed stream. Summaries are limited to 16 KiB. The ledger records thought tokens with output tokens.
+
+Discovery and turns serialize per slot. Each session pins a tool-free chat agent, declines permission requests, and cancels unexpected tool calls. Docker disables networking. A loopback adapter inside the worker carries authenticated CONNECT requests through a temporary Unix socket in the slot. This keeps the relay off the LAN and prevents direct egress even if a process ignores its proxy settings. Only the fixed Google inference and login hosts on port 443 are allowed. Gatewayd applies its current outbound proxy, including a local proxy such as `http://127.0.0.1:7890` when gatewayd runs on the host. In Compose, loopback belongs to the gateway container.
+
+Subscription accounts take priority. A compatible Gemini API key at `https://generativelanguage.googleapis.com` can serve Gemini requests when no subscription is eligible or a provider rejects a turn for rate or quota before output. The API default is `gemini-2.5-flash`. An interrupted stream or unexpected worker failure ends the turn without replay.
+
 ## C3 and accounting
 
-Use POST with a scoped turn lease in the bearer, X-Api-Key or X-Goog-Api-Key header. Supported paths cover Anthropic messages and token counting, OpenAI and xAI responses and chat completions, and Gemini model generation, streaming and token counting. The request body limit is 16 MiB. Duplicate Idempotency-Key values in a turn return 409. Provider rejection retries share a model request ID and create separate attempts.
+Use POST with a scoped turn lease in the bearer, X-Api-Key or X-Goog-Api-Key header. Supported paths cover Anthropic messages and token counting, OpenAI and xAI responses and chat completions, and Gemini model generation, streaming and token counting. The pass-through request body limit is 16 MiB. Duplicate Idempotency-Key values in a turn return 409. Provider rejection retries share a model request ID and create separate attempts.
 
 Users without an explicit quota inherit the reserved `_default` row, initially $20 per UTC day, $5 per root turn and 60 attempts per minute per user. Explicit quotas take precedence. A missing fallback or database error blocks reservations that need it. Zero means no allowance. The rolling minute counts attempts including failover. API spend is attributed to the UTC day of reservation and the entire root tree. A limit violation revokes that tree.
 

@@ -44,8 +44,8 @@ func TestBuildRunSpec(t *testing.T) {
 		}, map[string]string{"CODEX_API_KEY": "turn-lease"}},
 		{Grok{}, "grok", []string{"-p", buildInput().Prompt, "--output-format", "stream-json", "--include-partial-messages", "--always-approve", "--sandbox", "disabled", "--no-memory", "--no-subagents", "--cwd", "/workspace", "-m", "example"},
 			map[string]string{"GROK_XAI_API_BASE_URL": "http://gateway:9000/xai/v1", "XAI_API_KEY": "turn-lease"}},
-		{Antigravity{}, "node", []string{"--input-type=module", "-e", geminiRequest},
-			map[string]string{"GEMINI_BASE_URL": "http://gateway:9000/gemini", "GEMINI_API_KEY": "turn-lease", "GEMINI_MODEL": "example"}},
+		{Antigravity{}, "node", []string{"--input-type=module", "-e", antigravityRequest},
+			map[string]string{"GATEWAY_URL": "http://gateway:9000", "ANTIGRAVITY_LEASE": "turn-lease", "ANTIGRAVITY_MODEL": "example", "ANTIGRAVITY_EFFORT": ""}},
 	} {
 		t.Run(string(tc.r.Kind()), func(t *testing.T) {
 			in := buildInput()
@@ -110,7 +110,7 @@ func TestBuildRunSpec(t *testing.T) {
 					t.Fatal(spec.Args)
 				}
 			case contract.EngineAntigravity:
-				if spec.Env["GEMINI_MODEL"] == "" || !strings.Contains(geminiRequest, ":streamGenerateContent?alt=sse") {
+				if spec.Env["ANTIGRAVITY_MODEL"] != "" || !strings.Contains(antigravityRequest, "/antigravity/v1/turns") {
 					t.Fatal(spec)
 				}
 			}
@@ -163,9 +163,11 @@ func TestParseStream(t *testing.T) {
 {"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}
 {"type":"assistant","message":{"content":"OK"}}
 {"type":"result","result":"OK"}`, "OK", "g"},
-		{Antigravity{}, `data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"private"},{"text":"one"}]}}]}
+		{Antigravity{}, `data: {"type":"answer","text":"one"}
 
-data: {"candidates":[{"content":{"parts":[{"text":" two"}]},"finishReason":"STOP"}]}
+data: {"type":"answer","text":" two"}
+
+data: {"type":"done"}
 `, "one two", ""},
 	} {
 		t.Run(string(tc.r.Kind()), func(t *testing.T) {

@@ -120,3 +120,20 @@ func TestEligibleForHTTP(t *testing.T) {
 		}
 	}
 }
+
+func TestEligibleWorker(t *testing.T) {
+	now := time.Now()
+	a := store.Account{Engine: contract.EngineAntigravity, Auth: contract.AuthOAuthSubscription, Status: store.Healthy}
+	ready := func(store.Account) bool { return true }
+	if !EligibleWorker(a, now, ready) || EligibleWorker(a, now, nil) || EligibleWorker(a, now, func(store.Account) bool { return false }) || Eligible(a, now) {
+		t.Fatal("worker eligibility")
+	}
+	a.CooldownUntil = now.Add(time.Minute)
+	if EligibleWorker(a, now, ready) {
+		t.Fatal("ignored cooldown")
+	}
+	a.Status = store.Disabled
+	if EligibleWorker(a, now.Add(time.Hour), ready) {
+		t.Fatal("disabled worker selected")
+	}
+}

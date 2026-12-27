@@ -123,7 +123,7 @@ func (s *Server) discoverModels(ctx context.Context, engine contract.EngineKind)
 	now := time.Now()
 	for _, a := range accounts {
 		if engine == contract.EngineAntigravity && a.Auth == contract.AuthOAuthSubscription {
-			if slot == nil && a.Status == store.Healthy && !a.CooldownUntil.After(now) && s.flows.AntigravityReady(a) {
+			if slot == nil && pool.EligibleWorker(a, now, s.workerReady) {
 				slot = &a
 			}
 			continue
@@ -147,7 +147,7 @@ func (s *Server) discoverModels(ctx context.Context, engine contract.EngineKind)
 	var wg sync.WaitGroup
 	if slot != nil {
 		wg.Go(func() {
-			list, err := s.flows.DiscoverModels(ctx, *slot)
+			list, err := s.worker.Discover(ctx, s.slotDir(*slot))
 			slotErr = err
 			for _, m := range list {
 				models = append(models, modelcatalog.ModelOption{ID: m.ID, Name: m.Name, Efforts: m.Efforts, DefaultEffort: m.DefaultEffort})

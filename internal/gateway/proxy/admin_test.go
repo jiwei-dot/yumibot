@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/acp"
 	"github.com/jiwei/agent-sandbox/internal/gateway/netguard"
 	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
@@ -230,6 +232,9 @@ read -r value || exit 1
 		t.Fatal(err)
 	}
 	t.Setenv("GATEWAY_ANTIGRAVITY_BIN", bin)
+	s.SetACPWorker(&acp.Runner{Command: func(dir string) *exec.Cmd {
+		return exec.Command(os.Getenv("GATEWAY_ANTIGRAVITY_BIN"), "acp", "--gemini-dir", dir)
+	}})
 	if got := getModels(t, h, "antigravity"); len(got) != 0 {
 		t.Fatal(got)
 	}
@@ -276,7 +281,7 @@ read -r value || exit 1
 		t.Fatal(err)
 	}
 	probe(false)
-	if err := os.Remove(dir); err != nil {
+	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
 	probe(false)

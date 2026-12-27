@@ -4,20 +4,19 @@ import (
 	"bufio"
 	"cmp"
 	"context"
-	"encoding/json"
 	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/acp"
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
 
@@ -211,11 +210,18 @@ func (m *FlowManager) AntigravityReady(a store.Account) bool {
 		return false
 	}
 	dir := filepath.Join(m.db.Dir(), "antigravity", a.ID)
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-		return false
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		if info, err := os.Lstat(path); err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return false
+		}
 	}
 	entries, err := os.ReadDir(dir)
-	return err == nil && len(entries) > 0
+	for _, e := range entries {
+		if e.Name() != "config" && e.Name() != ".acp-proxy.sock" {
+			return err == nil
+		}
+	}
+	return false
 }
 
 // Close is called after the control listener has drained.
@@ -230,16 +236,9 @@ func (m *FlowManager) Close() {
 	}
 }
 
-// ACPModel contains only session metadata, never the slot or ACP session ID.
-type ACPModel struct {
-	ID, Name      string
-	Efforts       []string
-	DefaultEffort string
-}
-
 // DiscoverModels opens an empty ACP session without prompting the agent.
 // The saved login belongs to the slot and outlives this short-lived process.
-func (m *FlowManager) DiscoverModels(ctx context.Context, a store.Account) ([]ACPModel, error) {
+func (m *FlowManager) DiscoverModels(ctx context.Context, a store.Account) ([]acp.Model, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if a.Auth != contract.AuthOAuthSubscription || !m.AntigravityReady(a) {
@@ -280,116 +279,5 @@ func (m *FlowManager) DiscoverModels(ctx context.Context, a store.Account) ([]AC
 	}()
 	stop := context.AfterFunc(ctx, func() { out.Close() })
 	defer stop()
-	scanner := bufio.NewScanner(io.LimitReader(out, 2<<20))
-	scanner.Buffer(nil, 2<<20)
-	enc := json.NewEncoder(in)
-	call := func(id int, method string, params map[string]any, result any) error {
-		if enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}) != nil {
-			return ErrFlow
-		}
-		for scanner.Scan() {
-			var msg struct {
-				ID     int
-				Method string
-				Result json.RawMessage
-				Error  json.RawMessage
-			}
-			if json.Unmarshal(scanner.Bytes(), &msg) != nil || msg.Method != "" || msg.ID != id {
-				continue // Ignore diagnostics and asynchronous notifications.
-			}
-			if len(msg.Error) != 0 || len(msg.Result) == 0 || json.Unmarshal(msg.Result, result) != nil {
-				return ErrFlow
-			}
-			return nil
-		}
-		return ErrFlow
-	}
-	var init struct{ ProtocolVersion int }
-	if call(1, "initialize", map[string]any{
-		"protocolVersion": 1, "clientCapabilities": map[string]any{},
-		"clientInfo": map[string]string{"name": "yumibot", "version": "1.0.0"},
-	}, &init) != nil || init.ProtocolVersion != 1 {
-		return nil, ErrFlow
-	}
-	var session acpSession
-	if call(2, "session/new", map[string]any{"cwd": workspace, "mcpServers": []any{}}, &session) != nil {
-		return nil, ErrFlow
-	}
-	return session.models()
-}
-
-type acpChoice struct {
-	Value, Name string
-	Options     []struct{ Value, Name string }
-}
-
-type acpSession struct {
-	Models struct {
-		CurrentModelID  string
-		AvailableModels []struct{ ModelID, Name string }
-	}
-	ConfigOptions []struct {
-		ID, Category, Type, CurrentValue string
-		Options                          []acpChoice
-	}
-}
-
-var acpEffort = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
-
-func (s acpSession) models() ([]ACPModel, error) {
-	var models []ACPModel
-	current := s.Models.CurrentModelID
-	var efforts []string
-	var selected string
-	seen := make(map[string]bool)
-	for _, cfg := range s.ConfigOptions {
-		if cfg.Type != "" && cfg.Type != "select" {
-			continue
-		}
-		isModel := cfg.ID == "model" || cfg.Category == "model"
-		if isModel {
-			current = cmp.Or(cfg.CurrentValue, current)
-		} else {
-			switch strings.ToLower(cmp.Or(cfg.Category, cfg.ID)) {
-			case "thought_level", "thinking", "thinking_level", "effort", "reasoning_effort":
-				selected = cfg.CurrentValue
-			default:
-				continue
-			}
-		}
-		add := func(value, name string) {
-			if isModel {
-				if value != "" {
-					models = append(models, ACPModel{ID: value, Name: name})
-				}
-			} else if acpEffort.MatchString(value) && !seen[value] {
-				seen[value] = true
-				efforts = append(efforts, value)
-			}
-		}
-		for _, entry := range cfg.Options {
-			add(entry.Value, entry.Name)
-			for _, child := range entry.Options {
-				add(child.Value, child.Name)
-			}
-		}
-	}
-	if len(models) == 0 {
-		if s.Models.AvailableModels == nil {
-			return nil, ErrFlow
-		}
-		for _, m := range s.Models.AvailableModels {
-			models = append(models, ACPModel{ID: m.ModelID, Name: m.Name})
-		}
-	}
-	for i, m := range models {
-		// A session's thought_level describes only its selected model.
-		if m.ID == current || (current == "" && len(models) == 1) {
-			models[i].Efforts = efforts
-			if slices.Contains(efforts, selected) {
-				models[i].DefaultEffort = selected
-			}
-		}
-	}
-	return models, nil
+	return acp.DiscoverStdio(in, out, workspace)
 }
