@@ -16,12 +16,15 @@ import (
 	"github.com/jiwei/agent-sandbox/internal/contract"
 	"github.com/jiwei/agent-sandbox/internal/control"
 	"github.com/jiwei/agent-sandbox/internal/policy"
+	"github.com/jiwei/agent-sandbox/internal/sandbox"
 	"github.com/jiwei/agent-sandbox/internal/store"
 )
 
 // SandboxRuntime accepts authenticated user IDs. AcquireVNC returns the private
 // RFB stream and an activity release function, both owned by the caller.
 type SandboxRuntime interface {
+	ValidateSkillsDir(string) error
+	UpdateRuntime(sandbox.Config)
 	Status(context.Context, string) (contract.SandboxInfo, error)
 	Wake(context.Context, string) (contract.SandboxInfo, error)
 	Reset(context.Context, string) (contract.SandboxInfo, error)
@@ -41,16 +44,17 @@ type Config struct {
 }
 
 type Server struct {
-	db      *store.Store
-	auth    *auth.Service
-	sandbox SandboxRuntime
-	turns   *control.Orchestrator
-	gateway contract.GatewayControlClient
-	catalog []string
-	admin   *adminClient
-	quotaMu sync.Mutex
-	live    subscribers
-	static  fs.FS
+	db        *store.Store
+	auth      *auth.Service
+	sandbox   SandboxRuntime
+	turns     *control.Orchestrator
+	gateway   contract.GatewayControlClient
+	catalog   []string
+	admin     *adminClient
+	quotaMu   sync.Mutex
+	runtimeMu sync.Mutex
+	live      subscribers
+	static    fs.FS
 }
 
 func New(c Config) *Server {
@@ -61,6 +65,7 @@ func New(c Config) *Server {
 	s := &Server{db: c.Store, auth: auth.New(c.Store, c.SecureCookies), sandbox: c.Sandbox, gateway: cfg.Gateway,
 		catalog: cfg.AllowedModels, admin: newAdminClient(c.GatewayEndpoint, c.GatewaySecret)}
 	cfg.Store, cfg.History, cfg.Policy, cfg.Emit = c.Store, c.Store.LoadHandoff, s.currentPolicy, s.Emit
+	cfg.Resolve = s.withAutoOrder(cfg.Resolve)
 	s.turns = control.NewOrchestrator(cfg)
 	s.static = c.Static
 	return s
@@ -127,6 +132,14 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/admin/policy", s.settings)
 	admin("PUT /api/admin/policy", s.settings)
 	admin("GET /api/admin/users", s.users)
+	for _, method := range []string{"GET", "PUT"} {
+		admin(method+" /api/admin/runtime", s.runtime)
+		admin(method+" /api/admin/quotas/default", s.defaultQuota)
+		admin(method+" /api/admin/network", s.network)
+	}
+	admin("POST /api/admin/oauth/start", s.startOAuth)
+	admin("POST /api/admin/oauth/complete", s.completeOAuth)
+	admin("POST /api/admin/accounts/{id}/test", s.testAccount)
 	admin("PUT /api/admin/quotas/{user_id}", s.setQuota)
 	admin("GET /api/admin/usage", s.usage)
 	for _, collection := range []string{"pools", "accounts"} {

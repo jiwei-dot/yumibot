@@ -149,8 +149,8 @@ func (m *Manager) network(ctx context.Context, name string) error {
 }
 
 func (m *Manager) start(ctx context.Context, d *desktop) error {
-	cfg := m.cfg
-	mounts, err := m.mounts(d.user)
+	cfg := m.snapshot()
+	mounts, err := m.mounts(d.user, cfg.SkillsDir)
 	if err != nil {
 		return err
 	}
@@ -239,36 +239,48 @@ func (m *Manager) prepareDirs(user string) error {
 	return nil
 }
 
-func (m *Manager) mounts(user string) ([]string, error) {
+func (m *Manager) mounts(user, skills string) ([]string, error) {
 	if err := m.prepareDirs(user); err != nil {
 		return nil, err
 	}
 	root := m.cfg.DataDir
 	base := filepath.Join(root, "users", user)
 	mounts := []string{"-v", m.WorkspaceDir(user) + ":/workspace", "-v", filepath.Join(base, "home") + ":/home/ubuntu"}
-	if skills := m.cfg.SkillsDir; skills != "" {
-		skills, err := filepath.Abs(skills)
-		if err != nil {
-			return nil, err
-		}
-		if err := checkDir(skills); err != nil {
-			return nil, err
-		}
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		for _, protected := range []string{home, root, "/var/run/docker.sock", "/run/docker.sock"} {
-			if contains(skills, protected) {
-				return nil, errors.New("unsafe skills directory")
-			}
-		}
-		if contains(filepath.Join(root, "users"), skills) {
-			return nil, errors.New("skills cannot be user data")
-		}
+	if err := m.ValidateSkillsDir(skills); err != nil {
+		return nil, err
+	}
+	if skills != "" {
 		mounts = append(mounts, "-v", skills+":/opt/yumibot/skills:ro")
 	}
 	return mounts, nil
+}
+
+// ValidateSkillsDir is called on both admin writes and cold starts. Docker
+// resolves bind sources on the daemon host, so deployments can pin a root
+// mounted at the same absolute path inside sandboxd.
+func (m *Manager) ValidateSkillsDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if !filepath.IsAbs(dir) || strings.Contains(dir, "..") || (m.cfg.SkillsRoot != "" && !contains(m.cfg.SkillsRoot, dir)) {
+		return errors.New("unsafe skills directory")
+	}
+	if err := checkDir(dir); err != nil {
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	for _, protected := range []string{home, m.cfg.DataDir, "/var/run/docker.sock", "/run/docker.sock"} {
+		if contains(dir, protected) {
+			return errors.New("unsafe skills directory")
+		}
+	}
+	if contains(m.cfg.DataDir, dir) {
+		return errors.New("skills cannot be user data")
+	}
+	return nil
 }
 
 func contains(dir, path string) bool {

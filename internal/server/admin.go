@@ -52,14 +52,19 @@ func (s *Server) users(w http.ResponseWriter, r *http.Request, _ store.User) err
 	return nil
 }
 
+func decodeQuota(w http.ResponseWriter, r *http.Request) (contract.UserQuota, error) {
+	var q *contract.UserQuota
+	if err := decode(w, r, &q); err != nil || q == nil || q.DailyAPIMicros < 0 || q.RootTurnAPIMicros < 0 || q.RequestsPerMinute < 0 {
+		return contract.UserQuota{}, control.ErrInvalidRequest
+	}
+	return *q, nil
+}
+
 func (s *Server) setQuota(w http.ResponseWriter, r *http.Request, _ store.User) error {
 	id := r.PathValue("user_id")
-	var q contract.UserQuota
-	if err := decode(w, r, &q); err != nil {
+	q, err := decodeQuota(w, r)
+	if err != nil {
 		return err
-	}
-	if q.DailyAPIMicros < 0 || q.RootTurnAPIMicros < 0 || q.RequestsPerMinute < 0 {
-		return control.ErrInvalidRequest
 	}
 	s.quotaMu.Lock()
 	defer s.quotaMu.Unlock()
@@ -147,11 +152,7 @@ type accountView struct {
 
 func (s *Server) collection(name string) endpoint {
 	return func(w http.ResponseWriter, r *http.Request, _ store.User) error {
-		c := s.admin
-		if c.endpoint == "" || c.secret == "" {
-			return errGateway
-		}
-		target := c.endpoint + "/control/" + name
+		target := name
 		var body []byte
 		if r.Method == "PUT" || r.Method == "POST" || r.Method == "DELETE" && r.ContentLength != 0 {
 			data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -175,7 +176,7 @@ func (s *Server) collection(name string) endpoint {
 				}
 				id = in.ID
 			}
-			if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+			if !validAdminID(id) {
 				return control.ErrInvalidRequest
 			}
 			target += "/" + url.PathEscape(id)
@@ -185,32 +186,17 @@ func (s *Server) collection(name string) endpoint {
 				target += "?engine_family=" + url.QueryEscape(engine)
 			}
 		}
-		req, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(body))
-		if err != nil {
-			return errGateway
-		}
-		req.Header.Set("Authorization", "Bearer "+c.secret)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := c.client.Do(req)
-		if err != nil {
-			return errGateway
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == 400 {
-			return control.ErrInvalidRequest
-		}
-		if resp.StatusCode/100 != 2 {
-			return errGateway
-		}
 		if r.Method != "GET" {
+			if err := s.admin.call(r.Context(), r.Method, target, body, nil); err != nil {
+				return err
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return nil
 		}
-		dec := json.NewDecoder(io.LimitReader(resp.Body, 16<<20))
 		if name == "pools" {
 			var pools []poolView
-			if dec.Decode(&pools) != nil {
-				return errGateway
+			if err := s.admin.call(r.Context(), r.Method, target, nil, &pools); err != nil {
+				return err
 			}
 			if pools == nil {
 				pools = []poolView{}
@@ -218,8 +204,8 @@ func (s *Server) collection(name string) endpoint {
 			reply(w, 200, object{"pools": pools})
 		} else {
 			var accounts []accountView
-			if dec.Decode(&accounts) != nil {
-				return errGateway
+			if err := s.admin.call(r.Context(), r.Method, target, nil, &accounts); err != nil {
+				return err
 			}
 			if accounts == nil {
 				accounts = []accountView{}
@@ -228,4 +214,35 @@ func (s *Server) collection(name string) endpoint {
 		}
 		return nil
 	}
+}
+
+func validAdminID(id string) bool {
+	return id != "" && id != "." && id != ".." && !strings.ContainsAny(id, "/\\")
+}
+
+func (c *adminClient) call(ctx context.Context, method, path string, body []byte, out any) error {
+	if c.endpoint == "" || c.secret == "" {
+		return errGateway
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+"/control/"+path, bytes.NewReader(body))
+	if err != nil {
+		return errGateway
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secret)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return errGateway
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		return control.ErrInvalidRequest
+	}
+	if resp.StatusCode/100 != 2 {
+		return errGateway
+	}
+	if out != nil && json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(out) != nil {
+		return errGateway
+	}
+	return nil
 }

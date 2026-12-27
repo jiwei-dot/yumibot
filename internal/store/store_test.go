@@ -289,3 +289,34 @@ func TestEventRollback(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestRuntimePersistence(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "zeno.db")
+	s, err := Open(path)
+	must(t, err)
+	got, err := s.RuntimeSettings(ctx)
+	must(t, err)
+	if !reflect.DeepEqual(got, DefaultRuntimeSettings()) {
+		t.Fatal(got)
+	}
+	must(t, s.SeedRuntimeSettings(ctx, "/initial"))
+	got, err = s.RuntimeSettings(ctx)
+	must(t, err)
+	if got.SkillsDir != "/initial" {
+		t.Fatal(got)
+	}
+	want := RuntimeSettings{MemoryMB: 8192, CPUs: 2.5, IdlePauseMinutes: 4, IdleStopMinutes: 45, AutoEngineOrder: []string{"grok", "claude"}}
+	must(t, s.SaveRuntimeSettings(ctx, want))
+	must(t, s.SaveSettings(ctx, Settings{AllowedModels: []string{"grok"}}))
+	must(t, s.Close())
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	must(t, s.SeedRuntimeSettings(ctx, "/initial"))
+	got, err = s.RuntimeSettings(ctx)
+	must(t, err)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal(got)
+	}
+}

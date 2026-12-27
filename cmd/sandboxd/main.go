@@ -44,10 +44,12 @@ func run(ctx context.Context) error {
 		return errors.New("GATEWAY_CONTROL_SECRET must contain at least 32 bytes")
 	}
 	controlAddr := env("GATEWAY_CONTROL_ADDR", "127.0.0.1:9091")
-	if host, _, err := net.SplitHostPort(controlAddr); err != nil || host != "127.0.0.1" {
-		return errors.New("GATEWAY_CONTROL_ADDR must use 127.0.0.1")
-	}
 	endpoint := "http://" + controlAddr
+	if strings.HasPrefix(controlAddr, "unix:///") {
+		endpoint = controlAddr
+	} else if host, _, err := net.SplitHostPort(controlAddr); err != nil || host != "127.0.0.1" {
+		return errors.New("GATEWAY_CONTROL_ADDR must use 127.0.0.1 or an absolute Unix socket")
+	}
 	delegateAddr := env("DELEGATE_ADDR", "127.0.0.1:8091")
 	_, delegatePort, err := net.SplitHostPort(delegateAddr)
 	if err != nil {
@@ -72,7 +74,7 @@ func run(ctx context.Context) error {
 	}
 	defer db.Close()
 	manager := sandbox.NewManager(sandbox.Config{
-		DataDir: dir, SkillsDir: os.Getenv("SKILLS_DIR"), Image: os.Getenv("SANDBOX_IMAGE"), GatewayHost: host,
+		DataDir: dir, SkillsRoot: os.Getenv("SKILLS_ROOT"), Image: os.Getenv("SANDBOX_IMAGE"), GatewayHost: host,
 	})
 	registry := engine.NewRegistry()
 	var catalog []string
@@ -99,6 +101,9 @@ func run(ctx context.Context) error {
 			Resolve: registry.Resolve, AllowedModels: catalog, GatewayURL: gatewayURL, DelegateURL: delegateURL,
 		},
 	})
+	if err := srv.InitRuntime(ctx, os.Getenv("SKILLS_DIR")); err != nil {
+		return fmt.Errorf("initialize runtime: %w", err)
+	}
 	return serve(ctx, manager, srv, env("SANDBOXD_ADDR", "127.0.0.1:8090"), delegateAddr)
 }
 

@@ -24,16 +24,22 @@ import (
 	"github.com/jiwei/agent-sandbox/internal/control"
 	"github.com/jiwei/agent-sandbox/internal/fsroot"
 	"github.com/jiwei/agent-sandbox/internal/policy"
+	"github.com/jiwei/agent-sandbox/internal/sandbox"
 	"github.com/jiwei/agent-sandbox/internal/store"
 )
 
 type runtimeStub struct {
+	settings sandbox.Config
 	dir      string
 	vnc      net.Conn
 	released chan struct{}
 	runs     chan contract.RunSpec
 }
 
+func (rt *runtimeStub) UpdateRuntime(cfg sandbox.Config) { rt.settings = cfg }
+func (rt *runtimeStub) ValidateSkillsDir(dir string) error {
+	return sandbox.NewManager(sandbox.Config{DataDir: rt.dir}).ValidateSkillsDir(dir)
+}
 func (rt *runtimeStub) Status(_ context.Context, id string) (contract.SandboxInfo, error) {
 	return contract.SandboxInfo{ID: "box-" + id, UserID: id, State: contract.SandboxRunning}, nil
 }
@@ -225,7 +231,9 @@ func TestAuthAndAdminAccess(t *testing.T) {
 	me := f.call(t, a, "GET", "/api/auth/me", "", 200)
 	contains(t, me, true, a.Email)
 	contains(t, me, false, "password", "hash", a.cookie.Value)
-	for _, s := range []string{"GET policy", "PUT policy", "GET users", "PUT quotas/" + b.ID, "GET usage", "GET pools", "POST accounts", "DELETE accounts/x", "PUT pools/x"} {
+	for _, s := range []string{"GET policy", "PUT policy", "GET users", "PUT quotas/" + b.ID, "GET usage", "GET pools", "POST accounts", "DELETE accounts/x", "PUT pools/x",
+		"GET runtime", "PUT runtime", "GET quotas/default", "PUT quotas/default", "GET network", "PUT network",
+		"POST oauth/start", "POST oauth/complete", "POST accounts/x/test"} {
 		method, name, _ := strings.Cut(s, " ")
 		f.call(t, b, method, "/api/admin/"+name, "{}", 403)
 	}
@@ -547,5 +555,175 @@ func TestGatewayProvisioning(t *testing.T) {
 		if tc.status == 200 && strings.Contains(tc.path, "accounts") {
 			contains(t, w.Body.String(), true, "reserve_micros")
 		}
+	}
+}
+
+func TestAdminRuntime(t *testing.T) {
+	f := setup(t)
+	a := f.register(t, "admin")
+	const path = "/api/admin/runtime"
+	got := f.call(t, a, "GET", path, "", 200)
+	contains(t, got, true, `"memory_mb":4096`, `"cpus":2`, `"idle_pause_minutes":10`, `"idle_stop_minutes":60`,
+		`"auto_engine_order":["claude","codex","grok","gemini"]`)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	check(t, os.WriteFile(file, []byte("test"), 0o600))
+	link := filepath.Join(dir, "link")
+	check(t, os.Symlink(f.rt.dir, link))
+	valid := store.RuntimeSettings{MemoryMB: 512, CPUs: 0.5, IdlePauseMinutes: 1, IdleStopMinutes: 1, SkillsDir: dir, AutoEngineOrder: []string{"grok", "gemini"}}
+	put := func(v store.RuntimeSettings, want int) string {
+		data, err := json.Marshal(v)
+		check(t, err)
+		return f.call(t, a, "PUT", path, string(data), want)
+	}
+	saved := put(valid, 200)
+	assertRuntime := func() {
+		cfg := f.rt.settings
+		if cfg.SkillsDir != dir || cfg.MemoryMB != 512 || cfg.CPUs != 0.5 || cfg.IdlePauseAfter != time.Minute || cfg.IdleStopAfter != time.Minute {
+			t.Fatal(cfg)
+		}
+	}
+	assertRuntime()
+	f.rt.settings = sandbox.Config{}
+	check(t, f.InitRuntime(t.Context(), "/ignored"))
+	assertRuntime()
+	for _, path := range []string{"/mnt/c", "/mnt/c/skills", dir + ":/home", dir + "/../" + filepath.Base(dir), file, link, f.rt.dir, "/", "relative", dir + "/missing"} {
+		bad := valid
+		bad.SkillsDir = path
+		put(bad, 400)
+	}
+	for _, change := range []func(*store.RuntimeSettings){
+		func(v *store.RuntimeSettings) { v.MemoryMB = 511 }, func(v *store.RuntimeSettings) { v.MemoryMB = 65537 },
+		func(v *store.RuntimeSettings) { v.CPUs = 0.49 }, func(v *store.RuntimeSettings) { v.CPUs = 32.1 },
+		func(v *store.RuntimeSettings) { v.IdlePauseMinutes = 0 }, func(v *store.RuntimeSettings) { v.IdlePauseMinutes = 2 },
+		func(v *store.RuntimeSettings) { v.IdleStopMinutes = 200000000 },
+		func(v *store.RuntimeSettings) { v.AutoEngineOrder = []string{"unknown"} },
+		func(v *store.RuntimeSettings) { v.AutoEngineOrder = []string{"grok", "grok"} },
+		func(v *store.RuntimeSettings) { v.AutoEngineOrder = []string{} },
+	} {
+		bad := valid
+		change(&bad)
+		put(bad, 400)
+	}
+	f.call(t, a, "PUT", path, `{"unknown":true}`, 400)
+	if got := f.call(t, a, "GET", path, "", 200); got != saved {
+		t.Fatal(got)
+	}
+	assertRuntime()
+	contains(t, f.call(t, a, "GET", "/api/bootstrap", "", 200), false, dir, "skills_dir", "auto_engine_order")
+	resolve := f.withAutoOrder(func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
+		if mode == "grok" {
+			return nil, "", errors.New("unavailable")
+		}
+		return engine{}, string(hint) + mode, nil
+	})
+	for _, tc := range []struct{ hint, mode, want string }{{"", "auto", "gemini"}, {"", "manual", "manual"}, {"codex", "auto", "codexauto"}} {
+		_, model, err := resolve(contract.EngineKind(tc.hint), tc.mode)
+		check(t, err)
+		if model != tc.want {
+			t.Fatal(model)
+		}
+	}
+	valid.MemoryMB, valid.CPUs, valid.SkillsDir = 65536, 32, ""
+	put(valid, 200)
+}
+
+func TestGatewayAdminRoutes(t *testing.T) {
+	f := setup(t)
+	a := f.register(t, "admin")
+	const (
+		quota    = `{"daily_api_micros":123,"root_turn_api_micros":22,"requests_per_minute":8}`
+		network  = `{"outbound_proxy":"http://proxy.example:3128","allowed_hosts":["api.example"]}`
+		start    = `{"pool_id":"pool","engine_family":"codex","mode":"pkce"}`
+		device   = `{"pool_id":"pool","engine_family":"grok","mode":"device"}`
+		complete = `{"flow_id":"F","code":"write-only","state":"state"}`
+	)
+	cases := []struct {
+		method, path, body, upstream, want string
+		status                             int
+	}{
+		{"GET", "quotas/default", "", `{"daily_api_micros":123,"root_turn_api_micros":22,"requests_per_minute":8,"api_key":"private"}`, quota, 200},
+		{"PUT", "quotas/default", quota, "", "", 204},
+		{"GET", "network", "", `{"outbound_proxy":"http://private:private@proxy.example:3128/?token=private","allowed_hosts":["api.example"],"default_hosts":["api.x.ai"],"password":"private"}`,
+			`{"outbound_proxy":"http://proxy.example:3128","allowed_hosts":["api.example"],"default_hosts":["api.x.ai"]}`, 200},
+		{"PUT", "network", network, "", "", 204},
+		{"POST", "oauth/start", start, `{"flow_id":"F","mode":"pkce","authorize_url":"https://auth.example/authorize","state":"state","expires_at":"2026-12-27T00:00:00Z","code_verifier":"private","client_secret":"private"}`,
+			`{"flow_id":"F","mode":"pkce","authorize_url":"https://auth.example/authorize","state":"state","expires_at":"2026-12-27T00:00:00Z"}`, 200},
+		{"POST", "oauth/start", device, `{"flow_id":"D","mode":"device","verification_uri":"https://auth.example/device","user_code":"ABCD","interval_seconds":5,"expires_at":"2026-12-27T00:00:00Z","device_code":"private"}`,
+			`{"flow_id":"D","mode":"device","verification_uri":"https://auth.example/device","user_code":"ABCD","interval_seconds":5,"expires_at":"2026-12-27T00:00:00Z"}`, 200},
+		{"POST", "oauth/complete", complete, `{"account_id":"a","engine_family":"codex","status":"healthy","access_token":"private","refresh_token":"private","code":"write-only"}`,
+			`{"account_id":"a","engine_family":"codex","status":"healthy"}`, 200},
+		{"POST", "oauth/complete", `{"flow_id":"D"}`, `{"status":"pending","interval_seconds":10,"device_code":"private"}`,
+			`{"status":"pending","interval_seconds":10}`, 202},
+		{"POST", "accounts/b/test", "", `{"ok":false,"status_code":403,"latency_ms":15,"message":"authentication failed","api_key":"private"}`,
+			`{"ok":false,"status_code":403,"latency_ms":15,"message":"authentication failed"}`, 200},
+		{"POST", "accounts/a%20b/test", "", `{"ok":true,"status_code":200,"latency_ms":143,"message":"private","api_key":"private"}`,
+			`{"ok":true,"status_code":200,"latency_ms":143,"message":"OK"}`, 200},
+		{"POST", "accounts/a/test", "", `{"ok":false,"status_code":401,"latency_ms":120,"message":"Bearer private"}`,
+			`{"ok":false,"status_code":401,"latency_ms":120,"message":"Unauthorized"}`, 200},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.method || r.URL.RequestURI() != "/control/"+tc.path || r.Header.Get("Authorization") != "Bearer control-key" || r.Header.Get("Cookie") != "" {
+					t.Errorf("wrong C1 request %s %s", r.Method, r.URL)
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != tc.body {
+					t.Error("wrong C1 body")
+				}
+				w.Header().Set("Set-Cookie", "secret=private")
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.upstream)
+			}))
+			defer upstream.Close()
+			f.admin = newAdminClient(upstream.URL, "control-key")
+			w := request(t, f.public, a, tc.method, "/api/admin/"+tc.path+"?ignored=1", tc.body, tc.status)
+			if w.Header().Get("Set-Cookie") != "" || strings.TrimSpace(w.Body.String()) != tc.want {
+				t.Fatalf("unexpected browser response %s", w.Body.String())
+			}
+		})
+	}
+}
+
+func TestGatewayAdminErrors(t *testing.T) {
+	f := setup(t)
+	a := f.register(t, "admin")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/control/oauth/complete":
+			http.Error(w, "private", 400)
+		case "/control/oauth/start":
+			io.WriteString(w, `{"authorize_url":"https://auth.example/?access_token=private"}`)
+		case "/control/network":
+			http.Error(w, "private", 500)
+		case "/control/accounts/a/test":
+			http.Redirect(w, r, "/control/leases", 307)
+		case "/control/quotas/default":
+			if r.Method != "GET" {
+				t.Error("invalid quota reached gateway")
+			}
+			io.WriteString(w, "private")
+		default:
+			t.Errorf("unexpected C1 request %s", r.URL)
+		}
+	}))
+	defer upstream.Close()
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"PUT", "network", "null", 400}, {"PUT", "quotas/default", "null", 400},
+		{"GET", "network", "", 502}, {"PUT", "network", `{"unknown":1}`, 400},
+		{"GET", "quotas/default", "", 502}, {"PUT", "quotas/default", `{"daily_api_micros":-1}`, 400},
+		{"PUT", "quotas/default", `{"requests_per_minute":-1}`, 400},
+		{"POST", "oauth/start", `{"pool_id":"p","engine_family":"codex"}`, 502},
+		{"POST", "oauth/start", `null`, 400}, {"POST", "oauth/complete", `{}{}`, 400},
+		{"POST", "oauth/complete", `{"flow_id":"F","code":"private"}`, 400},
+		{"POST", "accounts/a/test", "", 502}, {"POST", "accounts/..%2Fleases/test", "", 400},
+	} {
+		body := f.call(t, a, tc.method, "/api/admin/"+tc.path, tc.body, tc.status)
+		contains(t, body, false, "private", "control-key")
 	}
 }

@@ -436,3 +436,61 @@ func TestReadinessCancellation(t *testing.T) {
 	}
 	state(t, m, "waiting", contract.SandboxStopped)
 }
+
+func TestRuntimeUpdates(t *testing.T) {
+	root := t.TempDir()
+	m, f := setup(t, Config{SkillsRoot: root})
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	ctx := t.Context()
+	if _, err := m.Wake(ctx, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ValidateSkillsDir(t.TempDir()); err == nil {
+		t.Fatal("allowed a directory outside the host skills root")
+	}
+	cfg := Config{MemoryMB: 2048, CPUs: 0.75, SkillsDir: root, IdlePauseAfter: time.Minute, IdleStopAfter: 2 * time.Minute}
+	m.UpdateRuntime(cfg)
+	now = now.Add(time.Minute)
+	if err := m.Reap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "user", contract.SandboxPaused)
+	now = now.Add(time.Minute)
+	if err := m.Reap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state(t, m, "user", contract.SandboxStopped)
+	if _, err := m.Wake(ctx, "user"); err != nil {
+		t.Fatal(err)
+	}
+	run := f.commands("run")[1]
+	if !slices.Equal(values(run, "--memory"), []string{"2048m"}) || !slices.Equal(values(run, "--cpus"), []string{"0.75"}) ||
+		!slices.Contains(values(run, "-v"), root+":/opt/yumibot/skills:ro") {
+		t.Fatal("cold start missed new configuration")
+	}
+	// Race publication against real start and reaping paths.
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Go(func() {
+			next := cfg
+			if i%2 == 0 {
+				next.MemoryMB, next.CPUs, next.SkillsDir = 1024, 1, ""
+			}
+			m.UpdateRuntime(next)
+			if _, err := m.Wake(ctx, fmt.Sprintf("user%d", i)); err != nil {
+				t.Error(err)
+			}
+			if err := m.Reap(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for _, run := range f.commands("run")[2:] {
+		large := values(run, "--memory")[0] == "2048m"
+		if large != (values(run, "--cpus")[0] == "0.75") || large != (len(values(run, "-v")) == 3) {
+			t.Fatal("torn runtime snapshot")
+		}
+	}
+}

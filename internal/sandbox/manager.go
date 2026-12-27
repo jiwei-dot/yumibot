@@ -16,6 +16,7 @@ import (
 
 type Config struct {
 	Image, DataDir, SkillsDir     string
+	SkillsRoot                    string // optional operator-controlled boundary for host bind mounts
 	MemoryMB                      int
 	CPUs                          float64
 	PidsLimit                     int
@@ -27,6 +28,7 @@ type Config struct {
 }
 
 type Manager struct {
+	cfgMu sync.RWMutex
 	cfg   Config
 	users sync.Map // user ID -> *desktop
 	now   func() time.Time
@@ -75,6 +77,22 @@ func NewManager(cfg Config) *Manager {
 		cfg.DataDir, _ = filepath.Abs(cfg.DataDir)
 	}
 	return &Manager{cfg: cfg, now: time.Now}
+}
+
+// UpdateRuntime publishes the mutable settings together. Existing Docker
+// containers retain their original mounts and limits until a cold start.
+func (m *Manager) UpdateRuntime(cfg Config) {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	m.cfg.SkillsDir = cfg.SkillsDir
+	m.cfg.MemoryMB, m.cfg.CPUs = cfg.MemoryMB, cfg.CPUs
+	m.cfg.IdlePauseAfter, m.cfg.IdleStopAfter = cfg.IdlePauseAfter, cfg.IdleStopAfter
+}
+
+func (m *Manager) snapshot() Config {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	return m.cfg
 }
 
 var userIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
@@ -186,6 +204,7 @@ func (m *Manager) Reap(ctx context.Context) error {
 	}
 	var warm []candidate
 	var errs []error
+	cfg := m.snapshot()
 	now := m.now()
 	m.users.Range(func(_, v any) bool {
 		d := v.(*desktop)
@@ -197,7 +216,7 @@ func (m *Manager) Reap(ctx context.Context) error {
 			return true
 		}
 		idle := now.Sub(d.lastUsed)
-		if d.state == contract.SandboxRunning && idle >= m.cfg.IdlePauseAfter {
+		if d.state == contract.SandboxRunning && idle >= cfg.IdlePauseAfter {
 			if _, err := m.run(ctx, "pause", d.name()); err != nil {
 				errs = append(errs, err)
 				return true
@@ -205,7 +224,7 @@ func (m *Manager) Reap(ctx context.Context) error {
 			d.state = contract.SandboxPaused
 		}
 		if d.state == contract.SandboxPaused {
-			if idle >= m.cfg.IdleStopAfter {
+			if idle >= cfg.IdleStopAfter {
 				errs = append(errs, m.stop(ctx, d))
 			} else {
 				warm = append(warm, candidate{d, d.lastUsed})

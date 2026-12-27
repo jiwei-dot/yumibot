@@ -1,51 +1,108 @@
-# Zeno v2 — 轻量级多引擎 AI 云电脑工作台
+# YumiBot v3
 
-**Zeno** 为小规模用户（≤ 10 人）提供一台**毫秒级冻结/唤醒**的专属持久化 Linux 云电脑，以及类似 T3 Code 的**多会话、多引擎** AI 编程与桌面协作工作台：
+YumiBot 是面向小团队的自托管 AI 云电脑。每位用户有独立的 Linux 桌面、浏览器、工作区和多条会话，可以在网页里交给 Agent 执行任务，也可以通过 noVNC 接管桌面。管理员集中管理模型账号、访问策略和额度。
 
-- **多引擎统一接入（与 T3 Code 一致的宿主机子进程模式）**：同一工作台内无缝切换 **Codex**（`codex app-server`）、**Antigravity**（`antigravity acp` 常驻保热/闲置回收）、**Grok**（`grok -p --output-format stream-json`）与 **Claude**（`claude -p --output-format stream-json`）。四者都是直接拉起本机官方 CLI 的子进程，共享完全一致的受控隔离机制：空工作目录、禁用/拦截宿主机工具、仅通过单轮随机租约 Token 访问本地 `127.0.0.1` 的 MCP 与密钥代理，且均支持 `host_login` 与 `api_key` 两种凭证模式。
-- **多会话 + 跨引擎上下文交接**：每名用户可创建多个独立会话（Threads），每个会话支持多轮原生续聊；同一会话中途切换引擎时自动生成精简 `<context_handoff>` 交接上下文。
-- **轻量云电脑 + 两级休眠整盘持久化（方案 A+）**：Docker 只专心跑每名用户的专属桌面容器（`zeno-desktop-<用户名>`，XFCE4 + Chrome + x11vnc + `guest-agent`），`/workspace` 与 `/home/ubuntu` 独立持久挂载在宿主机硬盘：
-  - 短闲置自动 `docker pause` 冻在内存，再次唤醒 `docker unpause` **几十毫秒恢复**；
-  - 久置或超过热内存池上限（`ZENO_MAX_WARM`）按 LRU 自动 `docker stop` **释放 100% 内存且保留整块容器盘**，下次 `docker start` 1~2 秒无损恢复；
-  - 浏览器正在观看 noVNC 或接管时自动锁定，不会被误冻结；主动调用 `Reset` 可在保留 `/workspace` 与 `/home/ubuntu` 的前提下升级/重建桌面镜像。
-- **实时画面 + 一键接管**：前端集成 noVNC 实时画面与 AI 操作光标轨迹，人类可随时接管桌面（接管期间锁定防冻结）。
-- **平台统一凭证与隔离**：每名注册用户即独立空间；模型配置与加密密钥（AES-256-GCM）由管理员统一维护，既支持后台配置 API Key（经宿主机代理注入，密钥不进容器），也支持复用服务器本机登录态。
+一台 Linux 服务器就能运行完整服务。内置的 `gatewayd` 直接连接模型供应商，无需 `new-api`、个人电脑上的 CLI 登录态、外部数据库或出口代理。实际使用模型需要可用的供应商账号和网络连接。
 
-## 目录结构
+## 本地与 VPS 快速启动
 
-- `cmd/sandboxd` — 控制面主程序（SQLite WAL 存储 + 认证鉴权 + 桌面生命周期 + MCP/Key Proxy + 多引擎协调器 + HTTP/WS 服务）
-- `cmd/guest-agent` — 运行在云电脑容器内的静态 Go 代理（命令执行、文件读写、X11 键鼠/浏览器控制、截图）
-- `internal/store` — 单文件 SQLite WAL 数据层与平台加密凭证存储
-- `internal/auth` — 用户注册/登录、首个用户自动管理员、可选邮箱验证码
-- `internal/sandbox` — Docker 桌面容器生命周期、毫秒级冻/解、桌面执行锁与闲置冻结
-- `internal/mcp` — 基于单次随机租约 Token 鉴权的 JSON-RPC 2.0 MCP 网关
-- `internal/proxy` — 宿主机密钥注入反向代理（支持 Anthropic Messages、OpenAI 透传及双向协议转换）
-- `internal/engine` — 统一多引擎协调器与 `Codex` / `Antigravity` / `Claude` / `Grok` 适配器
-- `internal/server` — REST API、WebSocket 事件流、noVNC TCP 代理与前端静态托管
-- `web/` — Vite + React + TypeScript 工作台前端（构建输出至 `internal/server/dist`）
-- `docker/` — 桌面镜像（`Dockerfile.sandbox`）
+在 Linux x86-64 主机上安装 Docker Engine、支持 `dockerfile_inline` 的 Docker Compose v2.17+、Git 和 OpenSSL。当前桌面镜像使用 amd64 版 Chrome。使用标准 rootful Docker 和本机 Unix socket，确保当前用户能运行 `docker info`。构建时需要访问镜像仓库、Go 模块、npm、系统软件源和 Chrome 下载站。
 
-## 本地开发与构建
+在仓库根目录执行一次初始化。若已有部署，请保留原来的密钥和数据。桌面和控制面以 UID 1000 访问工作区，建议使用专用主机。
 
 ```bash
-export PATH=/home/jiwei/.local/node/bin:/home/jiwei/.local/go/bin:$PATH
+sudo install -d -m 0700 -o 1000 -g 1000 /srv/yumibot/data
+sudo install -d -m 0755 /srv/yumibot/skills
 
-# 1. 构建前端
-npm --prefix web install
-npm --prefix web run build
-
-# 2. 运行后端测试并编译
-go test ./...
-go build -o ./bin/sandboxd ./cmd/sandboxd
-
-# 3. 启动（默认监听 127.0.0.1:8090）
-./bin/sandboxd
+# 仅首次安装时生成。已有 .env 时拒绝覆盖。
+(
+  set -euC
+  umask 077
+  bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+  test -n "$bridge"
+  {
+    echo "GATEWAY_MASTER_KEY=$(openssl rand -base64 32)"
+    echo "GATEWAY_CONTROL_SECRET=$(openssl rand -hex 32)"
+    echo "DOCKER_GID=$(stat -c %g /var/run/docker.sock)"
+    echo "DOCKER_BRIDGE_IP=$bridge"
+    echo "SECURE_COOKIES=false"
+  } > .env
+)
 ```
 
-## 公网部署
-
-使用 `./scripts/deploy-public.sh` 一键构建前端与二进制，配合 [deploy/Caddyfile.example](deploy/Caddyfile.example)（或 [deploy/nginx.conf.example](deploy/nginx.conf.example)）与 [deploy/zeno.service](deploy/zeno.service) 暴露 HTTPS/WSS，完成后运行：
+启动服务并检查网页。首次构建桌面镜像可能需要几分钟。
 
 ```bash
-./scripts/smoke-check.sh http://127.0.0.1:8090
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps -a
+curl -fsS http://127.0.0.1:8090/ >/dev/null
+```
+
+`sandbox-image` 正常完成后显示 `Exited (0)`。它只负责构建 `yumibot-sandbox:latest`，用户第一次唤醒桌面时由 `sandboxd` 创建真实容器。
+
+1. 本地打开 [http://127.0.0.1:8090](http://127.0.0.1:8090)。VPS 首次部署时可在自己的电脑上执行 `ssh -N -L 8090:127.0.0.1:8090 user@your-server`，再访问同一网址。
+2. **第一个注册用户自动成为管理员。** 先在本地入口完成注册，再开放团队访问。注册接口默认开放，请在入口限制可访问的用户或网络。
+3. 在 Settings 的 Providers 中配置账号池和供应商。可使用 API Key 或供应商支持的订阅授权。使用 API Key 时设置正数的单次预留额度，例如 500000 微美元等于 0.50 美元。通过 Test 检查连通性。
+4. 在 Users & Quotas 确认默认额度和个人覆盖值。在 System & Network 将已配账号的引擎放到 Auto 顺序首位。选择 Wake 检查桌面，再创建会话发送一条消息。
+
+### VPS 使用 HTTPS
+
+将域名指向服务器，在同一台主机的 HTTPS 入口转发到 `127.0.0.1:8090`，保留 Host 和 WebSocket 升级。以下为 Caddy 配置示例。
+
+```caddyfile
+work.example.com {
+    reverse_proxy 127.0.0.1:8090
+}
+```
+
+将 `.env` 中的 `SECURE_COOKIES` 改为 `true`，执行 `docker compose up -d sandboxd` 后使用 HTTPS 登录。只向团队开放 HTTPS 入口。管理端口和桌面端口均无需公网入站规则。
+
+| 变量 | 用途 |
+| --- | --- |
+| `GATEWAY_MASTER_KEY` | 32 个随机字节的标准 Base64 编码。仅注入网关，恢复账号库时必须使用原密钥。 |
+| `GATEWAY_CONTROL_SECRET` | 至少 32 字节，独立生成。仅控制面和网关共享，用于认证 C1。 |
+| `SECURE_COOKIES` | Compose 默认 `true`。上面的首次安装脚本为回环 HTTP 调试设为 `false`。 |
+| `DOCKER_GID` | 宿主机 Docker socket 的数字组 ID。 |
+| `DOCKER_BRIDGE_IP` | Docker 默认网桥的 IPv4 网关地址，应与 `host-gateway` 一致。用于 C3 和 C4。 |
+| `SANDBOXD_ADDR` | Web 监听地址，默认 `127.0.0.1:8090`。 |
+
+## 架构与隔离
+
+| 组件 | 职责与边界 |
+| --- | --- |
+| `sandboxd` | 托管构建好的 Web UI、REST、WebSocket 和 noVNC，管理会话、权限、短期票据和桌面。独占 `/srv/yumibot/data/zeno.db`。使用主机网络连接只绑定主机回环的动态 C2 与 VNC 端口。 |
+| `gatewayd` | 独占 `gateway-db` 卷里的 `gateway.db`，负责账号凭证加密、OAuth、账号轮换、限额与用量。独立网桥允许访问上游 HTTPS。C1 只监听网关容器内的 `127.0.0.1:9091`，由 `control-socket` 在同一网络命名空间转接到私有 Unix socket。 |
+| 用户桌面 | 每人单独的 Docker 网络、XFCE、Chrome 和 `turn-runner`。Claude、Codex、Grok 和 Gemini 通过引擎适配器使用短期票据访问 C3（网桥端口 9090）。协作开启后，持有对应票据的任务可以访问 C4（网桥端口 8091）的 `delegate_task`。 |
+
+- 默认每个桌面 4096 MiB、2 CPU。空闲 10 分钟暂停，累计空闲 60 分钟停止。运行中的任务和已连接的 VNC 会话保持活跃。管理员修改休眠时间后下一轮扫描生效，资源和挂载在下次冷启动或 Reset 时生效。Reset 保留 `/workspace` 和 `/home/ubuntu` 两个持久化目录。
+- 可在宿主机的 `/srv/yumibot/skills` 下放置公开给所有桌面的技能文件。在设置中填写该目录或其子目录的绝对路径，即可只读挂载到 `/opt/yumibot/skills`。留空关闭。容器与宿主机使用相同的绝对路径，便于 Docker 正确解析绑定挂载。
+- Auto 按保存的顺序选第一个已注册的引擎适配器，默认依次为 Claude、Codex、Grok、Gemini。账号轮换由网关在同一引擎内完成。三个全局策略分别控制手动选模型、执行细节和多 Agent 协作。
+- 只有 `sandboxd` 挂载 Docker socket。该权限等同宿主机管理权限，请保护管理员账号、宿主机和 `.env`。桌面无 Docker socket 或供应商登录目录。工作区文件操作经 `internal/fsroot`，对话历史和实时事件统一经 `internal/policy.Project`。
+- 每用户网络和容器隔离不能替代防火墙。部署前限制桌面对宿主机管理服务、内网和云元数据地址的访问，仅放行必要的网关、协作端点和公共网络。Docker 共享宿主机内核，建议在专用节点上为受信任团队运行。
+
+详见[架构与边界](docs/architecture.md)和[组件契约](docs/implementation-plan.md)。
+
+## 运维与迁移
+
+通过 `docker compose logs --tail=100 sandboxd gatewayd control-socket` 排查启动问题。升级代码后执行 `docker compose up -d --build`。用户桌面由控制面单独管理，Compose 停机后仍可能运行。
+
+迁移前先结束任务，停止服务和用户桌面，确认没有进程写入数据目录。备份整个 `/srv/yumibot/data`、技能目录和 `yumibot_gateway-db` 卷，并单独安全保管 `.env`。不要使用 `docker compose down -v` 删除持久卷。在新服务器恢复数据及文件所有权，使用原主密钥，重新获取 Docker 组 ID 和网桥地址，再按上面的命令启动。
+
+## 开发与 CI
+
+使用 Go 1.27、Node.js 24 和支持 CGO 的 C 编译器。以下命令与仓库 CI 的检查范围一致。
+
+```bash
+npm --prefix web ci
+npm --prefix web run build
+node --test web/tests/events.test.mjs
+export CGO_ENABLED=0
+go test -v ./internal/archcheck/...
+go test ./...
+CGO_ENABLED=1 go test -race ./...
+go vet ./...
+for cmd in sandboxd gatewayd turn-runner; do
+  go build -o "/tmp/$cmd" "./cmd/$cmd"
+done
 ```
