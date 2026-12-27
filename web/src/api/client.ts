@@ -1,5 +1,7 @@
-import type { Account, Attachment, Bootstrap, Directory, Pool, Quota, Sandbox,
-  Thread, Turn, TurnInput, Usage, User } from "./types"
+import type {
+  Account, AccountTest, Attachment, Bootstrap, ConnectedAccount, Directory, NetworkSettings,
+  OAuthComplete, OAuthFlow, OAuthStart, Pool, Quota, RuntimeSettings, Sandbox, Thread, Turn, TurnInput, Usage, User,
+} from "./types"
 
 const encode = encodeURIComponent
 
@@ -18,7 +20,7 @@ async function request<T = void>(path: string, method = "GET", data?: unknown): 
     let message = "Couldn’t complete that request. Please try again."
     try {
       const error = JSON.parse(payload).error
-      if (typeof error?.message === "string" && !path.startsWith("/admin/accounts")) {
+      if (typeof error?.message === "string" && !/^\/admin\/(accounts|oauth)/.test(path)) {
         message = error.message
       }
     } catch { /* Never expose raw server errors. */ }
@@ -58,11 +60,29 @@ export const api = {
 type Settings = Pick<Bootstrap, "policy" | "allowed_models">
 type Credential = { api_key: string } | { access_token: string; refresh_token?: string }
 
+export function oauthCompletion(flow: OAuthFlow, input: string): OAuthComplete {
+  const flow_id = flow.flow_id
+  if (flow.mode === "device") return { flow_id }
+  const code = input.trim()
+  if (/^https?:\/\//i.test(code)) return { flow_id, callback_url: code }
+  return { flow_id, code, state: flow.state }
+}
+
 export const admin = {
   policy: () => request<Settings>("/admin/policy"),
   savePolicy: (data: Settings) => request("/admin/policy", "PUT", data),
   users: () => request<{ users: User[] }>("/admin/users"),
   quota: (id: string, data: Quota) => request("/admin/quotas/" + encode(id), "PUT", data),
+  defaultQuota: () => request<Quota>("/admin/quotas/default"),
+  saveDefaultQuota: (data: Quota) => request("/admin/quotas/default", "PUT", data),
+  network: () => request<NetworkSettings>("/admin/network"),
+  saveNetwork: ({ outbound_proxy, allowed_hosts }: Omit<NetworkSettings, "default_hosts">) =>
+    request("/admin/network", "PUT", { outbound_proxy, allowed_hosts }),
+  runtime: () => request<RuntimeSettings>("/admin/runtime"),
+  saveRuntime: (data: RuntimeSettings) => request("/admin/runtime", "PUT", data),
+  startOAuth: (data: OAuthStart) => request<OAuthFlow>("/admin/oauth/start", "POST", data),
+  completeOAuth: (data: OAuthComplete) => request<ConnectedAccount>("/admin/oauth/complete", "POST", data),
+  testAccount: (id: string) => request<AccountTest>(`/admin/accounts/${encode(id)}/test`, "POST"),
   usage: () => request<{ usage: Usage }>("/admin/usage").then(result => result.usage),
   pools: () => request<{ pools: Pool[] }>("/admin/pools").then(result => result.pools),
   accounts: () => request<{ accounts: Account[] }>("/admin/accounts").then(result => result.accounts),

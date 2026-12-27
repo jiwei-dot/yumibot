@@ -11,11 +11,11 @@ interface Props {
   current?: string
   select: (id?: string) => void
   remove: (id: string) => Promise<void>
-  admin: () => void
+  openSettings: () => void
   logout: () => void
 }
 
-export function Sidebar({ user, threads, current, select, remove, admin, logout }: Props) {
+export function Sidebar({ user, threads, current, select, remove, openSettings, logout }: Props) {
   return (
     <aside className="flex h-full flex-col gap-4 bg-muted px-3 py-4">
       <div className="flex h-8 items-center gap-2 px-2 font-semibold tracking-tight">
@@ -40,15 +40,17 @@ export function Sidebar({ user, threads, current, select, remove, admin, logout 
           </div>
         ))}
       </nav>
+      {user.role === "admin" && (
+        <Button variant="outline" className="justify-start rounded-xl" aria-haspopup="dialog" onClick={openSettings}>
+          <Settings2 /> Settings
+        </Button>
+      )}
       <Separator />
       <div className="flex items-center gap-1">
         <span className="grid size-8 place-items-center rounded-full border bg-background text-sm font-medium uppercase">
           {user.username.slice(0, 1)}
         </span>
         <span className="ml-1 flex-1 truncate text-sm font-medium">{user.username}</span>
-        {user.role === "admin" && (
-          <Button size="icon-sm" variant="ghost" title="Admin settings" aria-label="Admin settings" onClick={admin}><Settings2 /></Button>
-        )}
         <Button size="icon-sm" variant="ghost" title="Sign out" aria-label="Sign out" onClick={logout}><LogOut /></Button>
       </div>
     </aside>

@@ -1,52 +1,62 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { RefreshCw } from "lucide-react"
 import { admin } from "@/api/client"
-import type { Usage } from "@/api/types"
 import { Button } from "@/components/ui/button"
-import { reportError } from "@/lib/utils"
+import { useSettings } from "./useSettings"
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 })
 
 export function UsageOverview() {
-  const [usage, setUsage] = useState<Usage>()
-  const [busy, setBusy] = useState(false)
-  function refresh() {
-    setBusy(true)
-    admin.usage().then(setUsage).catch(reportError).finally(() => setBusy(false))
-  }
-  useEffect(refresh, [])
+  const [limit, setLimit] = useState(50)
+  const { data: usage, refresh, fallback } = useSettings(admin.usage)
+  if (!usage) return fallback
+
+  const totals = [
+    ["API cost", dollars.format(usage.cost_micros / 1e6)],
+    ["Input tokens", usage.input_tokens.toLocaleString()],
+    ["Output tokens", usage.output_tokens.toLocaleString()],
+  ]
+  const attempts = usage.attempts ?? []
+  const recent = attempts.slice(-limit).reverse()
 
   return (
-    <section className="space-y-4 text-sm">
-      <div className="flex items-center justify-between">
-        <h3 className="font-medium">Token usage and cost</h3>
-        <Button size="icon-sm" variant="outline" aria-label="Refresh usage" disabled={busy} onClick={refresh}><RefreshCw /></Button>
-      </div>
-      {usage && (
-        <div className="overflow-auto">
+    <section className="space-y-5">
+      <header className="flex items-center justify-between">
+        <h3 className="text-base font-semibold tracking-tight">Consumption</h3>
+        <Button size="icon-sm" variant="outline" aria-label="Refresh usage" onClick={refresh}><RefreshCw /></Button>
+      </header>
+      <dl className="grid gap-3 sm:grid-cols-3">
+        {totals.map(([name, value]) => (
+          <div key={name} className="flex items-center justify-between rounded-xl border p-4 shadow-xs sm:block">
+            <dt className="text-muted-foreground">{name}</dt>
+            <dd className="text-lg font-semibold tracking-tight tabular-nums wrap-anywhere">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <h3 className="font-medium">Recent attempts</h3>
+      {recent.length ? (
+        <div className="overflow-auto rounded-xl border">
           <table className="w-full text-right whitespace-nowrap tabular-nums">
-            <thead className="text-muted-foreground">
-              <tr className="border-b [&>th]:p-2 [&>th]:font-normal">
-                <th className="text-left">Engine</th><th>Input</th><th>Output</th><th>Cost</th>
+            <thead className="bg-muted text-muted-foreground">
+              <tr className="[&>th]:p-3 [&>th]:font-normal">
+                <th className="text-left">Engine</th><th>Status</th><th>Input</th><th>Output</th><th>Cost</th>
               </tr>
             </thead>
             <tbody>
-              {(usage.attempts ?? []).map(row => (
-                <tr key={row.id} className="border-b [&>td]:p-2">
-                  <td className="text-left">{row.engine} <span className="text-xs text-muted-foreground">{row.status}</span></td>
+              {recent.map(row => (
+                <tr key={row.id} className="border-t [&>td]:p-3">
+                  <td className="text-left">{row.engine}</td>
+                  <td className="text-muted-foreground">{row.status}</td>
                   <td>{row.input_tokens.toLocaleString()}</td><td>{row.output_tokens.toLocaleString()}</td>
                   <td>{dollars.format(row.cost_micros / 1e6)}</td>
                 </tr>
               ))}
             </tbody>
-            <tfoot className="font-medium">
-              <tr className="[&>td]:p-2">
-                <td className="text-left">Total</td><td>{usage.input_tokens.toLocaleString()}</td>
-                <td>{usage.output_tokens.toLocaleString()}</td><td>{dollars.format(usage.cost_micros / 1e6)}</td>
-              </tr>
-            </tfoot>
           </table>
         </div>
+      ) : <p className="rounded-xl border border-dashed p-4 text-muted-foreground">No requests yet.</p>}
+      {attempts.length > limit && (
+        <Button size="sm" variant="outline" onClick={() => setLimit(limit + 50)}>Show older attempts</Button>
       )}
     </section>
   )

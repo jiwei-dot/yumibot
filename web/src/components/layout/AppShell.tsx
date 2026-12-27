@@ -23,7 +23,7 @@ export function AppShell({ config, reload, logout }: Props) {
   const [desktop, setDesktop] = useState(wide.matches)
   const [sidebar, setSidebar] = useState(wide.matches)
   const [cloud, setCloud] = useState(false)
-  const [admin, setAdmin] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [threads, setThreads] = useState<Thread[]>()
   // Creating a chat on first upload keeps the draft mounted. Explicit navigation resets it.
   const [{ id: current, key }, setSelection] = useState<{ id?: string; key: number }>({ key: 0 })
@@ -57,8 +57,13 @@ export function AppShell({ config, reload, logout }: Props) {
     if (current === id) select()
   }
 
+  function openSettings() {
+    if (!desktop) setSidebar(false)
+    setSettingsOpen(true)
+  }
+
   const nav = <Sidebar user={config.user} threads={threads ?? []} current={current}
-    select={select} remove={remove} logout={logout} admin={() => { if (!desktop) setSidebar(false); setAdmin(true) }} />
+    select={select} remove={remove} logout={logout} openSettings={openSettings} />
   const computer = <CloudPanel initial={config.sandbox} close={() => setCloud(false)} />
 
   return (
@@ -96,8 +101,8 @@ export function AppShell({ config, reload, logout }: Props) {
           <SheetTitle className="sr-only">Cloud computer</SheetTitle>{computer}
         </SheetContent>
       </Sheet>}
-      {config.user.role === "admin" && admin && <Suspense>
-        <AdminDrawer close={() => setAdmin(false)} reload={reload} />
+      {config.user.role === "admin" && settingsOpen && <Suspense>
+        <AdminDrawer close={() => setSettingsOpen(false)} reload={reload} />
       </Suspense>}
     </div>
   )

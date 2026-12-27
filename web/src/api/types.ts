@@ -102,3 +102,66 @@ export interface Usage {
   output_tokens: number
   attempts: (Omit<Usage, "attempts"> & { id: string; engine: string; status: string })[]
 }
+
+export interface NetworkSettings {
+  outbound_proxy: string
+  allowed_hosts: string[]
+  default_hosts: string[]
+}
+
+export interface RuntimeSettings {
+  skills_dir: string
+  memory_mb: number
+  cpus: number
+  idle_pause_minutes: number
+  idle_stop_minutes: number
+  auto_engine_order: string[]
+}
+
+export interface AccountTest {
+  ok: boolean
+  status_code: number
+  latency_ms: number
+  message: string
+}
+
+export type OAuthMode = "pkce" | "device"
+
+export interface OAuthStart {
+  pool_id: string
+  engine_family: string
+  mode?: OAuthMode
+  label?: string
+  authorize_url?: string
+  token_url?: string
+  device_url?: string
+  client_id?: string
+  redirect_uri?: string
+  scopes?: string[]
+  base_url?: string
+  priority?: number
+}
+
+export interface OAuthFlow {
+  flow_id: string
+  mode: OAuthMode
+  authorize_url?: string
+  state?: string
+  verification_uri?: string
+  user_code?: string
+  interval_seconds?: number
+  expires_at: string
+}
+
+export interface OAuthComplete {
+  flow_id: string
+  callback_url?: string
+  code?: string
+  state?: string
+}
+
+export interface ConnectedAccount {
+  account_id: string
+  engine_family: string
+  status: string
+}
