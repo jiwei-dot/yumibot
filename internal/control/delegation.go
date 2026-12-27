@@ -188,6 +188,16 @@ func (o *Orchestrator) delegate(ctx context.Context, parent *task, req contract.
 	if err != nil {
 		return contract.DelegateResult{}, err
 	}
+	// An opaque lease echo is only identifiable here. Remove it before
+	// storing labels or handing the task to the child engine.
+	parent.tree.mu.Lock()
+	token := parent.leaseToken
+	parent.tree.mu.Unlock()
+	if token != "" {
+		prompt = strings.ReplaceAll(prompt, token, "[redacted]")
+		req.Title = strings.ReplaceAll(req.Title, token, "[redacted]")
+		req.Role = strings.ReplaceAll(req.Role, token, "[redacted]")
+	}
 	p := parent.turn
 	child := &task{parent: parent, tree: parent.tree, depth: parent.depth + 1, runner: parent.runner, turn: contract.Turn{
 		ID: uuid.NewString(), ParentTurnID: p.ID, RootTurnID: p.RootTurnID,

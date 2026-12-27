@@ -400,7 +400,8 @@ func TestDelegationMetadata(t *testing.T) {
 			defer f.o.CancelTurn("owner", root.spec.TurnID)
 			title, role := strings.Repeat("审", 120), strings.Repeat("查", 40)
 			req := contract.DelegateRequest{
-				Task: "review", Mode: contract.DelegateModeAsync, Title: "  " + title + "稿 ", Role: "\t" + role + "员 ",
+				Task: "review " + root.token() + " and " + root.token(), Mode: contract.DelegateModeAsync,
+				Title: "  " + title + "稿 ", Role: "\t" + role + "员 ",
 				Engine: contract.EngineAntigravity, Model: "gemini-4-neon", Effort: "high",
 			}
 			child, err := f.o.Delegate(t.Context(), root.token(), req)
@@ -411,13 +412,18 @@ func TestDelegationMetadata(t *testing.T) {
 			if err != nil || status.Title != title || status.Role != role {
 				t.Fatal(status, err)
 			}
-			receive(t, f.r.started).output <- "reviewed"
+			run := receive(t, f.r.started)
+			run.output <- "reviewed"
 			if _, err := f.o.WaitTasks(t.Context(), root.token(), contract.WaitTasksRequest{TaskIDs: []string{child.TaskID}}); err != nil {
 				t.Fatal(err)
 			}
 			f.s.mu.Lock()
 			defer f.s.mu.Unlock()
 			turn := f.s.turns[child.TaskID]
+			const want = "review [redacted] and [redacted]"
+			if f.s.prompts[child.TaskID] != want || run.spec.Stdin != want {
+				t.Fatal("parent lease was not scrubbed before persistence and launch")
+			}
 			if turn.Title != title || turn.Role != role || turn.Engine != req.Engine || turn.Model != req.Model || turn.Effort != req.Effort {
 				t.Fatal(turn)
 			}

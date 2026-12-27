@@ -239,7 +239,8 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	}
 	must(t, s.CreateTurn(ctx, child, "private"))
 	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning, ProviderThreadID: "session"}))
-	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "c", Sequence: 1, Kind: contract.EventAnswer, Text: "private", ProviderThreadID: "other"}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "c", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "c", Sequence: 2, Kind: contract.EventAnswer, Text: "private", ProviderThreadID: "other"}))
 	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 2, Kind: contract.EventAnswer, Text: "world"}))
 	f := &contract.AttachmentRef{ID: "f", UserID: a.ID, ThreadID: th.ID, Name: "file"}
 	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "r", Sequence: 3, Kind: contract.EventFile, File: f}))
@@ -259,6 +260,20 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	}
 	if _, err = s.Event(ctx, b.ID, th.ID, "r", 1); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
+	}
+	if _, err = s.Event(ctx, b.ID, th.ID, "c", 1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id   string
+		seq  int64
+		want string
+	}{{"r", 1, ""}, {"c", 1, "private"}, {"c", 2, ""}} {
+		in, err := s.Event(ctx, a.ID, th.ID, tc.id, tc.seq)
+		must(t, err)
+		if in.Prompt != tc.want {
+			t.Fatalf("turn %s sequence %d got prompt %q, want %q", tc.id, tc.seq, in.Prompt, tc.want)
+		}
 	}
 	next := root
 	next.ID, next.RootTurnID = "next", "next"

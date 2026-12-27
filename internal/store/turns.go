@@ -124,25 +124,28 @@ func (s *Store) Turn(ctx context.Context, userID, threadID, id string) (TurnReco
 
 // Event reads just the emitted sequence. A queued update must not announce
 // a later terminal state before the intervening answers have been sent.
+// Only a child's first event carries its prompt. REST restores it on reconnect.
 func (s *Store) Event(ctx context.Context, userID, threadID, id string, seq int64) (contract.ProjectionInput, error) {
 	t := contract.Turn{ID: id, UserID: userID, ThreadID: threadID}
 	e := contract.TurnEvent{TurnID: id, Sequence: seq}
+	var prompt string
 	var file, work []byte
 	err := s.db.QueryRowContext(ctx, `SELECT t.sandbox_id,COALESCE(t.parent_turn_id,''),t.root_turn_id,
  t.title,t.role,t.engine,t.model,t.effort,t.requested_mode,t.created_at,
  COALESCE((SELECT status FROM turn_events WHERE turn_id=t.id AND kind='status' AND sequence<=e.sequence ORDER BY sequence DESC LIMIT 1),t.status),
+ CASE WHEN t.parent_turn_id IS NOT NULL AND e.sequence=1 THEN t.prompt ELSE '' END,
  e.time,e.kind,e.status,e.text,e.provider_thread_id,e.file_json,e.work_json
  FROM turns t JOIN turn_events e ON t.id=e.turn_id
  WHERE t.user_id=? AND t.thread_id=? AND t.id=? AND e.sequence=?`, userID, threadID, id, seq).
 		Scan(&t.SandboxID, &t.ParentTurnID, &t.RootTurnID, &t.Title, &t.Role, &t.Engine, &t.Model, &t.Effort, &t.RequestedMode, &t.CreatedAt, &t.Status,
-			&e.Time, &e.Kind, &e.Status, &e.Text, &e.ProviderThreadID, &file, &work)
+			&prompt, &e.Time, &e.Kind, &e.Status, &e.Text, &e.ProviderThreadID, &file, &work)
 	if err != nil {
 		return contract.ProjectionInput{}, err
 	}
 	if err = decodeEventJSON(&e, file, work); err != nil {
 		return contract.ProjectionInput{}, err
 	}
-	return contract.ProjectionInput{Turn: &t, Events: []contract.TurnEvent{e}}, nil
+	return contract.ProjectionInput{Turn: &t, Prompt: prompt, Events: []contract.TurnEvent{e}}, nil
 }
 
 func (s *Store) history(ctx context.Context, userID, threadID string, id *string) ([]TurnRecord, error) {

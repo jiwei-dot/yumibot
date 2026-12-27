@@ -129,7 +129,7 @@ type task struct {
 	result      contract.DelegateResult // published by closing done
 	err         error
 	sequence    int64
-	leaseToken  string // scrub opaque bearer echoes before persistence
+	leaseToken  string // tree.mu guards delegation reads against cleanup
 }
 
 // Re-read the catalog after Acquire too: provisioning, visibility and policy
@@ -446,8 +446,11 @@ func (o *Orchestrator) stop(t *task, status contract.TurnStatus) {
 }
 
 func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string, cause error) {
-	t.leaseToken = ""
 	o.stop(t, status)
+	// Stop admitting children before clearing the token used to scrub them.
+	t.tree.mu.Lock()
+	t.leaseToken = ""
+	t.tree.mu.Unlock()
 	t.children.Range(func(_, v any) bool { <-v.(*task).done; return true })
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

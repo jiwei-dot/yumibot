@@ -71,8 +71,12 @@ func TestPolicyEnforcement(t *testing.T) {
 			if rest.CreatedAt != turn.CreatedAt || rest.TurnID != turn.ID || rest.Status != turn.Status || p.ShowExecutionDetails && (rest.Engine != turn.Engine || rest.Model != turn.Model || rest.Effort != turn.Effort) {
 				t.Fatal(rest)
 			}
-			history := Project(p, contract.ProjectionInput{Turn: &turn, Events: events})
+			const prompt = "Review this\nAuthorization: Bearer example\nAPI_KEY=example\nReport back"
+			history := Project(p, contract.ProjectionInput{Turn: &turn, Prompt: prompt, Events: events})
 			check("history", history)
+			if history.Prompt != prompt {
+				t.Fatal("root prompt changed", history.Prompt)
+			}
 			var live []contract.ProjectedEvent
 			for _, ev := range events {
 				out := ProjectEvent(p, turn, ev)
@@ -109,8 +113,11 @@ func TestPolicyEnforcement(t *testing.T) {
 			child.ID = "sub"
 			child.ParentTurnID = turn.ID
 			child.Title, child.Role = "Review\nAPI_KEY=TOPSECRET", "Bearer TOPSECRET"
-			out := Project(p, contract.ProjectionInput{Turn: &child, Events: []contract.TurnEvent{{TurnID: "sub", Kind: contract.EventAnswer, Text: "child answer"}}, Err: fmt.Errorf("%s", secret)})
+			out := Project(p, contract.ProjectionInput{Turn: &child, Prompt: prompt, Events: []contract.TurnEvent{{TurnID: "sub", Kind: contract.EventAnswer, Text: "child answer"}}, Err: fmt.Errorf("%s", secret)})
 			check("child", out)
+			if p.ShowExecutionDetails && out.Prompt != "Review this\n[redacted]\n[redacted]\nReport back" {
+				t.Fatal("unexpected child prompt", out.Prompt)
+			}
 			if p.ShowExecutionDetails && (out.Title != "Review\n[redacted]" || out.Role != "[redacted]" || out.Engine != child.Engine || out.Model != child.Model || out.Effort != child.Effort) {
 				t.Fatal(out)
 			}

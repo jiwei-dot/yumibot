@@ -449,10 +449,16 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 	child.Title, child.Role, child.Effort = "Inspect patch", "reviewer", "high"
 	child.CreatedAt = root.CreatedAt.Add(time.Second)
 	check(t, f.db.CreateTurn(t.Context(), root, "root prompt"))
-	check(t, f.db.CreateTurn(t.Context(), child, "private child prompt"))
+	check(t, f.db.CreateTurn(t.Context(), child, "private child prompt\nAuthorization: Bearer hidden-key\nAPI_KEY=hidden-value\nReport back"))
+	const childPrompt = `"prompt":"private child prompt\n[redacted]\n[redacted]\nReport back"`
+	other := contract.Turn{ID: "other", RootTurnID: "other", UserID: a.ID, ThreadID: f.create(t, a), Status: contract.TurnRunning}
+	check(t, f.db.CreateTurn(t.Context(), other, "unrelated"))
+	otherEvent := contract.TurnEvent{TurnID: other.ID, Sequence: 1, Kind: contract.EventAnswer, Text: "other user's answer"}
+	check(t, f.db.AppendEvent(t.Context(), otherEvent))
 	events := []contract.TurnEvent{
 		{TurnID: "main", Sequence: 1, Kind: contract.EventDetail, Text: "detail-log", Work: &contract.WorkDetail{ID: "cmd-1", Kind: "command", Phase: "running", Name: "Ran command", Target: "ls"}},
-		{TurnID: "child", Sequence: 1, Kind: contract.EventAnswer, Text: "child-output"},
+		{TurnID: "child", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning},
+		{TurnID: "child", Sequence: 2, Kind: contract.EventAnswer, Text: "child-output"},
 		{TurnID: "main", Sequence: 2, Kind: contract.EventProgress, Text: "shell-progress"},
 		{TurnID: "main", Sequence: 3, Kind: contract.EventError, Text: "secret-error"},
 		{TurnID: "main", Sequence: 4, Time: root.CreatedAt.Add(3 * time.Second), Kind: contract.EventAnswer, Text: "finished\nAuthorization: Bearer secret-key"},
@@ -472,6 +478,7 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 			contains(t, bootstrap, p.AllowModelSelection, `"allowed_models":["codex:gpt-5.4"]`)
 			contains(t, bootstrap, !p.AllowModelSelection, `"allowed_models":[]`)
 			endpoint := "/api/threads/" + th
+			f.call(t, a, "GET", endpoint, "", 404)
 			history := f.call(t, b, "GET", endpoint, "", 200)
 			contains(t, history, true, "root prompt", "created_at")
 			wantTimes := 1
@@ -483,10 +490,12 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 			}
 			conn := f.dial(t, b, "/api/events")
 			defer conn.Close()
+			otherConn := f.dial(t, a, "/api/events")
+			defer otherConn.Close()
 			// Simulate enqueued updates from before a policy change, and an
 			// unrelated user's update. Neither can bypass the live projection.
 			full := contract.ProductPolicy{ShowExecutionDetails: true}
-			f.Emit(a.ID, th, policy.ProjectEvent(full, root, events[4]))
+			f.Emit(a.ID, th, policy.ProjectEvent(full, child, events[1]))
 			for _, e := range events {
 				turn := root
 				if e.TurnID == child.ID {
@@ -494,21 +503,28 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 				}
 				f.Emit(b.ID, th, policy.ProjectEvent(full, turn, e))
 			}
+			f.Emit(a.ID, other.ThreadID, policy.ProjectEvent(full, other, otherEvent))
+			contains(t, readEvent(t, otherConn), true, otherEvent.Text)
 			var live string
 			for range len(events) {
 				msg := readEvent(t, conn)
+				if strings.Contains(msg, `"turn_id":"child"`) {
+					contains(t, msg, strings.Contains(msg, `"sequence":1`), `"prompt":`, childPrompt)
+				}
 				live += msg
 				if strings.Contains(msg, "finished") {
 					break
 				}
 			}
+			contains(t, live, p.ShowExecutionDetails, `"prompt":`)
 			for _, out := range []string{history, live} {
 				contains(t, out, true, "finished", "[redacted]", "request_failed")
-				contains(t, out, false, "private child prompt", "secret-key", "secret-error", "sandbox_id", "user_id")
+				contains(t, out, false, "hidden-key", "hidden-value", "secret-key", "secret-error", "sandbox_id", "user_id")
+				contains(t, out, p.ShowExecutionDetails, "private child prompt", childPrompt)
 				contains(t, out, p.ShowExecutionDetails, "codex", "private-model", "detail-log", "child-output", "shell-progress")
 				contains(t, out, p.ShowExecutionDetails, `"turn_id":"child"`, `"title":"Inspect patch"`, `"role":"reviewer"`, `"effort":"high"`)
 				contains(t, out, false, "Working…")
-				contains(t, out, true, `"created_at":"`+root.CreatedAt.Format(time.RFC3339Nano), `"time":"`+events[4].Time.Format(time.RFC3339Nano))
+				contains(t, out, true, `"created_at":"`+root.CreatedAt.Format(time.RFC3339Nano), `"time":"`+events[len(events)-1].Time.Format(time.RFC3339Nano))
 				contains(t, out, p.ShowExecutionDetails, `"parent_turn_id":"main"`, child.CreatedAt.Format(time.RFC3339Nano), `"work":{"id":"cmd-1"`, `"target":"ls"`)
 			}
 			f.call(t, b, "POST", endpoint+"/turns", `{"prompt":"test","model":"codex:gpt-5.3-codex"}`, 400)
@@ -539,11 +555,13 @@ func TestOrchestratorEmitAndDelegation(t *testing.T) {
 	contains(t, response, true, root.TurnID, `"engine":"codex"`, `"model":"gpt-5.4"`)
 	contains(t, readEvent(t, c), true, root.TurnID, "running")
 	contains(t, readEvent(t, c), true, "live detail")
+	token := "ticket-" + root.TurnID
 	delegate := func(want int) {
 		r := httptest.NewRequest("POST", "/internal/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{
-			"prompt":"private instructions","mode":"async","user_id":"forged","title":" Check changes ","role":" reviewer ",
+			"prompt":"private instructions `+token+`\nBearer hidden-key\nReport back","mode":"async","user_id":"forged",
+			"title":" Check changes `+token+` ","role":" reviewer `+token+` ",
 			"engine":"codex","model":"gpt-5.4","effort":"high"}}}`))
-		r.Header.Set("Authorization", "Bearer ticket-"+root.TurnID)
+		r.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		f.internal.ServeHTTP(w, r)
 		if w.Code != want {
@@ -559,6 +577,9 @@ func TestOrchestratorEmitAndDelegation(t *testing.T) {
 		t.Fatal(child)
 	}
 	running, detail := readEvent(t, c), readEvent(t, c)
+	saved, err := f.db.Turn(t.Context(), a.ID, th, child.TurnID)
+	check(t, err)
+	contains(t, saved.Prompt, false, token)
 	contains(t, running, true, `"kind":"status"`, `"created_at"`, `"time"`)
 	contains(t, detail, true, "live detail")
 	var thread struct{ Turns []json.RawMessage }
@@ -568,9 +589,13 @@ func TestOrchestratorEmitAndDelegation(t *testing.T) {
 	}
 	for _, out := range []string{running, detail, string(thread.Turns[1])} {
 		contains(t, out, true, child.TurnID, `"status":"running"`, `"parent_turn_id":"`+root.TurnID,
-			`"title":"Check changes"`, `"role":"reviewer"`, `"engine":"codex"`, `"model":"gpt-5.4"`, `"effort":"high"`)
-		contains(t, out, false, "private instructions")
+			`"title":"Check changes [redacted]"`, `"role":"reviewer [redacted]"`, `"engine":"codex"`, `"model":"gpt-5.4"`, `"effort":"high"`)
+		contains(t, out, false, token, "hidden-key", "forged", "delegate_task")
 	}
+	for _, out := range []string{running, string(thread.Turns[1])} {
+		contains(t, out, true, `"prompt":"private instructions [redacted]\n[redacted]\nReport back"`)
+	}
+	contains(t, detail, false, `"prompt"`)
 	f.call(t, a, "PUT", "/api/admin/policy", `{"policy":{},"allowed_models":[]}`, 200)
 	delegate(403)
 	f.call(t, a, "POST", "/api/turns/"+root.TurnID+"/cancel", "", 200)
