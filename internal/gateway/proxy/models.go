@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"slices"
@@ -20,7 +21,10 @@ import (
 	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 )
 
-const modelTTL = 5 * time.Minute
+const (
+	modelTTL      = 5 * time.Minute
+	maxModelBytes = 2 << 20
+)
 
 type modelCache struct {
 	server  *Server
@@ -97,6 +101,10 @@ func (c *modelCache) get(ctx context.Context, engine contract.EngineKind, refres
 		e.loading = make(chan struct{})
 		c.mu.Unlock()
 		models, err := c.server.discoverModels(ctx, engine)
+		if err != nil {
+			// Underlying storage or transport errors may include sensitive details.
+			log.Printf("gateway: %v engine=%s", errDiscovery, engine)
+		}
 		c.mu.Lock()
 		close(e.loading)
 		e.loading = nil
@@ -209,7 +217,7 @@ func (s *Server) httpModels(ctx context.Context, a store.Account) ([]modelcatalo
 		return nil, err
 	}
 	var models []modelcatalog.ModelOption
-	remaining := int64(2 << 20)
+	remaining := int64(maxModelBytes)
 	for range 32 {
 		resp, err := s.client.Do(req)
 		if err != nil {
@@ -385,51 +393,90 @@ func modelName(id string) string {
 func dshModels(body []byte) ([]modelcatalog.ModelOption, error) {
 	var page struct {
 		Data []struct {
-			ID     string `json:"id"`
-			Name   string `json:"name"`
-			Effort struct {
-				Levels  []string `json:"supported_levels"`
-				Default string   `json:"default_level"`
-			} `json:"effort"`
-			Capabilities struct {
-				Messages *bool `json:"anthropic_messages"`
-			} `json:"api_capabilities"`
-			Requirements struct {
-				Harness struct {
-					MinVersion string `json:"min_version"`
-				} `json:"deepseek-harness"`
-			} `json:"client_requirements"`
+			ID           string          `json:"id"`
+			Name         string          `json:"name"`
+			Capabilities json.RawMessage `json:"api_capabilities"`
+			Input        json.RawMessage `json:"input_modalities"`
+			Output       json.RawMessage `json:"output_modalities"`
+			Requirements json.RawMessage `json:"client_requirements"`
+			Effort       json.RawMessage `json:"effort"`
 		} `json:"data"`
 	}
 	if json.Unmarshal(body, &page) != nil || page.Data == nil {
 		return nil, errDiscovery
 	}
 	var models []modelcatalog.ModelOption
+	seen := make(map[string]bool)
 	for _, row := range page.Data {
-		// Older listings omit capabilities for the two built-in models.
-		supported := row.ID == "deepseek-flash" || row.ID == "deepseek-v4-pro"
-		if row.Capabilities.Messages != nil {
-			supported = *row.Capabilities.Messages
-		}
-		if !supported || !dshCompatible(row.Requirements.Harness.MinVersion) {
+		if seen[row.ID] || !dshMessages(row.ID, row.Capabilities) ||
+			!dshModalities(row.Input, "text", "image") || !dshModalities(row.Output, "text") {
 			continue
 		}
-		m := modelcatalog.ModelOption{ID: row.ID, Name: cmp.Or(strings.TrimSpace(row.Name), modelName(row.ID))}
-		for _, level := range row.Effort.Levels {
-			level = strings.ToLower(strings.TrimSpace(level))
-			switch level {
-			case "off", "low", "high", "max":
-				if !slices.Contains(m.Efforts, level) {
-					m.Efforts = append(m.Efforts, level)
-				}
+		if row.Requirements != nil {
+			var requirements *struct {
+				Harness struct {
+					MinVersion string `json:"min_version"`
+				} `json:"deepseek-harness"`
+			}
+			if json.Unmarshal(row.Requirements, &requirements) != nil || requirements == nil || !dshCompatible(requirements.Harness.MinVersion) {
+				continue
 			}
 		}
-		if def := strings.ToLower(strings.TrimSpace(row.Effort.Default)); slices.Contains(m.Efforts, def) {
-			m.DefaultEffort = def
-		}
+		seen[row.ID] = true
+		m := modelcatalog.ModelOption{ID: row.ID, Name: cmp.Or(strings.TrimSpace(row.Name), modelName(row.ID))}
+		m.Efforts, m.DefaultEffort = dshEfforts(row.Effort)
 		models = append(models, m)
 	}
 	return models, nil
+}
+
+func dshMessages(id string, raw json.RawMessage) bool {
+	// Older listings omit capabilities for the two built-in models.
+	if raw == nil || string(raw) == "null" {
+		return id == "deepseek-flash" || id == "deepseek-v4-pro"
+	}
+	var caps struct {
+		Messages map[string]any `json:"anthropic_messages"`
+	}
+	return json.Unmarshal(raw, &caps) == nil && caps.Messages != nil
+}
+
+func dshModalities(raw json.RawMessage, supported ...string) bool {
+	if raw == nil || string(raw) == "null" {
+		return true // Defaults to text for both input and output.
+	}
+	var modalities []string
+	return json.Unmarshal(raw, &modalities) == nil && slices.ContainsFunc(modalities, func(m string) bool {
+		return slices.Contains(supported, m)
+	})
+}
+
+func dshEfforts(raw json.RawMessage) ([]string, string) {
+	supported := []string{"off", "low", "high", "max"}
+	var effort struct {
+		Levels  []any `json:"supported_levels"`
+		Default any   `json:"default_level"`
+	}
+	var levels []string
+	if raw != nil && json.Unmarshal(raw, &effort) == nil {
+		for _, value := range effort.Levels {
+			level, _ := value.(string)
+			level = strings.ToLower(strings.TrimSpace(level))
+			if slices.Contains(supported, level) && !slices.Contains(levels, level) {
+				levels = append(levels, level)
+			}
+		}
+	}
+	if len(levels) == 0 {
+		// The harness advertises these for Messages models without effort metadata.
+		return supported, "high"
+	}
+	def, _ := effort.Default.(string)
+	def = strings.ToLower(strings.TrimSpace(def))
+	if !slices.Contains(levels, def) {
+		def = ""
+	}
+	return levels, def
 }
 
 var dshVersion = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)

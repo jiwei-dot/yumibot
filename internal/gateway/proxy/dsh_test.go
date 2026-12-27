@@ -139,62 +139,110 @@ func TestDSHInferenceAndFailover(t *testing.T) {
 	}
 }
 
+const dshListing = `{"data":[
+	{"id":"deepseek-flash","name":"DeepSeek-V4.1-Flash","context_window":1048576,"input_modalities":["text","image"],"output_modalities":["text"],
+	 "api_capabilities":{"anthropic_messages":{"system_prompt_update":"in-history","tool_update":"addition-only"}}},
+	{"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro","context_window":1048576,"api_capabilities":{"anthropic_messages":{}},
+	 "client_requirements":{"deepseek-harness":{"min_version":"0.2.2-rc.5"}}}
+]}`
+
 func TestDSHDiscoveryAndProbe(t *testing.T) {
 	s, _ := testServer(t)
 	addDSHGrant(t, s)
 	add(t, s, "private-api", contract.EngineDSH, contract.AuthAPIKey, 100)
 	h := s.Control("admin")
-	const models = `{"data":[
-		{"id":"deepseek-flash","name":"Flash","effort":{"supported_levels":["off","low","high","max","max","medium","--unsafe"],"default_level":"high"}},
-		{"id":"deepseek-v4-pro","client_requirements":{"deepseek-harness":{"min_version":"0.2.2-rc.5"}}},
-		{"id":"future","api_capabilities":{"anthropic_messages":true},"client_requirements":{"deepseek-harness":{"min_version":"0.2.2-rc.10"}}},
-		{"id":"unsupported","api_capabilities":{"anthropic_messages":false}},
-		{"id":"unknown"},
-		{"id":"--unsafe","api_capabilities":{"anthropic_messages":true}},
-		{"id":"new-model","name":"New","api_capabilities":{"anthropic_messages":true},"effort":{"supported_levels":["OFF","High"],"default_level":"low"}}
-	]}`
 	calls := 0
-	grant, status, body := true, 200, models
+	grant, status, body := true, 200, dshListing
 	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		calls++
 		checkDSHAuth(t, r, grant, "/models")
-		if r.Method != "GET" || r.Header.Get("Accept") != "application/json" {
+		if r.Method != "GET" || r.Header.Get("Accept") != "application/json" || r.UserAgent() != "deepseek-harness/0.2.2-rc.5" {
 			t.Fatal("wrong models request")
 		}
 		if body == "reject grant" {
-			grant, body = false, models
+			grant, body = false, dshListing
 			return response(200, `{"code":40003}`), nil
 		}
 		return response(status, body), nil
 	})
 	got := getModels(t, h, "dsh")
-	if len(got) != 3 || got[0].Name != "Flash" || !slices.Equal(got[0].Efforts, []string{"off", "low", "high", "max"}) || got[0].DefaultEffort != "high" ||
-		got[1].ID != "deepseek-v4-pro" || got[2].Name != "New" || !slices.Equal(got[2].Efforts, []string{"off", "high"}) || got[2].DefaultEffort != "" {
+	if len(got) != 2 || got[0].ID != "deepseek-flash" || got[0].Name != "DeepSeek-V4.1-Flash" ||
+		got[1].ID != "deepseek-v4-pro" || got[1].Name != "DeepSeek-V4-Pro" {
 		t.Fatal(got)
 	}
-	if len(getModels(t, h, "dsh")) != 3 || calls != 1 {
+	for _, m := range got {
+		if !slices.Equal(m.Efforts, []string{"off", "low", "high", "max"}) || m.DefaultEffort != "high" {
+			t.Fatal(m)
+		}
+	}
+	if len(getModels(t, h, "dsh")) != 2 || calls != 1 {
 		t.Fatal("not cached")
 	}
 	body = "reject grant"
-	if len(getModels(t, h, "dsh?refresh=1")) != 3 || calls != 3 {
+	if len(getModels(t, h, "dsh?refresh=1")) != 2 || calls != 3 {
 		t.Fatal("discovery did not fail over")
 	}
 	for _, id := range []string{"private-grant", "private-api"} {
 		grant = id == "private-grant"
-		for _, code := range []int{200, 400, 401, 404, 405, 429} {
-			status = code
+		for _, tc := range []struct {
+			code             int
+			payload, message string
+		}{
+			{200, dshListing, "upstream reachable"},
+			{200, strings.Repeat(" ", 40<<10) + dshListing, "upstream reachable"},
+			{200, `{"code":40003}`, "authentication failed"},
+			{200, "not JSON", "upstream rejected probe"},
+			{200, `{"data":{}}`, "upstream rejected probe"},
+			{200, `{"error":"unavailable"}`, "upstream rejected probe"},
+			{200, dshListing + strings.Repeat(" ", 2<<20), "upstream rejected probe"},
+			{400, "", "upstream rejected probe"},
+			{401, "", "authentication failed"},
+			{404, "", "upstream rejected probe"},
+			{405, "", "upstream rejected probe"},
+			{429, "", "upstream rejected probe"},
+		} {
+			status, body = tc.code, tc.payload
 			w := send(h, "POST", "/control/accounts/"+id+"/test", "admin", "")
 			var probe probeResult
-			if json.Unmarshal(w.Body.Bytes(), &probe) != nil || probe.OK != (code == 200) || probe.StatusCode != code {
-				t.Fatal(w.Body.String())
+			if json.Unmarshal(w.Body.Bytes(), &probe) != nil || probe.OK != (tc.message == "upstream reachable") || probe.StatusCode != tc.code || probe.Message != tc.message {
+				t.Fatalf("%s expected %d %q, got %s", id, tc.code, tc.message, w.Body.String())
 			}
 		}
 	}
-	for _, raw := range []string{`{"id":"deepseek-flash","api_capabilities":{"anthropic_messages":false}}`, `{"id":"deepseek-v4-pro","client_requirements":{"deepseek-harness":{"min_version":"0.2.2"}}}`} {
-		got, err := dshModels([]byte(`{"data":[` + raw + `]}`))
-		if err != nil || len(got) != 0 {
-			t.Fatal("incompatible built-in", got, err)
-		}
+}
+
+func TestDSHModelFiltering(t *testing.T) {
+	const listing = `{"data":[
+		{"id":"deepseek-flash","api_capabilities":{}},
+		{"id":"deepseek-flash","api_capabilities":{"anthropic_messages":false}},
+		{"id":"deepseek-flash","api_capabilities":{"anthropic_messages":null}},
+		{"id":"deepseek-flash","api_capabilities":{"anthropic_messages":true}},
+		{"id":"deepseek-flash","api_capabilities":{"anthropic_messages":[]}},
+		{"id":"deepseek-flash","api_capabilities":{"anthropic_messages":"yes"}},
+		{"id":"deepseek-flash","api_capabilities":{"anthropic_messages":1}},
+		{"id":"deepseek-flash","api_capabilities":[]},
+		{"id":"unknown"},
+		{"id":"unknown-null","api_capabilities":null},
+		{"id":"deepseek-flash","output_modalities":["image"]},
+		{"id":"deepseek-flash","input_modalities":["audio"]},
+		{"id":"deepseek-flash","input_modalities":[]},
+		{"id":"deepseek-flash","output_modalities":"text"},
+		{"id":"deepseek-flash","input_modalities":{}},
+		{"id":"deepseek-flash","client_requirements":false},
+		{"id":"deepseek-v4-pro","client_requirements":{"deepseek-harness":{"min_version":"0.2.2"}}},
+		{"id":"future","api_capabilities":{"anthropic_messages":{}},"client_requirements":{"deepseek-harness":{"min_version":"0.2.2-rc.10"}}},
+		{"id":"new-model","input_modalities":["image"],"api_capabilities":{"anthropic_messages":{}},
+		 "effort":{"supported_levels":["OFF","High","high","medium","--unsafe"],"default_level":"low"}},
+		{"id":"deepseek-flash","name":"First","effort":{"supported_levels":["low","max"],"default_level":"max"}},
+		{"id":"deepseek-v4-pro","api_capabilities":null,"input_modalities":null,"output_modalities":null,"effort":{"supported_levels":["medium"]}},
+		{"id":"deepseek-flash","name":"Duplicate"}
+	]}`
+	got, err := dshModels([]byte(listing))
+	if err != nil || len(got) != 3 || got[0].ID != "new-model" || got[0].Name != "new model" ||
+		!slices.Equal(got[0].Efforts, []string{"off", "high"}) || got[0].DefaultEffort != "" ||
+		got[1].Name != "First" || !slices.Equal(got[1].Efforts, []string{"low", "max"}) || got[1].DefaultEffort != "max" ||
+		got[2].ID != "deepseek-v4-pro" || !slices.Equal(got[2].Efforts, []string{"off", "low", "high", "max"}) || got[2].DefaultEffort != "high" {
+		t.Fatal(got, err)
 	}
 }
 

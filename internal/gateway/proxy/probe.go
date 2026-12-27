@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	"github.com/jiwei/agent-sandbox/internal/gateway/oauth"
 	"github.com/jiwei/agent-sandbox/internal/gateway/pool"
 	"github.com/jiwei/agent-sandbox/internal/gateway/store"
 )
@@ -60,13 +61,21 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	result.StatusCode = resp.StatusCode
 	if a.Engine == contract.EngineDSH && resp.StatusCode == http.StatusOK {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelBytes+1))
 		if err != nil {
 			result.Message = "connection failed"
 			return
 		}
+		if len(body) > maxModelBytes {
+			result.Message = "upstream rejected probe"
+			return
+		}
 		if pool.ClassifyDSH(resp.StatusCode, body) == pool.Unauthorized {
 			result.Message = "authentication failed"
+			return
+		}
+		if _, err := dshModels(body); err != nil {
+			result.Message = "upstream rejected probe"
 			return
 		}
 	}
@@ -102,6 +111,8 @@ func modelsRequest(ctx context.Context, a store.Account, c store.Credential) (*h
 	}
 	if a.Engine == contract.EngineClaude {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
+	} else if a.Engine == contract.EngineDSH {
+		req.Header.Set("User-Agent", "deepseek-harness/"+oauth.DSHVersion)
 	}
 	req.Header.Set("Accept", "application/json")
 	applyCredential(req, a, c)
