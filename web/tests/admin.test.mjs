@@ -59,3 +59,17 @@ test("credential-bearing endpoints never echo rejected payloads in errors", asyn
     await assert.rejects(operation({}), error => !error.message.includes("sensitive"))
   }
 })
+
+test("each permission PUT preserves the other switches and the saved model list", async t => {
+  const policy = { allow_model_selection: true, show_execution_details: false, allow_multi_agent: true }
+  const settings = { policy, allowed_models: ["manual"] }
+  const sent = mockRequests(t, [settings])
+  const current = await admin.policy()
+  for (const key of Object.keys(policy)) {
+    const next = { ...current, policy: { ...current.policy, [key]: !current.policy[key] } }
+    await admin.savePolicy(next)
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/policy", {
+      policy: { ...policy, [key]: !policy[key] }, allowed_models: ["manual"],
+    }])
+  }
+})

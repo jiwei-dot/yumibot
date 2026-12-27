@@ -14,7 +14,7 @@ export default function MarkdownAnswer({ text, live }: { text: string; live: boo
   }, [hasCode])
 
   return (
-    <Streamdown className="min-w-0 space-y-4 text-[15px] leading-7 [overflow-wrap:anywhere]"
+    <Streamdown className="min-w-0 space-y-3 text-[13px] leading-[1.65] [overflow-wrap:anywhere]"
       mode={live ? "streaming" : "static"} isAnimating={live}
       animated={live && !matchMedia("(prefers-reduced-motion: reduce)").matches}
       plugins={plugins} controls={{ code: { copy: true, download: false } }}>

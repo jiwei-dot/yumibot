@@ -17,8 +17,8 @@ const Message = memo(function Message({ turn, details }: { turn: Turn; details: 
   const error = turn.error?.message || events.findLast(e => e.kind === "error")?.text
 
   return (
-    <article className="space-y-4">
-      {turn.prompt && <p className="mb-6 ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-4 py-3 text-[15px] whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.prompt}</p>}
+    <article className="space-y-3">
+      {turn.prompt && <p className="mb-4 ml-auto w-fit max-w-[85%] rounded-xl bg-muted px-3.5 py-2.5 text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.prompt}</p>}
       <AgentTrace turn={turn} details={details} />
       {answer && <Suspense fallback={<p className="whitespace-pre-wrap">{answer}</p>}>
         <MarkdownAnswer text={answer} live={active(turn.status)} />
@@ -63,15 +63,15 @@ export function ChatThread({ config, id, onCreated }: Props) {
         sticky.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
         setAway(!sticky.current)
       }}>
-        <div ref={content} className="mx-auto flex min-h-full max-w-3xl flex-col gap-10 px-5 py-8 sm:px-8">
+        <div ref={content} className="mx-auto flex min-h-full max-w-3xl flex-col gap-7 px-5 py-6 sm:px-8">
           {chat.loading && <LoaderCircle aria-label="Loading chat" className="m-auto size-5 animate-spin text-muted-foreground" />}
           {chat.failed && <Button className="mx-auto" variant="outline" onClick={chat.refresh}>Reload chat</Button>}
           {chat.turns.map(turn => <Message key={turn.turn_id} turn={turn} details={config.policy.show_execution_details} />)}
           {empty && (
             <div className="mt-auto text-center">
-              <Orbit className="mx-auto mb-5 size-10 text-brand" strokeWidth={1.5} />
-              <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">What can I help with?</h1>
-              <p className="mt-3 text-sm text-muted-foreground">Research a topic, edit a file, or use your cloud computer.</p>
+              <Orbit className="mx-auto mb-3 size-8 text-brand" strokeWidth={1.5} />
+              <h1 className="text-xl font-semibold tracking-tight">What can I help with?</h1>
+              <p className="mt-1.5 text-xs text-muted-foreground">Research a topic, edit a file, or use your cloud computer.</p>
             </div>
           )}
         </div>

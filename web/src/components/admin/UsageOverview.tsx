@@ -21,19 +21,19 @@ export function UsageOverview() {
   const recent = attempts.slice(-limit).reverse()
 
   return (
-    <section className="space-y-5">
+    <section className="space-y-6">
       <SettingSection title={<span className="flex items-center justify-between">
         Totals
         <Button size="icon-sm" variant="outline" aria-label="Refresh usage" onClick={refresh}><RefreshCw /></Button>
       </span>}>
         {totals.map(([name, value]) => (
-          <SettingRow key={name} title={name} control={<span className="font-semibold tabular-nums">{value}</span>} />
+          <SettingRow key={name} title={name} control={<span className="font-mono font-medium tabular-nums">{value}</span>} />
         ))}
       </SettingSection>
       <SettingSection title="Recent attempts">
         {recent.length ? (
-          <div className="overflow-auto rounded-xl">
-            <table className="w-full text-right whitespace-nowrap tabular-nums">
+          <div className="overflow-auto">
+            <table className="w-full text-right whitespace-nowrap">
               <thead className="bg-muted text-muted-foreground">
                 <tr className="[&>th]:p-3 [&>th]:font-normal">
                   <th className="text-left">Engine</th><th>Status</th><th>Input</th><th>Output</th><th>Cost</th>
@@ -41,7 +41,7 @@ export function UsageOverview() {
               </thead>
               <tbody>
                 {recent.map(row => (
-                  <tr key={row.id} className="border-t [&>td]:p-3">
+                  <tr key={row.id} className="border-t [&>td]:px-3 [&>td]:py-2.5 [&>td:nth-child(n+3)]:font-mono [&>td:nth-child(n+3)]:tabular-nums">
                     <td className="text-left">{row.engine}</td>
                     <td className="text-muted-foreground">{row.status}</td>
                     <td>{row.input_tokens.toLocaleString()}</td><td>{row.output_tokens.toLocaleString()}</td>

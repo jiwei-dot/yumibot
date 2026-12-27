@@ -1,20 +1,15 @@
 import { StrictMode, useEffect, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { Toaster } from "sonner"
 import { Orbit } from "lucide-react"
 import { api } from "@/api/client"
 import type { Bootstrap } from "@/api/types"
 import { AuthScreen } from "@/components/auth/AuthScreen"
 import { AppShell } from "@/components/layout/AppShell"
+import { ThemeProvider } from "@/components/layout/Theme"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Button } from "@/components/ui/button"
 import { reportError } from "@/lib/utils"
 import "./styles/globals.css"
-
-const scheme = matchMedia("(prefers-color-scheme: dark)")
-function syncTheme() { document.documentElement.classList.toggle("dark", scheme.matches) }
-scheme.addEventListener("change", syncTheme)
-syncTheme()
 
 function App() {
   const [config, setConfig] = useState<Bootstrap | null>()
@@ -43,6 +38,6 @@ function App() {
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <TooltipProvider><App /><Toaster theme="system" /></TooltipProvider>
+    <ThemeProvider><TooltipProvider><App /></TooltipProvider></ThemeProvider>
   </StrictMode>
 )

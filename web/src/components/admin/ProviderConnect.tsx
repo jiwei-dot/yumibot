@@ -82,12 +82,12 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl p-5 text-sm sm:p-6">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-xl bg-card p-5 text-[13px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 pr-6">
             <provider.icon className="size-5" /> {provider.name}
           </DialogTitle>
-          <DialogDescription>
+          <DialogDescription className="text-xs">
             {account ? `Edit ${subscription ? "subscription" : "API key"}` : "Choose how to connect this account."}
           </DialogDescription>
         </DialogHeader>
@@ -98,7 +98,7 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
                 setKind(value === "api_key" ? "api_key" : "oauth_subscription")
                 setError("")
               }}>
-                <TabsList aria-label="Account type" className="w-full">
+                <TabsList aria-label="Account type" className="w-full group-data-[orientation=horizontal]/tabs:h-8">
                   <TabsTrigger value="api_key">API Key</TabsTrigger>
                   <TabsTrigger value="oauth_subscription">Subscription</TabsTrigger>
                 </TabsList>
@@ -126,19 +126,19 @@ export function ProviderConnect({ provider, account, pools, ensurePool, close, s
                 <CollapsibleContent forceMount onInvalid={() => setAdvanced(true)}
                   className="grid gap-4 pt-3 data-[state=closed]:hidden">
                   <Label>Base URL
-                    <Input key={kind} type="url" name="url" defaultValue={account?.base_url ?? baseUrl} readOnly={!!account} required />
+                    <Input key={kind} type="url" name="url" className="font-mono tabular-nums" defaultValue={account?.base_url ?? baseUrl} readOnly={!!account} required />
                   </Label>
                   <div className="grid grid-cols-2 gap-3">
                     <div className="grid min-w-0 gap-1.5">
                       <Label htmlFor="account-pool">Account pool</Label>
                       <Select key={pool} name="pool" defaultValue={pool} disabled={!pools.length}>
-                        <SelectTrigger id="account-pool" className="w-full"><SelectValue placeholder="Default (new)" /></SelectTrigger>
+                        <SelectTrigger size="sm" id="account-pool" className="w-full"><SelectValue placeholder="Default (new)" /></SelectTrigger>
                         <SelectContent>
                           {pools.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
                         </SelectContent>
                       </Select>
                     </div>
-                    <Label>Priority<Input name="priority" type="number" defaultValue={account?.priority ?? 0} required /></Label>
+                    <Label>Priority<Input name="priority" className="font-mono tabular-nums" type="number" defaultValue={account?.priority ?? 0} required /></Label>
                   </div>
                   {!subscription && <AccountPricing account={account} />}
                 </CollapsibleContent>

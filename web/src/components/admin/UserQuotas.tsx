@@ -47,7 +47,7 @@ function QuotaForm({ quota, user, saved }: { quota: Quota; user?: User; saved: (
         <SettingRow htmlFor={id + "rate"} title="Request limit" description="How often Yumi can call a provider."
           control={<UnitInput id={id + "rate"} name="rate" unit="req / min" min={0}
             defaultValue={quota.requests_per_minute} />} />
-        <div className="flex justify-end px-5 py-3">
+        <div className="flex justify-end px-4 py-3">
           <Button size="sm">{user ? "Save override" : "Save default"}</Button>
         </div>
       </fieldset>
@@ -84,7 +84,7 @@ export function UserQuotas() {
           return (
             <Collapsible key={user.id}>
               <SettingRow title={user.username} description={<>
-                <p>{user.email}</p><p className="tabular-nums">{summary(user.quota)}</p>
+                <p>{user.email}</p><p className="font-mono tabular-nums">{summary(user.quota)}</p>
               </>} control={<CollapsibleTrigger asChild>
                 <Button variant="outline" size="sm" className="group" aria-label={`Edit limits for ${user.username}`}>
                   Edit <ChevronDown className="transition-transform group-data-[state=open]:rotate-180" />

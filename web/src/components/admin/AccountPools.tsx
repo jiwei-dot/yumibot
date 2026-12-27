@@ -56,7 +56,7 @@ export function AccountPools({ pools, accounts, refresh }: Props) {
                 </Confirm>
               </div>} />
           ))}
-          <div className="p-4">
+          <div className="px-4 py-3">
             {editing ? <form key={editing.id} className="flex flex-wrap gap-2" onSubmit={savePool}>
               <Input autoFocus className="flex-[1_1_10rem]" name="name" aria-label="Pool name"
                 defaultValue={editing.name} placeholder="Pool name" required />

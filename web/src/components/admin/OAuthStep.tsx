@@ -23,7 +23,7 @@ export function OAuthStep({ flow }: { flow: OAuthFlow }) {
         <p className="text-xs text-muted-foreground">Expires at {new Date(flow.expires_at).toLocaleTimeString()}</p>
       </div>
       {!device && <label>Callback URL or code
-        <Input name="callback" type="password" autoComplete="off" required pattern=".*\S.*" />
+        <Input name="callback" className="font-mono tabular-nums" type="password" autoComplete="off" required pattern=".*\S.*" />
       </label>}
     </div>
   )

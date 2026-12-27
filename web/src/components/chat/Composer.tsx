@@ -57,7 +57,7 @@ export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
       onDragOver={e => { e.preventDefault(); setDragging(true) }}
       onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDragging(false) }}
       onDrop={e => { e.preventDefault(); setDragging(false); if (!busy) attach(e.dataTransfer.files) }}
-      className={cn("rounded-3xl border bg-background p-3 shadow-[0_3px_16px_#00000009] transition focus-within:border-ring/70",
+      className={cn("rounded-xl border bg-card p-2.5 shadow-xs transition focus-within:border-ring/70",
         dragging && "ring-2 ring-brand")}>
       {(!!files.length || !!uploading) && (
         <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -79,13 +79,13 @@ export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
           }
         }}
         aria-label="Message" placeholder="Ask Yumi to do something…" rows={2}
-        className="max-h-48 min-h-16 resize-none border-0 bg-transparent px-2 shadow-none focus-visible:ring-0 md:text-base dark:bg-transparent" />
+        className="max-h-48 min-h-14 resize-none border-0 bg-transparent px-2 shadow-none focus-visible:ring-0 md:text-[13px] dark:bg-transparent" />
       <div className="flex items-center gap-2">
         <input hidden type="file" multiple ref={picker} onChange={e => {
           if (e.target.files) attach(e.target.files)
           e.target.value = ""
         }} />
-        <Button type="button" variant="ghost" size="icon" className="rounded-full text-muted-foreground"
+        <Button type="button" variant="ghost" size="icon-sm" className="rounded-full text-muted-foreground"
           aria-label="Attach files" title="Attach files" disabled={busy} onClick={() => picker.current?.click()}><Paperclip /></Button>
         {models.length > 0 ? (
           <Select value={selected ? `model:${selected}` : "auto"}
@@ -100,14 +100,14 @@ export function Composer({ config, running, onUpload, onSend, onStop }: Props) {
           </Select>
         ) : <span className="text-xs text-muted-foreground">Auto</span>}
         {running ? (
-          <Button type="button" size="icon" aria-label="Stop" disabled={busy} className="ml-auto rounded-full"
+          <Button type="button" size="icon-sm" aria-label="Stop" disabled={busy} className="ml-auto rounded-full"
             onClick={() => {
               setBusy(true)
               onStop().catch(reportError).finally(() => setBusy(false))
             }}><Square className="fill-current" /></Button>
         ) : (
-          <Button type="submit" size="icon" aria-label="Send" className="ml-auto rounded-full" disabled={!canSend}>
-            <ArrowUp className="size-5" />
+          <Button type="submit" size="icon-sm" aria-label="Send" className="ml-auto rounded-full" disabled={!canSend}>
+            <ArrowUp className="size-4" />
           </Button>
         )}
       </div>

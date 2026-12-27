@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Group, Panel, Separator } from "react-resizable-panels"
 import { Monitor, PanelLeft } from "lucide-react"
 import { api } from "@/api/client"
@@ -10,7 +10,7 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { reportError } from "@/lib/utils"
 import { Sidebar } from "./Sidebar"
 
-const AdminDrawer = lazy(() => import("@/components/admin/AdminDrawer"))
+const AdminSettings = lazy(() => import("@/components/admin/AdminSettings"))
 const wide = matchMedia("(min-width: 1024px)")
 
 interface Props {
@@ -24,6 +24,10 @@ export function AppShell({ config, reload, logout }: Props) {
   const [sidebar, setSidebar] = useState(wide.matches)
   const [cloud, setCloud] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const admin = config.user.role === "admin"
+  const showSettings = admin && settingsOpen
+  const returnFocus = useRef<HTMLElement | null>(null)
+  const sidebarToggle = useRef<HTMLButtonElement>(null)
   const [threads, setThreads] = useState<Thread[]>()
   // Creating a chat on first upload keeps the draft mounted. Explicit navigation resets it.
   const [{ id: current, key }, setSelection] = useState<{ id?: string; key: number }>({ key: 0 })
@@ -57,7 +61,33 @@ export function AppShell({ config, reload, logout }: Props) {
     if (current === id) select()
   }
 
+  useLayoutEffect(() => {
+    if (!showSettings && returnFocus.current) {
+      const target = returnFocus.current
+      returnFocus.current = null
+      if (target.isConnected && target !== document.body) target.focus()
+      else sidebarToggle.current?.focus()
+    }
+  }, [showSettings])
+
+  useEffect(() => {
+    if (!admin) return
+    function shortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.repeat) return
+      const toggle = (event.metaKey || event.ctrlKey) && event.key === ","
+      if (!toggle && !(settingsOpen && event.key === "Escape")) return
+      // Let Radix dismiss its active dialog or select before handling page navigation.
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="listbox"]')) return
+      event.preventDefault()
+      if (settingsOpen) setSettingsOpen(false)
+      else openSettings()
+    }
+    window.addEventListener("keydown", shortcut, true)
+    return () => window.removeEventListener("keydown", shortcut, true)
+  }, [admin, settingsOpen, desktop])
+
   function openSettings() {
+    returnFocus.current = document.activeElement as HTMLElement
     if (!desktop) setSidebar(false)
     setSettingsOpen(true)
   }
@@ -67,44 +97,47 @@ export function AppShell({ config, reload, logout }: Props) {
   const computer = <CloudPanel initial={config.sandbox} close={() => setCloud(false)} />
 
   return (
-    <div className="flex h-dvh overflow-hidden">
-      {desktop ? sidebar && <div className="w-60 shrink-0 border-r">{nav}</div> : (
-        <Sheet open={sidebar} onOpenChange={setSidebar}>
-          <SheetContent side="left" aria-describedby={undefined} className="w-72"
-            onCloseAutoFocus={e => { if (settingsOpen) e.preventDefault() }}>
-            <SheetTitle className="sr-only">Chats</SheetTitle>{nav}
-          </SheetContent>
-        </Sheet>
-      )}
-      <Group orientation="horizontal" className="min-w-0 flex-1">
-        <Panel id="chat" minSize={desktop ? 350 : 0}>
-          <main className="flex h-full flex-col">
-            <header className="flex h-16 shrink-0 items-center gap-2 px-4">
-              <Button variant="ghost" size="icon-sm" aria-label="Toggle sidebar" aria-expanded={sidebar}
-                onClick={() => setSidebar(!sidebar)}><PanelLeft /></Button>
-              <span className="truncate text-sm font-medium">{selected?.title || "New chat"}</span>
-              <Button className="ml-auto rounded-full" variant={cloud ? "secondary" : "outline"} size="sm"
-                aria-expanded={cloud} aria-label="Cloud computer" onClick={() => setCloud(!cloud)}>
-                <Monitor /><span className="hidden sm:inline">Computer</span>
-              </Button>
-            </header>
-            {threads && <ChatThread key={key} id={current} config={config} onCreated={thread => {
-              setThreads(prev => [thread, ...(prev ?? [])])
-              setSelection(prev => prev.key === key ? { key, id: thread.id } : prev)
-            }} />}
-          </main>
-        </Panel>
-        {desktop && cloud && <Separator className="w-px bg-border hover:bg-brand focus-visible:bg-brand" />}
-        {desktop && cloud && <Panel id="computer" minSize={330} defaultSize="45%">{computer}</Panel>}
-      </Group>
-      {!desktop && <Sheet open={cloud} onOpenChange={setCloud}>
-        <SheetContent showCloseButton={false} aria-describedby={undefined} className="w-full sm:max-w-2xl">
-          <SheetTitle className="sr-only">Cloud computer</SheetTitle>{computer}
-        </SheetContent>
-      </Sheet>}
-      {config.user.role === "admin" && settingsOpen && <Suspense>
-        <AdminDrawer close={() => setSettingsOpen(false)} reload={reload} />
+    <>
+      {showSettings && <Suspense fallback={<p role="status" className="p-6 text-muted-foreground">Loading settings…</p>}>
+        <AdminSettings close={() => setSettingsOpen(false)} reload={reload} />
       </Suspense>}
-    </div>
+      {/* Preserve drafts, uploads and the live conversation while Settings owns the viewport. */}
+      <div className="flex h-dvh overflow-hidden" hidden={showSettings}>
+        {desktop ? sidebar && <div className="w-60 shrink-0 border-r">{nav}</div> : (
+          <Sheet open={sidebar} onOpenChange={setSidebar}>
+            <SheetContent side="left" aria-describedby={undefined} className="w-72"
+              onCloseAutoFocus={e => { if (settingsOpen) e.preventDefault() }}>
+              <SheetTitle className="sr-only">Chats</SheetTitle>{nav}
+            </SheetContent>
+          </Sheet>
+        )}
+        <Group orientation="horizontal" className="min-w-0 flex-1">
+          <Panel id="chat" minSize={desktop ? 350 : 0}>
+            <main className="flex h-full flex-col">
+              <header className="flex h-12 shrink-0 items-center gap-2 px-3">
+                <Button ref={sidebarToggle} variant="ghost" size="icon-sm" aria-label="Toggle sidebar" aria-expanded={sidebar}
+                  onClick={() => setSidebar(!sidebar)}><PanelLeft /></Button>
+                <span className="truncate font-medium">{selected?.title || "New chat"}</span>
+                <Button className="ml-auto" variant={cloud ? "secondary" : "ghost"} size="sm"
+                  aria-expanded={cloud} aria-label="Cloud computer" onClick={() => setCloud(!cloud)}>
+                  <Monitor /><span className="hidden sm:inline">Computer</span>
+                </Button>
+              </header>
+              {threads && <ChatThread key={key} id={current} config={config} onCreated={thread => {
+                setThreads(prev => [thread, ...(prev ?? [])])
+                setSelection(prev => prev.key === key ? { key, id: thread.id } : prev)
+              }} />}
+            </main>
+          </Panel>
+          {desktop && cloud && <Separator className="w-px bg-border hover:bg-brand focus-visible:bg-brand" />}
+          {desktop && cloud && <Panel id="computer" minSize={330} defaultSize="45%">{computer}</Panel>}
+        </Group>
+        {!desktop && !showSettings && <Sheet open={cloud} onOpenChange={setCloud}>
+          <SheetContent showCloseButton={false} aria-describedby={undefined} className="w-full sm:max-w-2xl">
+            <SheetTitle className="sr-only">Cloud computer</SheetTitle>{computer}
+          </SheetContent>
+        </Sheet>}
+      </div>
+    </>
   )
 }

@@ -37,9 +37,9 @@ function SettingsForm({ action, save, children }: {
 
   return (
     <form onSubmit={submit}>
-      <fieldset disabled={busy} className="grid min-w-0 gap-3">
+      <fieldset disabled={busy} className="grid min-w-0 gap-6">
         {children}
-        <Button className="justify-self-end" size="sm">{action}</Button>
+        <Button className="-mt-3 justify-self-end" size="sm">{action}</Button>
       </fieldset>
     </form>
   )
@@ -56,11 +56,11 @@ function NetworkForm() {
     })}>
       <SettingSection title="Provider network">
         <SettingRow title="HTTP proxy" htmlFor="proxy" description="Leave blank to connect directly."
-          control={<Input id="proxy" className="w-64 max-w-full" type="url" name="proxy"
+          control={<Input id="proxy" className="w-64 max-w-full font-mono tabular-nums" type="url" name="proxy"
             defaultValue={data.outbound_proxy} placeholder="https://proxy.example.com" />} />
         <SettingRow title="Additional domains" htmlFor="hosts"
-          description={data.default_hosts?.length ? `Already allowed · ${data.default_hosts.join(", ")}` : "Allow other provider domains."}
-          control={<Textarea id="hosts" className="w-64 max-w-full" name="hosts"
+          description={data.default_hosts?.length ? <>Already allowed · <span className="font-mono tabular-nums">{data.default_hosts.join(", ")}</span></> : "Allow other provider domains."}
+          control={<Textarea id="hosts" className="w-64 max-w-full font-mono tabular-nums" name="hosts"
             placeholder="One domain per line" defaultValue={data.allowed_hosts?.join("\n")} />} />
       </SettingSection>
     </SettingsForm>
@@ -115,7 +115,7 @@ function RuntimeForm() {
 
 export function SystemSettings() {
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       <RuntimeForm />
       <NetworkForm />
     </div>

@@ -2,11 +2,12 @@ import type { Account } from "@/api/types"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Input } from "@/components/ui/input"
+import { UnitInput } from "./UnitInput"
 
 const pricing = [
-  ["reserve_micros", "Request reserve ($)"],
-  ["input_micros_per_million", "Input per 1M ($)"],
-  ["output_micros_per_million", "Output per 1M ($)"],
+  ["reserve_micros", "Request reserve"],
+  ["input_micros_per_million", "Input per 1M"],
+  ["output_micros_per_million", "Output per 1M"],
 ] as const
 
 interface Props {
@@ -27,7 +28,7 @@ export function AccountForm({ subscription, account }: Props) {
       {account && <div className="grid gap-1.5">
         <Label htmlFor="account-status">Status</Label>
         <Select name="status" defaultValue={account.status}>
-          <SelectTrigger id="account-status" className="w-full"><SelectValue /></SelectTrigger>
+          <SelectTrigger size="sm" id="account-status" className="w-full"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="healthy">Healthy</SelectItem>
             <SelectItem value="disabled">Disabled</SelectItem>
@@ -47,7 +48,7 @@ export function AccountPricing({ account }: { account?: Account }) {
         const amount = account?.metadata?.[key]
         return (
           <Label key={key} className="text-xs">{title}
-            <Input type="number" name={key} step="0.000001" required min={reserve ? 0.000001 : 0}
+            <UnitInput currency name={key} step="0.000001" required min={reserve ? 0.000001 : 0}
               defaultValue={amount ? amount / 1e6 : reserve ? "0.50" : 0} />
           </Label>
         )
