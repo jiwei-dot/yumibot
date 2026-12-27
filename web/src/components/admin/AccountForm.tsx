@@ -6,6 +6,7 @@ import { AdvancedSettings } from "@/components/settings/AdvancedSettings"
 import { useSearchTarget } from "@/components/settings/SettingsLayout"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
 import { Input } from "@/components/ui/input"
 import type { ConnectionProps } from "@/components/providers/providers"
 import { UnitInput } from "./UnitInput"
@@ -64,6 +65,64 @@ function AccountPricing({ account }: { account?: Account }) {
   )
 }
 
+function SharedCap({ name, title, value }: { name: string; title: string; value?: number | null }) {
+  const [unlimited, setUnlimited] = useState(value === -1)
+  return (
+    <div className="grid gap-1.5">
+      <Label className="text-xs">{title}
+        <UnitInput currency required={false} name={name} step="0.000001" min={0} disabled={unlimited}
+          placeholder={unlimited ? "Unlimited" : "Unset"} defaultValue={value == null || value === -1 ? "" : value / 1e6} />
+      </Label>
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <Switch name={name + "_unlimited"} size="sm" aria-label={title + " unlimited"}
+          checked={unlimited} onCheckedChange={setUnlimited} /> Unlimited
+      </div>
+    </div>
+  )
+}
+
+function AccountSharing({ account }: { account?: Account }) {
+  const scopeId = useId()
+  const metadata = account?.metadata
+  return (
+    <fieldset className="grid min-w-0 gap-3 border-t pt-3">
+      <legend className="pr-2 text-sm font-medium">Sharing &amp; reserve</legend>
+      <div className="grid gap-1.5">
+        <Label htmlFor={scopeId}>Access scope</Label>
+        <Select name="access_scope" defaultValue={account ? metadata?.access_scope ?? "" : "owner_only"}>
+          <SelectTrigger id={scopeId} aria-label="Access scope" size="sm"><SelectValue placeholder="Default" /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="owner_only">Owner only</SelectItem>
+            <SelectItem value="shared">Shared</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="grid grid-cols-2 items-end gap-3">
+        <SharedCap title="Shared 5h cap" name="shared_5h_micros" value={metadata?.shared_5h_micros} />
+        <SharedCap title="Shared 7d cap" name="shared_7d_micros" value={metadata?.shared_7d_micros} />
+        <Label className="text-xs">Owner reserve (%)
+          <Input type="number" name="owner_reserve_percent" min={0} max={100} defaultValue={metadata?.owner_reserve_percent} />
+        </Label>
+        <Label className="text-xs">Max parallel requests
+          <Input type="number" name="max_parallel_requests" min={0} defaultValue={metadata?.max_parallel_requests} />
+        </Label>
+      </div>
+    </fieldset>
+  )
+}
+
+function sharingFields(data: FormData): Account["metadata"] {
+  const cap = (key: string) => data.has(key + "_unlimited") ? -1
+    : data.get(key) ? Math.round(Number(data.get(key)) * 1e6) : undefined
+  return {
+    access_scope: data.get("access_scope") === "shared" ? "shared" : data.get("access_scope") ? "owner_only" : undefined,
+    shared_5h_micros: cap("shared_5h_micros"),
+    shared_7d_micros: cap("shared_7d_micros"),
+    owner_reserve_percent: data.get("owner_reserve_percent") ? Number(data.get("owner_reserve_percent")) : undefined,
+    max_parallel_requests: data.get("max_parallel_requests") ? Number(data.get("max_parallel_requests")) : undefined,
+  }
+}
+
 function accountFields(data: FormData, subscription: boolean, account?: Account) {
   const secret = String(data.get("secret") ?? "").trim()
   const refresh = String(data.get("refresh") ?? "").trim()
@@ -74,9 +133,9 @@ function accountFields(data: FormData, subscription: boolean, account?: Account)
   return {
     id: account?.id ?? crypto.randomUUID(),
     status: String(data.get("status") ?? "healthy"),
-    metadata: subscription ? account?.metadata ?? {} : { ...account?.metadata, ...Object.fromEntries(
+    metadata: { ...account?.metadata, ...sharingFields(data), ...(!subscription && Object.fromEntries(
       pricing.map(([key]) => [key, Math.round(Number(data.get(key)) * 1e6)]),
-    ) },
+    )) },
     credential,
   }
 }
@@ -100,8 +159,11 @@ export function AccountForm({ provider, account, pools, ensurePool, close, saved
   function checkChanges(form: HTMLFormElement) {
     const data = new FormData(form)
     const changed = Array.from(form.querySelectorAll("input")).some(input =>
-      input.name && input.value !== input.defaultValue)
-    setDirty(account ? changed || data.get("status") !== account.status || data.get("pool") !== pool
+      input.name && input.type !== "checkbox" && input.value !== input.defaultValue)
+    const sharing = (data.get("access_scope") || "") !== (account?.metadata?.access_scope ?? "") ||
+      (["shared_5h_micros", "shared_7d_micros"] as const).some(key =>
+        data.has(key + "_unlimited") !== (account?.metadata?.[key] === -1))
+    setDirty(account ? changed || sharing || data.get("status") !== account.status || data.get("pool") !== pool
       : !!String(data.get("secret") ?? "").trim())
   }
 
@@ -153,6 +215,7 @@ export function AccountForm({ provider, account, pools, ensurePool, close, saved
                 </div>
               </div>
               {!subscription && <AccountPricing account={account} />}
+              <AccountSharing account={account} />
             </div>
           </AdvancedSettings>
         </div>

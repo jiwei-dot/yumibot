@@ -5,9 +5,11 @@ import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { cn, reportError } from "@/lib/utils"
 import { ComposerModelPicker } from "./ComposerModelPicker"
+import { QuotaIndicator } from "./QuotaIndicator"
 import { useModelSelection } from "./useModelSelection"
 
 interface Props {
+  openUsage: (trigger: HTMLElement) => void
   openProviders: (trigger: HTMLElement) => void
   config: Bootstrap
   running: boolean
@@ -16,7 +18,7 @@ interface Props {
   onStop: () => Promise<void>
 }
 
-export function Composer({ config, running, onUpload, onSend, onStop, openProviders }: Props) {
+export function Composer({ config, running, onUpload, onSend, onStop, openProviders, openUsage }: Props) {
   const [prompt, setPrompt] = useState("")
   const selection = useModelSelection(config)
   const [files, setFiles] = useState<Attachment[]>([])
@@ -88,7 +90,7 @@ export function Composer({ config, running, onUpload, onSend, onStop, openProvid
         }}
         aria-label="Message" placeholder="Ask Yumi to do something…" rows={2}
         className="max-h-48 min-h-14 resize-none border-0 bg-transparent px-1 shadow-none focus-visible:ring-0 md:text-[13px] dark:bg-transparent" />
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <input hidden type="file" multiple ref={picker} onChange={e => {
           if (e.target.files) attach(e.target.files)
           e.target.value = ""
@@ -97,6 +99,7 @@ export function Composer({ config, running, onUpload, onSend, onStop, openProvid
           aria-label="Attach files" title="Attach files" disabled={busy} onClick={() => picker.current?.click()}><Paperclip /></Button>
         {config.policy.allow_model_selection && <ComposerModelPicker selection={selection}
           openProviders={config.user.role === "admin" ? openProviders : undefined} />}
+        {openUsage && <QuotaIndicator openUsage={openUsage} running={running || busy} />}
         {running ? (
           <Button type="button" size="icon-sm" aria-label="Stop" disabled={busy} className="ml-auto rounded-full"
             onClick={() => {

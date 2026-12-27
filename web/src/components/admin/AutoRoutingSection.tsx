@@ -5,7 +5,7 @@ import { SettingsForm } from "@/components/settings/SettingsForm"
 import { SettingsGroup, SettingsSection } from "@/components/settings/SettingsLayout"
 import { ProviderOrder } from "./ProviderOrder"
 import { providerFor, providers, type Provider } from "@/components/providers/providers"
-import { useSettings } from "./useSettings"
+import { useSettings } from "@/components/settings/useSettings"
 
 export function AutoRoutingSection({ accounts }: { accounts: Account[] }) {
   const { data: runtime, setData, fallback } = useSettings(admin.runtime)

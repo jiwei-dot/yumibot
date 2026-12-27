@@ -50,12 +50,10 @@ export function Sidebar({ user, threads, current, select, remove, openSettings, 
             {user.username.slice(0, 1)}
           </span>
           <span className="ml-2 flex-1 truncate font-medium text-foreground">{user.username}</span>
-          {user.role === "admin" && (
-            <Button variant="ghost" size="icon-sm" aria-label="Settings" aria-keyshortcuts="Meta+, Control+,"
-              title={/Mac/i.test(navigator.platform) ? "Settings (⌘,)" : "Settings (Ctrl+,)"} onClick={openSettings}>
-              <Settings />
-            </Button>
-          )}
+          <Button variant="ghost" size="icon-sm" aria-label="Settings" aria-keyshortcuts="Meta+, Control+,"
+            title={/Mac/i.test(navigator.platform) ? "Settings (⌘,)" : "Settings (Ctrl+,)"} onClick={openSettings}>
+            <Settings />
+          </Button>
           <ThemeButton />
           <Button size="icon-sm" variant="ghost" title="Sign out" aria-label="Sign out" onClick={logout}>
             <LogOut className="size-3.5" />

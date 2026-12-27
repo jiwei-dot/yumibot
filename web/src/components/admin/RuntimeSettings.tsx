@@ -5,7 +5,7 @@ import { AdvancedSettings } from "@/components/settings/AdvancedSettings"
 import { SettingsForm } from "@/components/settings/SettingsForm"
 import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
 import { UnitInput } from "./UnitInput"
-import { useSettings } from "./useSettings"
+import { useSettings } from "@/components/settings/useSettings"
 
 const resources = [
   ["memory", "Memory", "Maximum memory available to apps.", "GB", { min: 0.5, max: 64, step: "any" }],

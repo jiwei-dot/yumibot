@@ -12,11 +12,12 @@ import { useConversation } from "./useConversation"
 interface Props {
   config: Bootstrap
   id?: string
+  openUsage: (trigger: HTMLElement) => void
   openProviders: (trigger: HTMLElement) => void
   onCreated: (thread: Thread) => void
 }
 
-export function ChatThread({ config, id, onCreated, openProviders }: Props) {
+export function ChatThread({ config, id, onCreated, openProviders, openUsage }: Props) {
   const details = config.policy.show_execution_details
   const chat = useConversation(id, onCreated, details)
   const { roots, byId, childrenByParentId } = useMemo(() => groupTurns(chat.turns), [chat.turns])
@@ -82,7 +83,7 @@ export function ChatThread({ config, id, onCreated, openProviders }: Props) {
             <ArrowDown />
           </Button>}
           {chat.offline && <p role="status" className="mb-2 text-center text-xs text-muted-foreground">Reconnecting…</p>}
-          {!chat.loading && <Composer config={config} openProviders={openProviders} running={!!chat.running} onUpload={chat.upload}
+          {!chat.loading && <Composer config={config} openUsage={openUsage} openProviders={openProviders} running={!!chat.running} onUpload={chat.upload}
             onStop={chat.stop} onSend={async input => {
               sticky.current = true
               await chat.send(input)

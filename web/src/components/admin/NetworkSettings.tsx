@@ -5,7 +5,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { AdvancedSettings } from "@/components/settings/AdvancedSettings"
 import { SettingsForm } from "@/components/settings/SettingsForm"
 import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
-import { useSettings } from "./useSettings"
+import { useSettings } from "@/components/settings/useSettings"
 
 export function NetworkSettings() {
   const { data, setData, fallback } = useSettings(admin.network)

@@ -2,7 +2,12 @@ export interface AuthStatus {
   initialized: boolean
 }
 
+export type UserStatus = "active" | "disabled"
+export type QuotaPreset = "invited" | "trusted" | "admin" | "custom"
+export type AccessScope = "owner_only" | "shared"
+
 export interface Invite {
+  quota_preset?: QuotaPreset
   id: string
   code_prefix: string
   label: string
@@ -15,6 +20,7 @@ export interface Invite {
 }
 
 export interface CreateInvite {
+  quota_preset?: QuotaPreset
   label?: string
   max_uses?: number
   expires_hours?: number
@@ -30,7 +36,8 @@ export interface User {
   email: string
   username: string
   role: string
-  quota?: Quota
+  status?: UserStatus
+  quota?: UserQuota
   has_quota_override?: boolean
 }
 
@@ -89,6 +96,13 @@ export interface ProjectedEvent {
   file?: Attachment
 }
 
+export interface ProjectedError {
+  code: string
+  message: string
+  retry_after_seconds?: number
+  next_release_at?: string
+}
+
 export interface ProjectedResponse {
   prompt?: string
   parent_turn_id?: string
@@ -101,7 +115,7 @@ export interface ProjectedResponse {
   title?: string
   role?: string
   events?: ProjectedEvent[]
-  error?: { code: string; message: string }
+  error?: ProjectedError
 }
 
 export type Turn = ProjectedResponse
@@ -113,7 +127,18 @@ export interface TurnInput {
   attachment_ids?: string[]
 }
 
-export interface Quota {
+export interface UserQuota {
+  revision?: number
+  status?: UserStatus
+  preset?: QuotaPreset
+  rolling_5h_micros?: number | null
+  rolling_7d_micros?: number | null
+  rolling_30d_micros?: number | null
+  root_budget_micros?: number | null
+  max_active_roots?: number | null
+  max_parallel_requests?: number | null
+  allow_api_fallback?: boolean
+  allowed_models?: string[]
   daily_api_micros: number
   root_turn_api_micros: number
   requests_per_minute: number
@@ -155,17 +180,101 @@ export interface Account {
   status: string
   metadata: {
     label?: string
+    access_scope?: AccessScope
+    shared_5h_micros?: number | null
+    shared_7d_micros?: number | null
+    owner_reserve_percent?: number
+    max_parallel_requests?: number
     reserve_micros?: number
     input_micros_per_million?: number
     output_micros_per_million?: number
   }
 }
 
-export interface Usage {
+export interface QuotaWindowSnapshot {
+  kind: string
+  limit_micros: number
+  used_micros: number
+  reserved_micros: number
+  remaining_micros: number
+  unlimited?: boolean
+  next_release_at?: string
+}
+
+interface UsageTotals {
+  input_tokens: number
+  cached_input_tokens: number
+  cache_creation_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  api_cost_micros: number
+  equivalent_cost_micros: number
+  budget_charge_micros: number
+}
+
+interface CounterSnapshot {
+  used: number
+  limit: number
+  unlimited?: boolean
+}
+
+export interface QuotaSnapshot {
+  as_of: string
+  status: UserStatus
+  preset?: QuotaPreset
+  windows: QuotaWindowSnapshot[]
+  requests: CounterSnapshot
+  active_roots: CounterSnapshot
+  today: UsageTotals
+}
+
+export interface TurnUsageSummary extends UsageTotals {
+  root_turn_id: string
+  reserved_micros: number
+  attempts: number
+  updated_at?: string
+  cost_source?: string
+}
+
+export interface UsageBucket extends UsageTotals {
+  key: string
+  label?: string
+  attempts: number
+  reserved_micros: number
+}
+
+interface AdminTotals {
   cost_micros: number
   input_tokens: number
   output_tokens: number
-  attempts: (Omit<Usage, "attempts"> & { id: string; engine: Engine; status: string })[]
+  cached_input_tokens?: number
+  cache_creation_tokens?: number
+  reasoning_tokens?: number
+  equivalent_cost_micros?: number
+  budget_charge_micros?: number
+  reserved_micros?: number
+}
+
+export interface AttemptSummary extends AdminTotals {
+  id: string
+  engine: Engine
+  status: string
+  auth_kind: Account["auth_kind"]
+  user_id?: string
+  model?: string
+  effort?: string
+  cost_source?: string
+  created_at?: string
+}
+
+export interface UsageSummary extends AdminTotals {
+  unpriced_attempts?: number
+  unmetered_attempts?: number
+  by_user?: UsageBucket[]
+  by_engine?: UsageBucket[]
+  by_model?: UsageBucket[]
+  next_cursor?: string
+  attempts: AttemptSummary[]
 }
 
 export interface NetworkSettings {

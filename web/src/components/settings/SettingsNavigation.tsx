@@ -3,9 +3,10 @@ import { Search, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
-import { matches, tabs, type Destination, type Tab } from "./settingsRegistry"
+import { matches, type visibleTabs, type Destination, type Tab } from "./settingsRegistry"
 
 interface Props {
+  tabs: ReturnType<typeof visibleTabs>
   active: Tab
   navigate: (destination: Destination) => void
   query: string
@@ -13,9 +14,9 @@ interface Props {
   search: RefObject<HTMLInputElement | null>
 }
 
-export function SettingsNavigation({ active, navigate, query, setQuery, search }: Props) {
+export function SettingsNavigation({ tabs, active, navigate, query, setQuery, search }: Props) {
   const [focused, setFocused] = useState(false)
-  const results = query.trim() && matches(query)
+  const results = query.trim() && matches(query, tabs)
   const expanded = focused || results
   return (
     <div className="w-14 shrink-0 md:w-60">

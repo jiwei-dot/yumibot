@@ -10,7 +10,7 @@ import type { ModelSettings } from "./ProviderModelsSection"
 import { ProviderDetail } from "./ProviderDetail"
 import { providerIcons } from "@/components/providers/ProviderIcons"
 import { providerFor, providers, type Provider } from "@/components/providers/providers"
-import { useSettings } from "./useSettings"
+import { useSettings } from "@/components/settings/useSettings"
 
 async function inventory() {
   const [pools, accounts] = await Promise.all([admin.pools(), admin.accounts()])
