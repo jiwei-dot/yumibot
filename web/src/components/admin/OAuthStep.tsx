@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input"
 interface Props {
   flow: OAuthStartResult
   busy: boolean
+  autoCallback?: boolean
   cancel: () => void
 }
 
@@ -37,7 +38,7 @@ function UserCode({ code }: { code: string }) {
   )
 }
 
-export function OAuthStep({ flow, busy, cancel }: Props) {
+export function OAuthStep({ flow, busy, autoCallback, cancel }: Props) {
   const device = flow.mode === "device"
   const url = device ? flow.verification_uri : flow.authorize_url
   const placeholder = flow.callback_kind === "url"
@@ -49,6 +50,11 @@ export function OAuthStep({ flow, busy, cancel }: Props) {
       <Button asChild className={device ? "justify-self-center" : "justify-self-start"}>
         <a href={url} target="_blank" rel="noopener noreferrer">Open sign-in page <ArrowUpRight /></a>
       </Button>
+      {!device && flow.callback_kind === "url" && <p className="text-xs leading-[18px] text-muted-foreground">
+        {autoCallback
+          ? "After authorizing, YumiBot connects automatically. You can also paste the redirect URL below."
+          : "After authorizing, copy the full redirect URL from your browser’s address bar (even if the page fails to load) and paste it below."}
+      </p>}
       {device ? <p role="status" className="flex items-center justify-center gap-2 text-xs leading-[18px] text-muted-foreground">
         <LoaderCircle className="size-3.5 shrink-0 motion-safe:animate-spin" />Waiting for browser confirmation…
       </p> : <Input name="callback" type="password" autoComplete="off" aria-label={placeholder}

@@ -2,7 +2,9 @@ package oauth
 
 import (
 	"cmp"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
@@ -60,11 +62,13 @@ func (r *StartRequest) configure() error {
 	r.Mode = cmp.Or(r.Mode, p.mode, "pkce")
 	if r.Engine == contract.EngineDSH {
 		// Account grants have fixed endpoints and no OAuth client or refresh settings.
+		// Loopback /oauth/callback with an explicit port may be supplied by the local host.
+		redirect := cmp.Or(r.RedirectURI, p.redirect)
 		if r.Mode != "pkce" || cmp.Or(r.BaseURL, p.base) != p.base || r.AuthorizeURL != "" || r.TokenURL != "" ||
-			r.DeviceURL != "" || r.ClientID != "" || r.ClientSecret != "" || len(r.Scopes) != 0 || cmp.Or(r.RedirectURI, p.redirect) != p.redirect {
+			r.DeviceURL != "" || r.ClientID != "" || r.ClientSecret != "" || len(r.Scopes) != 0 || !validDSHRedirect(redirect) {
 			return ErrFlow
 		}
-		r.BaseURL, r.AuthorizeURL, r.TokenURL, r.RedirectURI = p.base, p.authorize, p.token, p.redirect
+		r.BaseURL, r.AuthorizeURL, r.TokenURL, r.RedirectURI = p.base, p.authorize, p.token, redirect
 		return nil
 	}
 	r.BaseURL = cmp.Or(r.BaseURL, os.Getenv(prefix+"BASE_URL"), p.base)
@@ -89,4 +93,18 @@ func (r *StartRequest) configure() error {
 		r.Scopes = strings.Fields(cmp.Or(os.Getenv(prefix+"SCOPES"), p.scopes))
 	}
 	return nil
+}
+
+func validDSHRedirect(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") || u.EscapedPath() != "/oauth/callback" {
+		return false
+	}
+	switch u.Hostname() {
+	case "127.0.0.1", "localhost", "::1":
+	default:
+		return false
+	}
+	port, err := strconv.Atoi(u.Port())
+	return err == nil && port >= 1 && port <= 65535
 }

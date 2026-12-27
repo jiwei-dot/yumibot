@@ -92,7 +92,7 @@ test("OAuth shows projected diagnostics and suppresses unrecognized errors", asy
 })
 
 test("mounted settings", async t => {
-  const { window, createRoot, server, input, find, byName, action, press, key } = await mounted(t)
+  const { dom, window, createRoot, server, input, find, byName, action, press, key } = await mounted(t)
   const { ProviderHub } = await server.ssrLoadModule("/src/components/admin/ProviderHub.tsx")
   const { default: AdminSettings } = await server.ssrLoadModule("/src/components/admin/AdminSettings.tsx")
   const { ThemeProvider } = await server.ssrLoadModule("/src/components/layout/Theme.tsx")
@@ -304,6 +304,56 @@ test("mounted settings", async t => {
     assert.deepEqual(sent[4], ["POST", "/api/admin/oauth/complete", { flow_id: "flow", callback_url }])
     assert.match(choices[4].textContent, /1 connected/)
     assert.ok(fetch.mock.calls.some(call => call.arguments[0] === "/api/admin/providers/dsh/models?refresh=1"))
+  })
+
+  await t.test("DeepSeek uses loopback auto-callback on local host and completes via BroadcastChannel", async t => {
+    const channels = new Map()
+    class FakeBroadcastChannel {
+      constructor(name) {
+        this.name = name
+        this.listeners = new Set()
+        if (!channels.has(name)) channels.set(name, new Set())
+        channels.get(name).add(this)
+      }
+      addEventListener(type, fn) { if (type === "message") this.listeners.add(fn) }
+      postMessage(data) {
+        for (const peer of channels.get(this.name) ?? []) {
+          if (peer !== this) peer.listeners.forEach(fn => fn({ data }))
+        }
+      }
+      close() { channels.get(this.name)?.delete(this) }
+    }
+    const prevBC = globalThis.BroadcastChannel
+    globalThis.BroadcastChannel = FakeBroadcastChannel
+    dom.reconfigure({ url: "http://127.0.0.1:8090/" })
+    t.after(() => {
+      globalThis.BroadcastChannel = prevBC
+      dom.reconfigure({ url: "https://example.org" })
+    })
+    const pools = [{ id: "p", name: "Default" }]
+    const flow = { flow_id: "dsh-auto", mode: "pkce", callback_kind: "url", state: "expected-state", authorize_url: "https://platform.deepseek.com/dsh/authorize?authorize_id=ok" }
+    const account = { id: "connected", engine_family: "dsh", auth_kind: "oauth_subscription", status: "healthy" }
+    const { sent } = await shell(t, { pools }, { accounts: [] }, runtime, flow,
+      { account_id: account.id, engine_family: "dsh", status: "healthy" }, { pools }, { accounts: [account] })
+    await press(byName("Providers"))
+    const choices = [...find('nav[aria-label="Providers"]').querySelectorAll("button")]
+    await press(choices[4])
+    await press(action("Sign in with DeepSeek"))
+    assert.deepEqual(sent[3], ["POST", "/api/admin/oauth/start", {
+      pool_id: "p", engine_family: "dsh", mode: "pkce", redirect_uri: "http://127.0.0.1:8090/oauth/callback",
+    }])
+    const sender = new FakeBroadcastChannel("yumibot-oauth-callback")
+    const acks = []
+    sender.addEventListener("message", ev => acks.push(ev.data))
+    const wrong = "http://127.0.0.1:8090/oauth/callback?code=c&state=other-state"
+    await act(async () => { sender.postMessage({ type: "oauth-callback", callback_url: wrong, state: "other-state" }) })
+    assert.equal(acks.length, 0)
+    assert.equal(sent.length, 4)
+    const callback_url = "http://127.0.0.1:8090/oauth/callback?code=auth-code&state=expected-state"
+    await act(async () => { sender.postMessage({ type: "oauth-callback", callback_url, state: "expected-state" }) })
+    sender.close()
+    assert.deepEqual(acks, [{ type: "oauth-callback-ack", state: "expected-state" }])
+    assert.deepEqual(sent[4], ["POST", "/api/admin/oauth/complete", { flow_id: "dsh-auto", callback_url }])
   })
 
   await t.test("General theme persists and Escape dismisses nested layers before Settings", async t => {

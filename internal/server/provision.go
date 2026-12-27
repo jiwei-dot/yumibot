@@ -1,7 +1,10 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -147,6 +150,22 @@ func (s *Server) completeOAuth(w http.ResponseWriter, r *http.Request, _ store.U
 		reply(w, 200, out)
 	}
 	return nil
+}
+
+// oauthCallback serves a stateless, same-origin handoff page for loopback PKCE
+// redirects (e.g. DeepSeek). It performs no server-side mutation and never
+// reflects query parameters into HTML; the authenticated Settings tab completes
+// the flow over POST /api/admin/oauth/complete.
+func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	nonce := base64.RawURLEncoding.EncodeToString(raw[:])
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>YumiBot Sign-in</title><style>:root{color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif}body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px}main{max-width:420px;width:100%%;border:1px solid color-mix(in srgb,currentColor 15%%,transparent);border-radius:12px;padding:20px;text-align:center}h1{margin:0 0 8px;font-size:16px}p{margin:0 0 14px;font-size:13px;opacity:.75;line-height:1.5}button{display:none;padding:8px 14px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 20%%,transparent);background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer}</style><main><h1 id="t">Completing sign-in…</h1><p id="m">Sending authorization back to your YumiBot tab.</p><button id="c" type="button">Copy redirect URL</button></main><script nonce="%s">(function(){var href=window.location.href;var params=new URLSearchParams(window.location.search);var state=params.get("state")||"";var hasCode=params.has("code")||params.has("error");try{window.history.replaceState(null,"","/oauth/callback")}catch(e){}var t=document.getElementById("t"),m=document.getElementById("m"),btn=document.getElementById("c");if(!hasCode||!state){t.textContent="No sign-in data found";m.textContent="Start sign-in again from YumiBot Settings.";return}var done=false;function finish(){if(done)return;done=true;t.textContent="Sign-in received";m.textContent="You can close this tab and return to YumiBot.";btn.style.display="none";try{window.close()}catch(e){}}function fallback(){if(done)return;t.textContent="Finish in YumiBot";m.textContent="Could not reach the open YumiBot Settings tab. Copy the redirect URL and paste it into Settings.";btn.style.display="inline-block"}btn.addEventListener("click",function(){if(navigator.clipboard){navigator.clipboard.writeText(href).then(function(){btn.textContent="Copied"},function(){btn.textContent="Copy failed"})}});if(typeof BroadcastChannel!=="undefined"){var ch=new BroadcastChannel("yumibot-oauth-callback");ch.addEventListener("message",function(ev){if(ev.data&&ev.data.type==="oauth-callback-ack"&&ev.data.state===state){finish();ch.close()}});var send=function(){if(!done)ch.postMessage({type:"oauth-callback",callback_url:href,state:state})};send();setTimeout(send,150);setTimeout(function(){if(!done){ch.close();fallback()}},1200)}else{fallback()}})()</script></html>`, nonce)
 }
 
 func (c *adminClient) oauth(w http.ResponseWriter, r *http.Request, path string, out any) error {

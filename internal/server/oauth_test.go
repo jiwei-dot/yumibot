@@ -93,4 +93,13 @@ func TestDSHOAuthProjection(t *testing.T) {
 	done := f.call(t, admin, "POST", "/api/admin/oauth/complete", `{"flow_id":"flow","callback_url":"http://127.0.0.1:53682/oauth/callback?code=private-code&state=state"}`, 200)
 	contains(t, done, true, `"engine_family":"dsh"`, `"account_id":"a"`)
 	contains(t, start+done, false, "private-")
+
+	req := httptest.NewRequest(http.MethodGet, "/oauth/callback?code=private-code&state=private-state", nil)
+	w := httptest.NewRecorder()
+	f.public.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" ||
+		w.Header().Get("Referrer-Policy") != "no-referrer" || !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'nonce-") {
+		t.Fatalf("unexpected oauth callback response: %d %v", w.Code, w.Header())
+	}
+	contains(t, w.Body.String(), false, "private-code", "private-state")
 }

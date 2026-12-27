@@ -114,7 +114,10 @@ func TestDSHLoginRejections(t *testing.T) {
 	}})
 	for _, bad := range []StartRequest{
 		{BaseURL: "https://up.example"}, {TokenURL: "https://up.example"}, {AuthorizeURL: "https://up.example"},
-		{RedirectURI: "http://localhost:1234/oauth/callback"}, {Mode: "device"}, {ClientSecret: "private"},
+		{RedirectURI: "https://127.0.0.1:8090/oauth/callback"}, {RedirectURI: "http://127.0.0.1/oauth/callback"},
+		{RedirectURI: "http://127.0.0.1:8090/other"}, {RedirectURI: "http://example.org:8090/oauth/callback"},
+		{RedirectURI: "http://127.0.0.1:8090/oauth/callback?a=1"}, {RedirectURI: "http://127.0.0.1:8090/oauth/callback#frag"},
+		{Mode: "device"}, {ClientSecret: "private"},
 	} {
 		bad.Engine, bad.PoolID = contract.EngineDSH, "p"
 		if _, err := m.Start(t.Context(), bad); err == nil || calls != 0 {
@@ -156,5 +159,32 @@ func TestDSHLoginRejections(t *testing.T) {
 	}
 	if rows, err := db.Accounts(contract.EngineDSH); err != nil || len(rows) != 0 {
 		t.Fatal("saved invalid account", err)
+	}
+}
+
+func TestDSHLoopbackRedirectOverride(t *testing.T) {
+	db := flowDB(t)
+	var seenInit, seenExchange string
+	m := NewFlowManager(db, flowPolicy{netguard.New("platform.deepseek.com"), func(r *http.Request) (int, string) {
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if r.URL.Path == "/auth-api/v0/dsh/auth_init" {
+			seenInit = body["redirect_uri"]
+			return 200, fmt.Sprintf(`{"code":0,"data":{"biz_code":0,"biz_data":{"authorize_url":%q}}}`, dshAuthorize)
+		}
+		seenExchange = body["redirect_uri"]
+		return 200, `{"code":0,"data":{"biz_code":0,"biz_data":{"token":"private-token"}}}`
+	}})
+	for _, redirect := range []string{"http://127.0.0.1:8090/oauth/callback", "http://localhost:8090/oauth/callback", "http://[::1]:8090/oauth/callback"} {
+		start, err := m.Start(t.Context(), StartRequest{Engine: contract.EngineDSH, PoolID: "p", RedirectURI: redirect})
+		if err != nil || seenInit != redirect {
+			t.Fatalf("redirect %q start failed: %v (got %q)", redirect, err, seenInit)
+		}
+		done, err := m.Complete(t.Context(), CompleteRequest{FlowID: start.FlowID, CallbackURL: redirect + "?code=ok&state=" + start.State})
+		if err != nil || seenExchange != redirect || done.Status != store.Healthy {
+			t.Fatalf("redirect %q complete failed: %v (got %q)", redirect, err, seenExchange)
+		}
 	}
 }

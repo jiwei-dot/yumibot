@@ -160,6 +160,7 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 	}
+	m.HandleFunc("GET /oauth/callback", s.oauthCallback)
 	if s.static != nil {
 		m.Handle("/api/", http.NotFoundHandler())
 		m.Handle("/internal/", http.NotFoundHandler())
