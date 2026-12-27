@@ -6,12 +6,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jiwei-dot/yumibot/internal/contract"
@@ -160,43 +164,155 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		ready = s.workerReady
 	}
+	if !bindModel(&call, engine) {
+		s.reject(w, c, contract.TurnDenial{Code: contract.ErrCodeModelNotAllowed})
+		return
+	}
+	allowAPI, err := s.db.RoutingPolicy(call.request.Claims)
+	if err != nil {
+		if d, ok := errors.AsType[*store.Denied](err); ok {
+			s.reject(w, c, d.TurnDenial)
+		} else {
+			http.Error(w, "ledger unavailable", 503)
+		}
+		return
+	}
 	tried := map[string]bool{}
 	for ctx.Err() == nil {
-		a, err := s.pool.NextWithWorker(engine, tried, ready)
+		a, err := s.pool.NextFor(engine, tried, ready, c.UserRole, allowAPI)
 		if err != nil {
-			http.Error(w, "upstream unavailable", 503)
+			s.reject(w, c, call.capacity)
 			return
 		}
 		tried[a.ID] = true
 		if call.turn != nil && a.Auth == contract.AuthAPIKey && !compatibleGemini(a, call.turn.Model) {
 			continue
 		}
-		if s.try(w, call, a) {
+		if s.try(w, &call, a) {
 			return
 		}
 	}
 	http.Error(w, "lease ended", 401)
 }
 
+// Reject duplicate model keys, including case variants. Otherwise the gateway
+// and upstream can apply different policies to the same JSON object.
+type modelField struct {
+	seen  bool
+	value string
+}
+
+func (m *modelField) UnmarshalJSON(data []byte) error {
+	if m.seen {
+		return store.ErrInvalid
+	}
+	m.seen = true
+	return json.Unmarshal(data, &m.value)
+}
+
+// Bind the actual route and provider model before pricing or evaluating a
+// model allowlist. Legacy leases may omit both. Gemini uses a path parameter.
+func bindModel(call *inference, engine contract.EngineKind) bool {
+	c := &call.request.Claims
+	if c.Engine != "" && c.Engine != engine {
+		return false
+	}
+	c.Engine = engine
+	var model, effort string
+	switch {
+	case call.turn != nil:
+		if call.turn.Model == "" {
+			call.turn.Model = c.Model
+		}
+		model, effort = call.turn.Model, call.turn.Effort
+	case engine == contract.EngineAntigravity:
+		model, _, _ = strings.Cut(call.path[strings.LastIndex(call.path, "/")+1:], ":")
+	default:
+		var body struct {
+			Model     modelField
+			Reasoning struct{ Effort string }
+			Effort    string `json:"reasoning_effort"`
+		}
+		if err := json.Unmarshal(call.body, &body); err != nil && (c.Model != "" || bytes.HasPrefix(bytes.TrimSpace(call.body), []byte("{"))) {
+			return false
+		}
+		model, effort = body.Model.value, body.Effort
+		if effort == "" {
+			effort = body.Reasoning.Effort
+		}
+	}
+	if len(model) > 512 || len(effort) > 64 || (c.Model != "" && model != "" && c.Model != model) {
+		return false
+	}
+	if c.Model == "" {
+		c.Model = model
+	}
+	if c.Effort == "" {
+		c.Effort = effort
+	}
+	return true
+}
+
+func (s *Server) reject(w http.ResponseWriter, c contract.LeaseClaims, d contract.TurnDenial) {
+	if d.Code == "" {
+		d.Code = contract.ErrCodeCapacityUnavailable
+	}
+	if d.OccurredAt.IsZero() {
+		d.OccurredAt = time.Now().UTC()
+		if delay := d.NextReleaseAt.Sub(d.OccurredAt); delay > 0 {
+			d.RetryAfterSeconds = int((delay + time.Second - 1) / time.Second)
+		}
+	}
+	if err := s.db.RecordDenial(c, d); err != nil {
+		http.Error(w, "ledger unavailable", 503)
+		return
+	}
+	status := http.StatusTooManyRequests
+	switch d.Code {
+	case contract.ErrCodeUserDisabled, contract.ErrCodeModelNotAllowed:
+		status = http.StatusForbidden
+	case contract.ErrCodeCapacityUnavailable:
+		status = http.StatusServiceUnavailable
+	}
+	if d.RetryAfterSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSeconds))
+	}
+	http.Error(w, d.Code, status)
+}
+
 type inference struct {
-	r       *http.Request
-	request store.Request
-	path    string
-	body    []byte
-	token   string
-	turn    *acp.Request
+	capacity contract.TurnDenial
+	r        *http.Request
+	request  store.Request
+	path     string
+	body     []byte
+	token    string
+	turn     *acp.Request
+}
+
+// Report the earliest known account release only after exhausting retries.
+func (call *inference) noteCapacity(d contract.TurnDenial) {
+	if call.capacity.NextReleaseAt.IsZero() || (!d.NextReleaseAt.IsZero() && d.NextReleaseAt.Before(call.capacity.NextReleaseAt)) {
+		call.capacity = d
+	}
 }
 
 // try returns true once a response is committed or retry is unsafe. Only
 // explicit provider rejections are replayable, never ambiguous network errors.
-func (s *Server) try(w http.ResponseWriter, call inference, a store.Account) bool {
+func (s *Server) try(w http.ResponseWriter, call *inference, a store.Account) bool {
 	rejected := ""
 	for {
 		hold, err := s.ledger.Reserve(call.request, a)
 		if err != nil {
+			d, denied := errors.AsType[*store.Denied](err)
 			switch {
-			case errors.Is(err, store.ErrRate), errors.Is(err, store.ErrQuota):
-				http.Error(w, "quota exceeded", 429)
+			case errors.Is(err, store.ErrCapacity):
+				if denied {
+					call.noteCapacity(d.TurnDenial)
+				}
+				return false
+			case denied:
+				s.reject(w, call.request.Claims, d.TurnDenial)
 			case errors.Is(err, store.ErrDuplicate):
 				http.Error(w, "duplicate request", 409)
 			default:
@@ -209,9 +325,9 @@ func (s *Server) try(w http.ResponseWriter, call inference, a store.Account) boo
 		var retryAfter, used string
 		var committed bool
 		if call.turn != nil {
-			failure, retryAfter, committed = s.turn(w, call, a, &result)
+			failure, retryAfter, committed = s.turn(w, *call, a, &result)
 		} else {
-			failure, retryAfter, used, committed = s.forward(w, call, a, rejected, &result)
+			failure, retryAfter, used, committed = s.forward(w, *call, a, rejected, &result)
 		}
 		if err = s.ledger.Settle(hold.ID, result); err != nil {
 			s.ledger.RevokeTree(call.request.Claims.RootTurnID)
@@ -244,8 +360,13 @@ func (s *Server) try(w http.ResponseWriter, call inference, a store.Account) boo
 			return true
 		}
 		if err = s.pool.Fail(a, failure, retryAfter); err != nil {
-			http.Error(w, "upstream unavailable", 503)
+			s.reject(w, call.request.Claims, call.capacity)
 			return true
+		}
+		if failure == pool.RateLimited || failure == pool.Exhausted {
+			if cooled, e := s.db.Account(a.ID); e == nil && cooled.CooldownUntil.After(time.Now()) {
+				call.noteCapacity(contract.TurnDenial{Code: contract.ErrCodeCapacityUnavailable, NextReleaseAt: cooled.CooldownUntil})
+			}
 		}
 		return false
 	}
@@ -267,8 +388,13 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 		result.Status = "canceled"
 		return pool.Other, "", "", false
 	}
-	resp, err := s.sendUpstream(ctx, call, a, cred)
+	req, err := upstream(ctx, call, a, cred)
+	if err != nil || ctx.Err() != nil {
+		return pool.Other, "", "", false
+	}
+	resp, err := s.client.Do(req)
 	if err != nil {
+		result.Uncertain = !preSendError(err)
 		if ctx.Err() != nil {
 			result.Status = "canceled"
 		}
@@ -291,9 +417,7 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 			// Peek consumed the transport error. Keep the reservation and never
 			// retry an ambiguous response as if the provider rejected it.
 			result.Status = "interrupted"
-			if a.Auth == contract.AuthAPIKey {
-				result.CostMicros = a.Metadata.ReserveMicros
-			}
+			result.Uncertain = true
 			return pool.Other, "", "", false
 		}
 		if err == io.EOF && pool.ClassifyDSH(resp.StatusCode, b) == pool.Unauthorized {
@@ -312,6 +436,7 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 		result.Status = string(reason)
 		if reason == pool.Other {
 			status := resp.StatusCode
+			result.Uncertain = status >= 500 || status == http.StatusRequestTimeout
 			if status < 400 || status > 599 {
 				status = 502
 			}
@@ -328,12 +453,9 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 	return "", "", "", true
 }
 
-func (s *Server) sendUpstream(ctx context.Context, call inference, a store.Account, c store.Credential) (*http.Response, error) {
-	req, err := upstream(ctx, call, a, c)
-	if err != nil {
-		return nil, err
-	}
-	return s.client.Do(req)
+func preSendError(err error) bool {
+	op, ok := errors.AsType[*net.OpError](err)
+	return errors.Is(err, netguard.ErrDestination) || ok && op.Op == "dial"
 }
 
 func upstream(ctx context.Context, call inference, a store.Account, c store.Credential) (*http.Request, error) {

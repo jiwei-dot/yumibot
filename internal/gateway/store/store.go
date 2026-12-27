@@ -89,6 +89,9 @@ func (s *Store) initialize() error {
 	if err != nil {
 		return err
 	}
+	if err = migrateUsage(tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -105,7 +108,7 @@ CREATE TABLE IF NOT EXISTS accounts(
 CREATE TABLE IF NOT EXISTS user_quotas(
  user_id TEXT PRIMARY KEY, daily INTEGER NOT NULL, root_limit INTEGER NOT NULL, rpm INTEGER NOT NULL
 );
-INSERT INTO user_quotas VALUES('_default',20000000,5000000,60) ON CONFLICT(user_id) DO NOTHING;
+INSERT INTO user_quotas(user_id,daily,root_limit,rpm) VALUES('_default',20000000,5000000,60) ON CONFLICT(user_id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS model_requests(
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, turn_id TEXT NOT NULL,
  root_turn_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, reserved_cost INTEGER NOT NULL,
@@ -126,3 +129,48 @@ CREATE INDEX IF NOT EXISTS requests_user ON model_requests(user_id,root_turn_id)
 CREATE INDEX IF NOT EXISTS attempts_request ON attempts(request_id,created_at);
 CREATE INDEX IF NOT EXISTS attempts_time ON attempts(created_at);
 `
+
+// The original gateway schema calls usage_attempts "attempts". Extend it
+// in place so request and ledger foreign keys remain intact. The migration
+// marker and backfill commit together under BEGIN IMMEDIATE.
+func migrateUsage(tx *sql.Tx) error {
+	var version int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version >= 1 {
+		return nil
+	}
+	_, err := tx.Exec(`
+ ALTER TABLE user_quotas ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}';
+ UPDATE user_quotas SET policy_json=json_object('daily_api_micros',daily,
+ 'root_turn_api_micros',root_limit,'requests_per_minute',rpm);
+ ALTER TABLE attempts ADD COLUMN user_id TEXT NOT NULL DEFAULT '';
+ ALTER TABLE attempts ADD COLUMN user_role TEXT NOT NULL DEFAULT '';
+ ALTER TABLE attempts ADD COLUMN root_turn_id TEXT NOT NULL DEFAULT '';
+ ALTER TABLE attempts ADD COLUMN model TEXT NOT NULL DEFAULT '';
+ ALTER TABLE attempts ADD COLUMN effort TEXT NOT NULL DEFAULT '';
+ ALTER TABLE attempts ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE attempts ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE attempts ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE attempts ADD COLUMN cost_source TEXT NOT NULL DEFAULT '';
+ ALTER TABLE attempts ADD COLUMN equivalent_cost_micros INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE attempts ADD COLUMN budget_charge_micros INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE attempts ADD COLUMN reserved_micros INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE attempts ADD COLUMN settled_at INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE attempts ADD COLUMN input_rate INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE attempts ADD COLUMN output_rate INTEGER NOT NULL DEFAULT 0;
+ UPDATE attempts SET (user_id,root_turn_id)=(SELECT user_id,root_turn_id FROM model_requests WHERE id=attempts.request_id),
+ equivalent_cost_micros=cost_micros,budget_charge_micros=cost_micros,
+ reserved_micros=coalesce((SELECT amount FROM ledger_entries WHERE attempt_id=attempts.id AND type='reserve'),0);
+ CREATE INDEX attempts_user_time ON attempts(user_id,created_at);
+ CREATE INDEX attempts_root ON attempts(root_turn_id);
+ CREATE INDEX attempts_account_time ON attempts(account_id,created_at);
+ CREATE TABLE turn_denials(
+ turn_id TEXT PRIMARY KEY, root_turn_id TEXT NOT NULL, user_id TEXT NOT NULL,
+ code TEXT NOT NULL, window TEXT NOT NULL, retry_after_seconds INTEGER NOT NULL,
+ next_release_at INTEGER NOT NULL, occurred_at INTEGER NOT NULL
+ );
+ PRAGMA user_version=1;`)
+	return err
+}

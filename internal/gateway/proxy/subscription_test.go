@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
@@ -238,5 +239,208 @@ func TestGrokSubscriptionProbe(t *testing.T) {
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.StatusCode != status || result.OK != (status == 200) {
 			t.Fatalf("probe for HTTP %d returned %d %s", status, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestOAuthWindowDenials(t *testing.T) {
+	for _, tc := range []struct {
+		kind     string
+		duration time.Duration
+	}{
+		{"rolling_5h", 5 * time.Hour}, {"rolling_7d", 7 * 24 * time.Hour}, {"rolling_30d", 30 * 24 * time.Hour}, {"root_budget", 0},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			s, token := testServer(t)
+			add(t, s, "private-sub", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+			q := contract.UserQuota{RequestsPerMinute: -1}
+			limit := contract.Int64Ptr(100)
+			code := contract.ErrCodeQuotaWindowExceeded
+			switch tc.kind {
+			case "rolling_5h":
+				q.Rolling5hMicros = limit
+			case "rolling_7d":
+				q.Rolling7dMicros = limit
+			case "rolling_30d":
+				q.Rolling30dMicros = limit
+			case "root_budget":
+				q.RootBudgetMicros = limit
+				code = contract.ErrCodeQuotaRootExceeded
+			}
+			if err := s.db.SyncUserQuota("u", q); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			s.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+				calls++
+				return response(200, `{"usage":{"input_tokens":2,"output_tokens":5}}`), nil
+			})
+			for _, status := range []int{200, 429} {
+				if w := send(s, "POST", "/openai/v1/responses", token, `{"model":"gpt-6"}`); w.Code != status {
+					t.Fatal(w.Code, w.Body)
+				}
+			}
+			u, err := s.db.QueryUsage(contract.UsageFilter{})
+			if calls != 1 || err != nil || len(u.Attempts) != 1 || u.BudgetChargeMicros != 12 || u.CostMicros != 0 || u.ReservedMicros != 0 {
+				t.Fatal(calls, u, err)
+			}
+			w := send(s.Control("admin"), "GET", "/control/turns/root/denial", "admin", "")
+			var d contract.TurnDenial
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &d) != nil || d.Code != code || d.Window != tc.kind || d.OccurredAt.IsZero() {
+				t.Fatal(w.Code, w.Body)
+			}
+			if tc.duration > 0 && (!d.NextReleaseAt.Equal(u.Attempts[0].CreatedAt.Add(tc.duration)) || d.RetryAfterSeconds <= 0) {
+				t.Fatal(d)
+			}
+		})
+	}
+}
+
+func TestNoAPIFallback(t *testing.T) {
+	s, token := testServer(t)
+	add(t, s, "sub", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+	add(t, s, "api", contract.EngineCodex, contract.AuthAPIKey, 2)
+	q, _ := contract.PresetQuota(contract.PresetTrusted)
+	q.AllowAPIFallback = false
+	if err := s.db.SyncUserQuota("u", q); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Bearer access-sub" {
+			t.Fatal("reached API key")
+		}
+		calls++
+		return response(429, ""), nil
+	})
+	w := send(s, "POST", "/openai/v1/responses", token, `{"model":"gpt-6"}`)
+	d, err := s.db.QueryTurnDenial("root")
+	if w.Code != 503 || calls != 1 || err != nil || d == nil || d.Code != contract.ErrCodeCapacityUnavailable {
+		t.Fatal(w.Code, calls, d, err)
+	}
+	u, err := s.db.QueryUsage(contract.UsageFilter{})
+	if err != nil || len(u.Attempts) != 1 || u.BudgetChargeMicros != 0 || u.ReservedMicros != 0 {
+		t.Fatal(u, err)
+	}
+}
+
+func TestSharedProtectionAndLeaseModel(t *testing.T) {
+	s, _ := testServer(t)
+	add(t, s, "private", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+	issue := func(user, role string) string {
+		t.Helper()
+		l, err := s.ledger.IssueLease(contract.LeaseRequest{UserID: user, UserRole: role, TurnID: user, RootTurnID: user, ThreadID: "th", SandboxID: "s", Engine: contract.EngineCodex, Model: "gpt-6", Scopes: []contract.LeaseScope{contract.ScopeGatewayProxy}, TTLSeconds: 60})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.Token
+	}
+	a, err := s.db.Account("private")
+	if err != nil || a.Metadata.AccessScope != contract.AccessShared {
+		t.Fatal(a, err)
+	}
+	a.Metadata.AccessScope = contract.AccessOwnerOnly
+	if err = s.db.PutAccount(a, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, `{"usage":{"input_tokens":2,"output_tokens":5}}`), nil
+	})
+	request := func(token string, want int) {
+		t.Helper()
+		if w := send(s, "POST", "/openai/v1/responses", token, `{"model":"gpt-6"}`); w.Code != want {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	member, admin := issue("first", "member"), issue("owner", "admin")
+	request(member, 503)
+	request(admin, 200)
+	a.Metadata.AccessScope = contract.AccessShared
+	a.Metadata.Shared5hMicros = contract.Int64Ptr(100)
+	if err = s.db.PutAccount(a, nil); err != nil {
+		t.Fatal(err)
+	}
+	request(member, 200)
+	request(issue("second", "member"), 503)
+	request(admin, 200)
+	if w := send(s, "POST", "/openai/v1/responses", member, `{"model":"gpt-5.4"}`); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if d, err := s.db.QueryTurnDenial("first"); err != nil || d == nil || d.Code != contract.ErrCodeModelNotAllowed {
+		t.Fatal(d, err)
+	}
+	if d, err := s.db.QueryTurnDenial("second"); err != nil || d == nil || d.Code != contract.ErrCodeCapacityUnavailable || d.NextReleaseAt.IsZero() {
+		t.Fatal(d, err)
+	}
+}
+
+func TestDisabledAndAllowedModels(t *testing.T) {
+	s, token := testServer(t)
+	add(t, s, "private", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+	s.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("blocked request reached upstream")
+		return nil, nil
+	})
+	q := contract.UserQuota{RequestsPerMinute: -1, Status: contract.UserDisabled, AllowedModels: []string{"codex:gpt-6"}}
+	for _, code := range []string{contract.ErrCodeUserDisabled, contract.ErrCodeModelNotAllowed} {
+		if err := s.db.SyncUserQuota("u", q); err != nil {
+			t.Fatal(err)
+		}
+		w := send(s, "POST", "/openai/v1/responses", token, `{"model":"gpt-5.4"}`)
+		d, err := s.db.QueryTurnDenial("root")
+		if w.Code != 403 || err != nil || d == nil || d.Code != code {
+			t.Fatal(w.Code, d, err)
+		}
+		q.Status = contract.UserActive
+	}
+}
+
+func TestParallelDenialPreservesLiveLease(t *testing.T) {
+	s, lease := testServer(t)
+	q, _ := contract.PresetQuota(contract.PresetTrusted)
+	q.MaxParallelRequests = contract.IntPtr(1)
+	if err := s.db.SyncUserQuota("u", q); err != nil {
+		t.Fatal(err)
+	}
+	add(t, s, "private", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+	a, err := s.db.Account("private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.ledger.VerifyLease(lease, contract.ScopeGatewayProxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, err := s.db.Reserve(store.Request{ID: "inflight", IdempotencyKey: "inflight", Claims: c}, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := send(s, "POST", "/openai/v1/responses", lease, `{"model":"gpt-6"}`); w.Code != 429 {
+		t.Fatal(w.Code)
+	}
+	if d, err := s.db.QueryTurnDenial("root"); err != nil || d == nil || d.Code != contract.ErrCodeConcurrencyExceeded {
+		t.Fatal(d, err)
+	}
+	if _, err = s.ledger.VerifyLease(lease, contract.ScopeGatewayProxy); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.db.Settle(hold.ID, store.Result{Status: "canceled"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPreSendReleaseAndDuplicateModel(t *testing.T) {
+	s, lease := testServer(t)
+	add(t, s, "private", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+	calls := 0
+	s.client.Transport = transport(func(*http.Request) (*http.Response, error) { calls++; return nil, netguard.ErrDestination })
+	if w := send(s, "POST", "/openai/v1/responses", lease, `{"model":"gpt-6","Model":"gpt-5.4-mini"}`); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if w := send(s, "POST", "/openai/v1/responses", lease, `{"model":"gpt-6"}`); w.Code != 502 {
+		t.Fatal(w.Code)
+	}
+	u, err := s.db.QueryUsage(contract.UsageFilter{})
+	if err != nil || calls != 1 || len(u.Attempts) != 1 || u.ReservedMicros != 0 || u.BudgetChargeMicros != 0 {
+		t.Fatal(calls, u, err)
 	}
 }

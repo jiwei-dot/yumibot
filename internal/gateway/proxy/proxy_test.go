@@ -249,7 +249,7 @@ func TestUnauthorizedRefreshOnce(t *testing.T) {
 			t.Fatal(w.Code, calls, f.calls.Load())
 		}
 		usage, err := s.db.QueryUsage(contract.UsageFilter{})
-		if err != nil || len(usage.Attempts) != calls || usage.Attempts[1].UsageSource != contract.UsageEstimated {
+		if err != nil || len(usage.Attempts) != calls || usage.Attempts[1].UsageSource != map[bool]contract.UsageSource{true: contract.UsageMissing, false: contract.UsageEstimated}[success] {
 			t.Fatal(usage, err)
 		}
 	}
@@ -549,7 +549,7 @@ data: {"type":"done"}
 		t.Fatal(w.Code, w.Body.String())
 	}
 	usage, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
-	if err != nil || len(usage.Attempts) != 1 || usage.InputTokens != 5 || usage.OutputTokens != 13 || usage.Attempts[0].Status != "succeeded" {
+	if err != nil || len(usage.Attempts) != 1 || usage.InputTokens != 5 || usage.OutputTokens != 13 || usage.ReasoningTokens != 7 || usage.Attempts[0].Status != "succeeded" {
 		t.Fatal(err, usage)
 	}
 	if err := os.Remove(filepath.Join(dir, "initialized")); err != nil {
@@ -637,7 +637,7 @@ read -r cancel`
 			if mode == "quota" {
 				want = 2
 			}
-			if err != nil || len(got.Attempts) != want || got.InputTokens != 4 || got.OutputTokens != 3 || got.Attempts[want-1].CostMicros != 10 {
+			if err != nil || len(got.Attempts) != want || got.InputTokens != 4 || got.OutputTokens != 3 || got.ReasoningTokens != 1 || got.Attempts[want-1].CostMicros != 10 {
 				t.Fatal(got, err)
 			}
 		})
@@ -679,5 +679,104 @@ func TestGeminiRejectionReleasesReservation(t *testing.T) {
 	got, err := s.db.QueryUsage(contract.UsageFilter{UserID: "u"})
 	if err != nil || len(got.Attempts) != 1 || got.Attempts[0].CostMicros != 0 || !strings.Contains(w.Body.String(), `"type":"error"`) || strings.Contains(w.Body.String(), "private-key") {
 		t.Fatal(got, err, w.Body.String())
+	}
+}
+
+func TestProviderUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name                                               string
+		engine                                             contract.EngineKind
+		auth                                               contract.AuthKind
+		path, model, body                                  string
+		input, cached, created, output, reasoning, eq, api int64
+	}{
+		{"Claude", contract.EngineClaude, contract.AuthOAuthSubscription, "/anthropic/v1/messages", "claude-sonnet-4-6",
+			`{"usage":{"input_tokens":100,"cache_read_input_tokens":80,"cache_creation_input_tokens":10,"output_tokens":20}}`, 100, 80, 10, 20, 0, 662, 0},
+		{"Grok", contract.EngineGrok, contract.AuthAPIKey, "/xai/v1/chat/completions", "grok-4",
+			`{"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":80},"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":10},"cost_in_usd_ticks":990001}}`, 100, 80, 0, 20, 10, 91, 100},
+		{"Gemini", contract.EngineAntigravity, contract.AuthAPIKey, "/gemini/v1beta/models/gemini-2.5-pro:generateContent", "gemini-2.5-pro",
+			`{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":80,"candidatesTokenCount":10,"thoughtsTokenCount":10}}`, 100, 80, 0, 20, 10, 235, 235},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, token := testServer(t)
+			a := store.Account{ID: "private", PoolID: "p", Engine: tc.engine, Auth: tc.auth, BaseURL: "https://up.example", Metadata: store.Metadata{ReserveMicros: 1000}}
+			cred := store.Credential{APIKey: "private-key"}
+			if tc.auth == contract.AuthOAuthSubscription {
+				cred = store.Credential{AccessToken: "private-access"}
+			}
+			if err := s.db.PutAccount(a, &cred); err != nil {
+				t.Fatal(err)
+			}
+			s.client.Transport = transport(func(*http.Request) (*http.Response, error) { return response(200, tc.body), nil })
+			if w := send(s, "POST", tc.path, token, fmt.Sprintf(`{"model":%q}`, tc.model)); w.Code != 200 {
+				t.Fatal(w.Code, w.Body)
+			}
+			u, err := s.db.QueryUsage(contract.UsageFilter{})
+			if err != nil || len(u.Attempts) != 1 || u.InputTokens != tc.input || u.CachedInputTokens != tc.cached || u.CacheCreationTokens != tc.created || u.OutputTokens != tc.output || u.ReasoningTokens != tc.reasoning || u.EquivalentCostMicros != tc.eq || u.CostMicros != tc.api || u.BudgetChargeMicros != max(tc.eq, tc.api) {
+				t.Fatal(u, err)
+			}
+			if tc.engine == contract.EngineGrok && u.Attempts[0].CostSource != contract.CostProviderReported {
+				t.Fatal(u)
+			}
+		})
+	}
+}
+
+func TestCodexResponsesMetering(t *testing.T) {
+	for _, kind := range []string{"response.completed", "response.incomplete", "response.done"} {
+		t.Run(kind, func(t *testing.T) {
+			s, token := testServer(t)
+			a := store.Account{ID: "private", Engine: contract.EngineCodex, PoolID: "p", Auth: contract.AuthOAuthSubscription, BaseURL: "https://up.example"}
+			if err := s.db.PutAccount(a, &store.Credential{AccessToken: "secret"}); err != nil {
+				t.Fatal(err)
+			}
+			s.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+				payload := "event: response.created\r\ndata: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\r\n\r\nevent: " + kind + "\r\ndata: " + fmt.Sprintf(`{"type":%q,"response":{"id":"resp_123","output":[{"type":"message","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":20,"output_tokens_details":{"reasoning_tokens":10},"total_tokens":120}}}`, kind, strings.Repeat("x", 3<<20)) + "\r\n\r\ndata: [DONE]\r\n\r\n"
+				res := response(200, payload)
+				if kind != "response.done" {
+					res.Header.Set("Content-Type", "text/event-stream; charset=utf-8")
+				}
+				return res, nil
+			})
+			w := send(s, "POST", "/openai/v1/responses", token, `{"model":"gpt-5.4","reasoning":{"effort":"high"},"stream":true}`)
+			u, err := s.db.QueryUsage(contract.UsageFilter{})
+			if err != nil || w.Code != 200 || !w.Flushed || len(u.Attempts) != 1 || u.InputTokens != 100 || u.CachedInputTokens != 80 || u.OutputTokens != 20 || u.ReasoningTokens != 10 || u.CostMicros != 0 || u.EquivalentCostMicros != 370 || u.BudgetChargeMicros != 370 || u.Attempts[0].Effort != "high" || u.Attempts[0].CostSource != contract.CostPriceTable {
+				t.Fatal(err, w.Code, u)
+			}
+		})
+	}
+}
+
+func TestMissingUsageAndAmbiguousFailure(t *testing.T) {
+	for _, mode := range []string{"missing", "partial", "network", "oversized"} {
+		t.Run(mode, func(t *testing.T) {
+			s, token := testServer(t)
+			path, body := turnsPath, `{"prompt":"hello"}`
+			if mode == "network" || mode == "oversized" {
+				add(t, s, "sub", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+				path, body = "/openai/v1/responses", `{"model":"gpt-6"}`
+				s.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+					if mode == "network" {
+						return nil, errors.New("interrupted")
+					}
+					return response(200, "data: "+strings.Repeat("x", maxMeterEvent+1)+"\n\n"), nil
+				})
+			} else {
+				usage := ""
+				if mode == "partial" {
+					usage = `,"usage":{"inputTokens":7}`
+				}
+				addWorker(t, s, `echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}}'
+echo '{"id":3,"result":{"stopReason":"end_turn"`+usage+`}}'`)
+			}
+			w := send(s, "POST", path, token, body)
+			if mode != "network" && (w.Code != 200 || path == turnsPath && !strings.Contains(w.Body.String(), `"done"`)) {
+				t.Fatal(w.Code, w.Body.Len())
+			}
+			u, err := s.db.QueryUsage(contract.UsageFilter{})
+			if err != nil || len(u.Attempts) != 1 || u.UnmeteredAttempts != 1 || u.CostMicros != 0 || u.BudgetChargeMicros <= 0 || u.BudgetChargeMicros != u.Attempts[0].ReservedMicros || u.Attempts[0].CostSource != contract.CostReservation || u.Attempts[0].UsageSource != contract.UsageMissing {
+				t.Fatal(u, err)
+			}
+		})
 	}
 }

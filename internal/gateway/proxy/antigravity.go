@@ -150,10 +150,12 @@ func (s *Server) turn(w http.ResponseWriter, call inference, a store.Account, re
 			return pool.Other, "", false
 		}
 		var usage *acp.Usage
-		usage, err = s.worker.Run(ctx, s.slotDir(a), *call.turn, acp.Output{Emit: t.emit, Redact: t.redact})
+		tracked, sent := acp.TrackPrompt(ctx)
+		usage, err = s.worker.Run(tracked, s.slotDir(a), *call.turn, acp.Output{Emit: t.emit, Redact: t.redact})
 		if usage != nil && usage.InputTokens >= 0 && usage.OutputTokens >= 0 && usage.ThoughtTokens >= 0 && usage.ThoughtTokens <= math.MaxInt64-usage.OutputTokens {
 			result.InputTokens = usage.InputTokens
 			result.OutputTokens = usage.OutputTokens + usage.ThoughtTokens
+			result.ReasoningTokens = usage.ThoughtTokens
 			result.Exact = true
 		}
 		switch {
@@ -162,9 +164,10 @@ func (s *Server) turn(w http.ResponseWriter, call inference, a store.Account, re
 		case errors.Is(err, acp.ErrRate):
 			failure = pool.RateLimited
 		}
+		result.Uncertain = *sent && (t.started || failure == pool.Other) && !result.Exact
 	} else {
 		failure, after, err = s.gemini(call, a, cred, &bill, t.emit)
-		if !errors.Is(err, errGeminiRejected) {
+		if !errors.Is(err, errGeminiRejected) && !preSendError(err) {
 			defer bill.bill(a, result)
 		}
 	}
@@ -200,7 +203,7 @@ func (s *Server) gemini(call inference, a store.Account, cred store.Credential, 
 	endpoint := upstreamURL(a, "/v1beta/models/"+model+":streamGenerateContent?alt=sse")
 	req, err := http.NewRequestWithContext(call.r.Context(), "POST", endpoint, bytes.NewReader(body))
 	if err != nil {
-		return pool.Other, "", err
+		return pool.Other, "", errGeminiRejected
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -210,6 +213,9 @@ func (s *Server) gemini(call inference, a store.Account, cred store.Credential, 
 		return pool.Other, "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout {
+		return pool.Other, "", acp.ErrProtocol
+	}
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		return pool.Classify(resp.StatusCode, b), resp.Header.Get("Retry-After"), errGeminiRejected
@@ -219,7 +225,7 @@ func (s *Server) gemini(call inference, a store.Account, cred store.Credential, 
 
 func geminiEvents(body io.Reader, bill *meter, emit func(acp.Event) error) error {
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(nil, 2<<20)
+	scanner.Buffer(nil, maxMeterEvent)
 	finished := false
 	summary := 0
 	for scanner.Scan() {
@@ -243,24 +249,20 @@ func geminiEvents(body io.Reader, bill *meter, emit func(acp.Event) error) error
 				}
 				FinishReason string
 			}
-			UsageMetadata struct{ PromptTokenCount, CandidatesTokenCount, ThoughtsTokenCount *int64 }
+			UsageMetadata counts
 		}
 		if json.Unmarshal([]byte(line), &chunk) != nil || chunk.Error != nil || chunk.PromptFeedback.BlockReason != "" {
 			return acp.ErrProtocol
 		}
 		usage := chunk.UsageMetadata
-		if n := usage.PromptTokenCount; n != nil && *n >= 0 {
+		if n := usage.GeminiIn; n != nil && *n >= 0 {
 			bill.input = n
 		}
-		if n := usage.CandidatesTokenCount; n != nil && *n >= 0 {
-			if x := usage.ThoughtsTokenCount; x != nil {
-				if *x < 0 || *x > math.MaxInt64-*n {
-					return acp.ErrProtocol
-				}
-				*n += *x
-			}
+		if n := usage.GeminiOut; n != nil && *n >= 0 {
 			bill.output = n
 		}
+		bill.cacheRead = max(bill.cacheRead, usage.GeminiCache)
+		bill.reasoning = max(bill.reasoning, usage.Thoughts)
 		if len(chunk.Candidates) == 0 {
 			continue
 		}

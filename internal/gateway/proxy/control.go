@@ -10,7 +10,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/gateway/netguard"
@@ -135,6 +137,48 @@ func (s *Server) Control(secret string) http.Handler {
 	})
 	mux.HandleFunc("DELETE /control/quotas/{user_id}", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, nil, s.db.ResetUserQuota(r.PathValue("user_id")))
+	})
+	mux.HandleFunc("POST /control/users/{id}/revoke", func(w http.ResponseWriter, r *http.Request) {
+		s.ledger.RevokeUser(r.PathValue("id"))
+		reply(w, nil, nil)
+	})
+	mux.HandleFunc("GET /control/quotas/{id}/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		v, err := s.db.QueryQuotaSnapshot(id)
+		v.ActiveRoots.Used = s.ledger.ActiveRoots(id)
+		reply(w, v, err)
+	})
+	mux.HandleFunc("GET /control/usage/turns/{root}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.db.QueryTurnUsage(r.URL.Query().Get("user_id"), r.PathValue("root"))
+		reply(w, v, err)
+	})
+	mux.HandleFunc("GET /control/turns/{id}/denial", func(w http.ResponseWriter, r *http.Request) {
+		d, err := s.db.QueryTurnDenial(r.PathValue("id"))
+		if d == nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, d, err)
+	})
+	mux.HandleFunc("GET /control/usage", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		f := contract.UsageFilter{UserID: q.Get("user_id"), RootTurnID: q.Get("root_turn_id"), TurnID: q.Get("turn_id"), Engine: contract.EngineKind(q.Get("engine")), Model: q.Get("model"), Cursor: q.Get("cursor")}
+		var err error
+		if q.Has("limit") {
+			f.Limit, err = strconv.Atoi(q.Get("limit"))
+		}
+		if err == nil && q.Has("from") {
+			f.From, err = time.Parse(time.RFC3339Nano, q.Get("from"))
+		}
+		if err == nil && q.Has("until") {
+			f.Until, err = time.Parse(time.RFC3339Nano, q.Get("until"))
+		}
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		u, err := s.db.QueryUsage(f)
+		reply(w, u, err)
 	})
 	mux.HandleFunc("POST /control/usage/query", func(w http.ResponseWriter, r *http.Request) {
 		var f contract.UsageFilter

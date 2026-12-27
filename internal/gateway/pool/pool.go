@@ -68,15 +68,22 @@ func (p *Scheduler) Next(engine contract.EngineKind, exclude map[string]bool) (s
 }
 
 func (p *Scheduler) NextWithWorker(engine contract.EngineKind, exclude map[string]bool, ready func(store.Account) bool) (store.Account, error) {
+	return p.NextFor(engine, exclude, ready, "", true)
+}
+
+func (p *Scheduler) NextFor(engine contract.EngineKind, exclude map[string]bool, ready func(store.Account) bool, role string, allowAPI bool) (store.Account, error) {
 	accounts, err := p.db.Accounts(engine)
 	if err != nil {
 		return store.Account{}, err
 	}
 	now := time.Now()
 	for _, kind := range []contract.AuthKind{contract.AuthOAuthSubscription, contract.AuthAPIKey} {
+		if kind == contract.AuthAPIKey && !allowAPI {
+			continue
+		}
 		var tier []store.Account
 		for _, a := range accounts {
-			if a.Auth != kind || exclude[a.ID] || !(Eligible(a, now) || EligibleWorker(a, now, ready)) {
+			if a.Auth != kind || !a.Accessible(role) || exclude[a.ID] || !(Eligible(a, now) || EligibleWorker(a, now, ready)) {
 				continue
 			}
 			if len(tier) > 0 && a.Priority != tier[0].Priority {
