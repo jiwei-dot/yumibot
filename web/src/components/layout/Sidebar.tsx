@@ -139,16 +139,18 @@ export function useThreadActivity() {
     const list = items.current ?? []
     const index = list.findIndex(t => t.id === id)
     const thread = list[index]
-    const latest = thread ?? pending.current.get(id)
+    const queuedEntry = pending.current.get(id)
+    const latest = thread ?? queuedEntry
     if (revision !== undefined && revision < (latest?.revision ?? -1)) return
+    const samePending = !thread && !!queuedEntry && queuedEntry.revision === revision && queuedEntry.status === status
+    const firstTurn = !!thread && (!thread.status || (!thread.revision && revision))
     if (revision !== undefined && status) {
       if (!thread) pending.current.set(id, { revision, status })
       else if (thread.status !== status || thread.revision !== revision) {
         publish(list.with(index, { ...thread, revision, status }))
       }
     }
-    const firstTurn = !thread?.status || (!thread.revision && revision)
-    if (!thread || (!update.parent_turn_id && firstTurn && status)) void reconcileActivity()
+    if ((!thread && !samePending) || (!update.parent_turn_id && firstTurn && status)) void reconcileActivity()
   }, [publish, reconcileActivity])
 
   useEffect(() => {
