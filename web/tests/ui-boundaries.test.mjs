@@ -84,3 +84,28 @@ test("ui-boundaries: shared providers and chat never depend on admin", () => {
     assert.doesNotMatch(read(file), /["'][^"']*\/admin\//, file)
   }
 })
+
+test("ui-boundaries: every backend EngineKind is registered in web providers, icons and types", () => {
+  const source = file => read(file).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "")
+  const domain = source("../internal/contract/domain.go")
+  const constants = new Map([...domain.matchAll(/^\s*(Engine\w+)\s+EngineKind\s*=\s*"([^"]+)"/gm)]
+    .map(([, name, value]) => [name, value]))
+  const catalog = source("../internal/modelcatalog/catalog.go")
+  const list = catalog.match(/func\s+Engines\(\)\s*\[\]contract\.EngineKind\s*\{\s*return\s+\[\]contract\.EngineKind\s*\{([^}]*)\}/)?.[1]
+  assert.ok(list, "Cannot read modelcatalog.Engines()")
+  const engines = list.split(",").map(item => item.trim()).filter(Boolean).map(item => {
+    const name = item.match(/^contract\.(Engine\w+)$/)?.[1]
+    assert.ok(constants.has(name), `Unknown EngineKind in modelcatalog.Engines(): ${item}`)
+    return constants.get(name)
+  }).sort()
+  assert.ok(engines.length && engines.length === new Set(engines).size, "Expected unique catalog engines")
+  assert.deepEqual([...constants.values()].sort(), engines, "contract.EngineKind and modelcatalog.Engines() differ")
+
+  const union = source("src/api/types.ts").match(/export\s+type\s+Engine\s*=\s*((?:\s*\|?\s*["'][\w-]+["'])+)/)?.[1]
+  const providers = source("src/components/providers/providers.ts").match(/export\s+const\s+providers\b[^=]*=\s*\[([^\]]*)\]/)?.[1]
+  const icons = source("src/components/providers/ProviderIcons.tsx").match(/export\s+const\s+providerIcons\b[^=]*=\s*\{([^}]*)\}/)?.[1]
+  const values = (body, pattern) => [...(body ?? "").matchAll(pattern)].map(match => match[1]).sort()
+  assert.deepEqual(values(union, /["']([\w-]+)["']/g), engines, "types.ts Engine union")
+  assert.deepEqual(values(providers, /\bengine\s*:\s*["']([\w-]+)["']/g), engines, "providers.ts providers")
+  assert.deepEqual(values(icons, /(?:^|,)\s*["']?([\w-]+)["']?\s*:/g), engines, "ProviderIcons.tsx providerIcons")
+})

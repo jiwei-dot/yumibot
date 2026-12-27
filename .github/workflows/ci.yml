@@ -43,6 +43,9 @@ jobs:
       - name: Architecture boundaries
         run: go test -v ./internal/archcheck/...
 
+      - name: Harness completeness matrix
+        run: go test -v ./internal/server -run TestAllHarnessesEndToEndMatrix
+
       - name: Go test
         run: go test ./...
 

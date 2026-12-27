@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jiwei/agent-sandbox/internal/contract"
+	runners "github.com/jiwei/agent-sandbox/internal/engine"
 	"github.com/jiwei/agent-sandbox/internal/modelcatalog"
 	"github.com/jiwei/agent-sandbox/internal/policy"
 )
@@ -775,6 +776,7 @@ func setupCatalog() *fixture {
 			{Engine: contract.EngineClaude, Available: true, Models: []modelcatalog.ModelOption{{ID: "sonnet"}}},
 			{Engine: contract.EngineGrok, Available: true, Models: []modelcatalog.ModelOption{{ID: "grok-4"}}},
 			{Engine: contract.EngineAntigravity, Available: true, Models: []modelcatalog.ModelOption{{ID: "gemini-4-neon", Efforts: []string{"low", "high"}}}},
+			{Engine: contract.EngineDSH, Available: true, Models: []modelcatalog.ModelOption{{ID: "deepseek-v4-pro", Efforts: []string{"off", "low", "high", "max"}}}},
 			{Engine: contract.EngineGrok, Models: []modelcatalog.ModelOption{{ID: "disconnected"}}},
 		}, nil
 	}
@@ -831,6 +833,16 @@ func TestMCPDuringStartAndRollback(t *testing.T) {
 
 func TestCapabilityPolicyAndDelegation(t *testing.T) {
 	f := setupCatalog()
+	// Exercise the actual DSH environment and stream parser with non-default selections.
+	f.o.cfg.GatewayURL, f.o.cfg.DelegateURL = "http://gateway", "http://control/internal/mcp"
+	resolve := f.o.cfg.Resolve
+	registry := runners.NewRegistry()
+	f.o.cfg.Resolve = func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
+		if strings.HasPrefix(mode, string(contract.EngineDSH)+":") {
+			return registry.Resolve(hint, mode)
+		}
+		return resolve(hint, mode)
+	}
 	var selection atomic.Bool
 	f.o.cfg.Policy = func() contract.ProductPolicy {
 		return contract.ProductPolicy{AllowMultiAgent: f.multi.Load(), AllowModelSelection: selection.Load()}
@@ -863,7 +875,7 @@ func TestCapabilityPolicyAndDelegation(t *testing.T) {
 	f.child(t, root)
 	selection.Store(true)
 	data := caps()
-	for _, field := range []string{"codex", "claude", "grok", "antigravity", "gemini-4-neon", `"efforts":["low","high"]`, `"max_depth":2`, `"max_concurrent_children":4`, `"max_tree_children":16`, `"can_run_child_task":true`} {
+	for _, field := range []string{"gemini-4-neon", "deepseek-v4-pro", `"efforts":["low","high"]`, `"max_depth":2`, `"max_concurrent_children":4`, `"max_tree_children":16`, `"can_run_child_task":true`} {
 		if !strings.Contains(data, field) {
 			t.Fatal(field, data)
 		}
@@ -874,11 +886,16 @@ func TestCapabilityPolicyAndDelegation(t *testing.T) {
 	for _, arg := range []string{`"prompt":"other"`, `"engine":"codex","engine_hint":"claude"`, `"model":"codex:hidden-id"`, `"engine":"grok","model":"disconnected"`, `"engine":"codex","model":"gemini-4-neon"`, `"engine":"antigravity","model":"gemini-4-neon","effort":"invalid"`, `"engine":"missing"`} {
 		bad(`{"task":"x","mode":"async",` + arg + `}`)
 	}
-	for _, engine := range []contract.EngineKind{contract.EngineCodex, contract.EngineClaude, contract.EngineGrok, contract.EngineAntigravity} {
+	for _, engine := range modelcatalog.Engines() {
+		if !strings.Contains(data, fmt.Sprintf(`"engine":%q`, engine)) {
+			t.Fatalf("missing %s in capabilities: %s", engine, data)
+		}
 		req := contract.DelegateRequest{Task: "review", Engine: engine, Role: "reviewer", Title: "Check", Mode: "async"}
-		if engine == contract.EngineAntigravity {
-			req.Model = "gemini-4-neon"
-			req.Effort = "high"
+		switch engine {
+		case contract.EngineAntigravity:
+			req.Model, req.Effort = "gemini-4-neon", "high"
+		case contract.EngineDSH:
+			req.Model, req.Effort = "deepseek-v4-pro", "max"
 		}
 		out, err := f.o.Delegate(t.Context(), root.token(), req)
 		if err != nil {
@@ -886,8 +903,20 @@ func TestCapabilityPolicyAndDelegation(t *testing.T) {
 		}
 		v := receive(t, f.r.started)
 		issue, _ := f.g.issued.Load(out.TaskID)
-		if v.token() == root.token() || issue.(contract.LeaseRequest).RootTurnID != root.spec.TurnID || v.spec.Command != string(engine) {
-			t.Fatal(issue)
+		lease, ok := issue.(contract.LeaseRequest)
+		token := v.token()
+		if engine == contract.EngineDSH {
+			env := v.spec.Env
+			token = env["DEEPSEEK_API_KEY"]
+			if env["DEEPSEEK_BASE_URL"] != f.o.cfg.GatewayURL+"/deepseek/anthropic" || env["YUMIBOT_MCP_URL"] != f.o.cfg.DelegateURL ||
+				env["YUMIBOT_DSH_MODEL"] != req.Model || env["YUMIBOT_DSH_EFFORT"] != req.Effort {
+				t.Fatal("incorrect DSH environment", env)
+			}
+		}
+		if !ok || token != "ticket-"+out.TaskID || lease.RootTurnID != root.spec.TurnID ||
+			lease.ParentTurnID != root.spec.TurnID || v.spec.Command != string(engine) ||
+			!slices.Contains(lease.Scopes, contract.ScopeGatewayProxy) || !slices.Contains(lease.Scopes, contract.ScopeDelegateTask) {
+			t.Fatalf("%s: incorrect child lease or command: %+v %s", engine, issue, v.spec.Command)
 		}
 		status := func() contract.TaskStatusResult {
 			w := mcpCall(f.o, root.token(), "task_status", fmt.Sprintf(`{"task_id":%q}`, out.TaskID))
@@ -899,14 +928,12 @@ func TestCapabilityPolicyAndDelegation(t *testing.T) {
 			}
 			return reply.Result.StructuredContent
 		}
-		if st := status(); st.TaskID != out.TaskID || st.Engine != engine || st.Model == "" || st.Effort != req.Effort || st.Title != req.Title || st.Role != req.Role || st.Status != contract.TurnRunning || st.Summary != "" {
+		if st := status(); st.TaskID != out.TaskID || st.Engine != engine || st.Model == "" || (req.Model != "" && st.Model != req.Model) ||
+			st.Effort != req.Effort || st.Title != req.Title || st.Role != req.Role || st.Status != contract.TurnRunning || st.Summary != "" {
 			t.Fatal(st)
 		}
 		switch engine {
 		case contract.EngineAntigravity:
-			if st := status(); st.Model != req.Model {
-				t.Fatal(st)
-			}
 			grandchild := f.child(t, v)
 			if err := f.o.CancelTask(t.Context(), root.token(), contract.CancelTaskRequest{TaskID: out.TaskID}); err != nil {
 				t.Fatal(err)
@@ -918,9 +945,12 @@ func TestCapabilityPolicyAndDelegation(t *testing.T) {
 				t.Fatal(st, err)
 			}
 		default:
-			if engine == contract.EngineGrok {
+			switch engine {
+			case contract.EngineGrok:
 				v.output <- "error"
-			} else {
+			case contract.EngineDSH:
+				v.output <- `{"type":"final","text":"reviewed","reason":{"kind":"completed"}}`
+			default:
 				v.output <- "reviewed"
 			}
 			if _, err := f.o.WaitTasks(t.Context(), root.token(), contract.WaitTasksRequest{TaskIDs: []string{out.TaskID}}); err != nil {
