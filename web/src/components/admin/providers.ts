@@ -1,12 +1,28 @@
-import { Claude, Gemini, OpenAI, XAI } from "./ProviderIcons"
+import type { Engine, OAuthMode, Pool } from "@/api/types"
 
-export const providers = [
-  { id: "claude", name: "Claude Code", url: "https://api.anthropic.com", icon: Claude },
-  { id: "codex", name: "Codex / OpenAI", url: "https://api.openai.com",
-    subscriptionUrl: "https://chatgpt.com/backend-api/codex", icon: OpenAI },
-  { id: "grok", name: "Grok / xAI", url: "https://api.x.ai", icon: XAI },
-  { id: "gemini", name: "Gemini", url: "https://generativelanguage.googleapis.com",
-    subscriptionUrl: "https://cloudcode-pa.googleapis.com", icon: Gemini },
+export interface Provider {
+  engine: Engine
+  name: string
+  subtitle?: string
+  apiUrl?: string
+  login?: { mode: OAuthMode; label: string }
+}
+
+export const providers: Provider[] = [
+  { engine: "claude", name: "Claude Code", apiUrl: "https://api.anthropic.com",
+    login: { mode: "pkce", label: "Sign in with Claude" } },
+  { engine: "codex", name: "Codex", apiUrl: "https://api.openai.com",
+    login: { mode: "device", label: "Continue with ChatGPT" } },
+  { engine: "grok", name: "Grok", apiUrl: "https://api.x.ai",
+    login: { mode: "device", label: "Sign in with Grok" } },
+  { engine: "antigravity", name: "Antigravity", subtitle: "Gemini subscription",
+    login: { mode: "pkce", label: "Sign in with Google" } },
+  { engine: "gemini", name: "Gemini API", apiUrl: "https://generativelanguage.googleapis.com" },
 ]
 
-export type Provider = typeof providers[number]
+export interface ConnectionProps {
+  provider: Provider
+  pools: Pool[]
+  ensurePool: (id?: string) => Promise<string>
+  saved: () => void
+}

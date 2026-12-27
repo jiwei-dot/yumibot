@@ -10,6 +10,9 @@ import { SettingRow, SettingSection } from "./SettingSection"
 import { UnitInput } from "./UnitInput"
 import { useSettings } from "./useSettings"
 
+// Auto can only use engines registered by the runtime.
+const autoEngines = providers.filter(p => p.engine !== "antigravity").map(p => p.engine)
+
 function list(value: FormDataEntryValue | null) {
   return String(value ?? "").split(/[,\s]+/).filter(Boolean)
 }
@@ -76,7 +79,7 @@ function RuntimeForm() {
     const idle_stop_minutes = Number(form.get("stop"))
     const auto_engine_order = list(form.get("order"))
     if (idle_stop_minutes < idle_pause_minutes) throw new Error("Idle stop must be at least as long as idle pause.")
-    if (!auto_engine_order.length || auto_engine_order.some(id => !providers.some(p => p.id === id))
+    if (!auto_engine_order.length || auto_engine_order.some(id => !autoEngines.some(engine => engine === id))
       || new Set(auto_engine_order).size !== auto_engine_order.length) {
       throw new Error("Enter a list of supported engines, with each engine listed only once.")
     }
@@ -103,7 +106,7 @@ function RuntimeForm() {
       </SettingSection>
       <SettingSection title="Agent defaults">
         <SettingRow title="Preferred engines" htmlFor="order"
-          description={`List engines in the order Auto should try them. Choose from ${providers.map(p => p.id).join(", ")}.`}
+          description={`List engines in the order Auto should try them. Choose from ${autoEngines.join(", ")}.`}
           control={<Input id="order" className="w-64 max-w-full" name="order" defaultValue={data.auto_engine_order.join(", ")}
             required spellCheck={false} />} />
         <SettingRow title="Skills folder" htmlFor="skills" description="Optional folder on the host that supplies shared skills."

@@ -1,18 +1,18 @@
 import type {
   Account, AccountTest, Attachment, Bootstrap, ConnectedAccount, Directory, NetworkSettings,
-  OAuthComplete, OAuthFlow, OAuthStart, Pool, Quota, RuntimeSettings, Sandbox, Thread, Turn, TurnInput, Usage, User,
+  OAuthComplete, OAuthStartResult, OAuthStart, Pool, Quota, RuntimeSettings, Sandbox, Thread, Turn, TurnInput, Usage, User,
 } from "./types"
 
 const encode = encodeURIComponent
 const oauthDiagnostics = new Set([
   "flow_not_found", "flow_expired", "callback_invalid", "callback_mismatch", "oauth_denied",
-  "network_unreachable", "missing_client_secret", "invalid_grant", "invalid_client", "provider_rejected", "upstream_blocked",
+  "network_unreachable", "missing_client_secret", "invalid_grant", "invalid_client", "provider_rejected", "upstream_blocked", "rate_limited",
 ])
 
-async function request<T = void>(path: string, method = "GET", data?: unknown): Promise<T> {
+async function request<T = void>(path: string, method = "GET", data?: unknown, signal?: AbortSignal): Promise<T> {
   const multipart = data instanceof FormData
   const res = await fetch("/api" + path, {
-    method,
+    method, signal,
     headers: data && !multipart ? { "Content-Type": "application/json" } : undefined,
     body: multipart ? data : JSON.stringify(data),
   })
@@ -32,7 +32,12 @@ async function request<T = void>(path: string, method = "GET", data?: unknown): 
     } catch { /* Never expose raw server errors. */ }
     throw new Error(message)
   }
-  return payload ? JSON.parse(payload) : undefined as T
+  if (!payload) return undefined as T
+  try {
+    return JSON.parse(payload)
+  } catch {
+    throw new Error("Couldn’t read the server response. Please try again.")
+  }
 }
 
 type Credentials = { email: string; password: string }
@@ -66,15 +71,7 @@ export const api = {
 type Settings = Pick<Bootstrap, "policy" | "allowed_models">
 type Credential = { api_key: string } | { access_token: string; refresh_token?: string }
 
-export function oauthOptions(data: FormData) {
-  const field = (key: string) => String(data.get(key) ?? "").trim() || undefined
-  return {
-    client_id: field("client_id"), client_secret: field("client_secret"),
-    redirect_uri: field("redirect_uri"), token_url: field("token_url"),
-  }
-}
-
-export function oauthCompletion(flow: OAuthFlow, input: string): OAuthComplete {
+export function oauthCompletion(flow: OAuthStartResult, input: string): OAuthComplete {
   const flow_id = flow.flow_id
   if (flow.mode === "device") return { flow_id }
   const code = input.trim()
@@ -94,8 +91,13 @@ export const admin = {
     request("/admin/network", "PUT", { outbound_proxy, allowed_hosts }),
   runtime: () => request<RuntimeSettings>("/admin/runtime"),
   saveRuntime: (data: RuntimeSettings) => request("/admin/runtime", "PUT", data),
-  startOAuth: (data: OAuthStart) => request<OAuthFlow>("/admin/oauth/start", "POST", data),
-  completeOAuth: (data: OAuthComplete) => request<ConnectedAccount>("/admin/oauth/complete", "POST", data),
+  startOAuth: (data: OAuthStart, signal?: AbortSignal) =>
+    request<OAuthStartResult>("/admin/oauth/start", "POST", data, signal),
+  async completeOAuth(data: OAuthComplete, signal?: AbortSignal) {
+    const result = await request<ConnectedAccount>("/admin/oauth/complete", "POST", data, signal)
+    if (result?.status === "pending" || (result?.status === "healthy" && result.account_id)) return result
+    throw new Error("Authorization failed. Start a new sign-in.")
+  },
   testAccount: (id: string) => request<AccountTest>(`/admin/accounts/${encode(id)}/test`, "POST"),
   usage: () => request<{ usage: Usage }>("/admin/usage").then(result => result.usage),
   pools: () => request<{ pools: Pool[] }>("/admin/pools").then(result => result.pools),
@@ -105,4 +107,29 @@ export const admin = {
     request("/admin/accounts", edit ? "PUT" : "POST", data),
   remove: (kind: "pools" | "accounts", id: string) =>
     request(`/admin/${kind}?id=${encode(id)}`, "DELETE"),
+}
+
+// Schedule each poll after the previous response so requests never overlap.
+export function pollDevice(flow: OAuthStartResult, connected: () => void, failed: (message: string) => void) {
+  const controller = new AbortController()
+  const { signal } = controller
+  let interval = flow.interval_seconds ?? 5
+  let timer = setTimeout(poll, Math.max(3, interval) * 1000)
+
+  async function poll() {
+    try {
+      const result = await admin.completeOAuth({ flow_id: flow.flow_id }, signal)
+      if (signal.aborted) return
+      if (result.status !== "pending") return connected()
+      interval = result.interval_seconds ?? interval
+      timer = setTimeout(poll, Math.max(3, interval) * 1000)
+    } catch (error) {
+      if (!signal.aborted) failed(error instanceof Error ? error.message : "Couldn’t confirm sign-in.")
+    }
+  }
+
+  return () => {
+    clearTimeout(timer)
+    controller.abort()
+  }
 }

@@ -1,32 +1,62 @@
-import { ExternalLink } from "lucide-react"
-import type { OAuthFlow } from "@/api/types"
+import { useState } from "react"
+import { ArrowUpRight, Check, Copy, LoaderCircle } from "lucide-react"
+import type { OAuthStartResult } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 
-export function OAuthStep({ flow }: { flow: OAuthFlow }) {
-  const device = flow.mode === "device"
-  const url = device ? flow.verification_uri : flow.authorize_url
+interface Props {
+  flow: OAuthStartResult
+  busy: boolean
+  cancel: () => void
+}
+
+function UserCode({ code }: { code: string }) {
+  const [copy, setCopy] = useState<"Copy" | "Copied" | "Failed">("Copy")
+
+  async function copyCode() {
+    try {
+      await navigator.clipboard.writeText(code)
+      setCopy("Copied")
+    } catch {
+      setCopy("Failed")
+    }
+  }
 
   return (
-    <div className="grid gap-4">
-      <div className="grid justify-items-start gap-3 rounded-xl border bg-muted p-4">
-        <p>{device ? "Enter this code on the verification page, then come back and click Complete."
-          : <>After approval, “Connection refused” (<code className="break-all">ERR_CONNECTION_REFUSED</code>) on
-            localhost or 127.0.0.1 is normal. Copy the full URL from your browser’s address bar and paste it below.
-            If you see a code instead, include any <code>#state</code> after it.</>}</p>
-        {device && <code className="select-all text-xl font-semibold tracking-widest">{flow.user_code}</code>}
-        {url && /^https:\/\//i.test(url) && (
-          <Button asChild variant="outline">
-            <a href={url} target="_blank" rel="noopener noreferrer">
-              {device ? "Open verification page" : "Authorize in browser"} <ExternalLink />
-            </a>
-          </Button>
-        )}
-        <p className="text-xs text-muted-foreground">Expires at {new Date(flow.expires_at).toLocaleTimeString()}</p>
+    <div className="space-y-1 text-center">
+      <p className="text-xs text-muted-foreground">Enter this code on the sign-in page</p>
+      <div className="flex items-center justify-center gap-2">
+        <code className="font-mono text-lg font-semibold tracking-[0.2em] wrap-anywhere select-all">{code}</code>
+        <Button type="button" variant="ghost" size="icon-sm" onClick={copyCode}
+          title={copy === "Copied" ? "Copied" : "Copy code"} aria-label={copy === "Copied" ? "Copied" : "Copy code"}>
+          {copy === "Copied" ? <Check /> : <Copy />}
+        </Button>
       </div>
-      {!device && <label>Callback URL or code
-        <Input name="callback" className="font-mono tabular-nums" type="password" autoComplete="off" required pattern=".*\S.*" />
-      </label>}
+      {copy === "Failed" && <p role="alert" className="text-xs text-destructive">Select and copy the code manually.</p>}
+    </div>
+  )
+}
+
+export function OAuthStep({ flow, busy, cancel }: Props) {
+  const device = flow.mode === "device"
+  const url = device ? flow.verification_uri : flow.authorize_url
+  const placeholder = flow.callback_kind === "url"
+    ? "Paste the redirect URL after signing in" : "Paste the code shown after signing in"
+
+  return (
+    <div className="grid gap-3">
+      {device && flow.user_code && <UserCode code={flow.user_code} />}
+      <Button asChild className={device ? "justify-self-center" : "justify-self-start"}>
+        <a href={url} target="_blank" rel="noopener noreferrer">Open sign-in page <ArrowUpRight /></a>
+      </Button>
+      {device ? <p role="status" className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
+        <LoaderCircle className="size-3.5 shrink-0 motion-safe:animate-spin" />Waiting for browser confirmation…
+      </p> : <Input name="callback" type="password" autoComplete="off" aria-label={placeholder}
+        placeholder={placeholder} required pattern=".*\S.*" disabled={busy} />}
+      <div className={device ? "justify-self-center" : "flex justify-end gap-2"}>
+        <Button type="button" variant="ghost" onClick={cancel} disabled={busy}>Cancel</Button>
+        {!device && <Button type="submit" disabled={busy}>{busy ? "Connecting…" : "Connect"}</Button>}
+      </div>
     </div>
   )
 }

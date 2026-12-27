@@ -55,7 +55,7 @@ export interface ProjectedResponse {
   turn_id: string
   status: Status
   model?: string
-  engine?: string
+  engine?: Engine
   events?: ProjectedEvent[]
   error?: { code: string; message: string }
 }
@@ -81,10 +81,12 @@ export interface Pool {
   name: string
 }
 
+export type Engine = "claude" | "codex" | "grok" | "antigravity" | "gemini"
+
 export interface Account {
   id: string
   pool_id: string
-  engine_family: string
+  engine_family: Engine
   auth_kind: "oauth_subscription" | "api_key"
   priority: number
   base_url: string
@@ -100,7 +102,7 @@ export interface Usage {
   cost_micros: number
   input_tokens: number
   output_tokens: number
-  attempts: (Omit<Usage, "attempts"> & { id: string; engine: string; status: string })[]
+  attempts: (Omit<Usage, "attempts"> & { id: string; engine: Engine; status: string })[]
 }
 
 export interface NetworkSettings {
@@ -129,7 +131,7 @@ export type OAuthMode = "pkce" | "device"
 
 export interface OAuthStart {
   pool_id: string
-  engine_family: string
+  engine_family: Engine
   mode?: OAuthMode
   label?: string
   authorize_url?: string
@@ -143,7 +145,8 @@ export interface OAuthStart {
   priority?: number
 }
 
-export interface OAuthFlow {
+export interface OAuthStartResult {
+  callback_kind?: "code" | "url"
   flow_id: string
   mode: OAuthMode
   authorize_url?: string
@@ -163,4 +166,4 @@ export interface OAuthComplete {
 
 export type ConnectedAccount =
   | { status: "pending"; interval_seconds?: number }
-  | { status: "healthy"; account_id: string; engine_family: string }
+  | { status: "healthy"; account_id: string; engine_family: Engine }

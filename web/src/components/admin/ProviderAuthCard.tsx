@@ -1,0 +1,92 @@
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react"
+import { admin, oauthCompletion, pollDevice } from "@/api/client"
+import type { OAuthStartResult } from "@/api/types"
+import { Button } from "@/components/ui/button"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { AccountForm } from "./AccountForm"
+import { OAuthStep } from "./OAuthStep"
+import type { ConnectionProps } from "./providers"
+import { SettingSection } from "./SettingSection"
+
+function Subscription({ provider, ensurePool, saved }: ConnectionProps) {
+  const [flow, setFlow] = useState<OAuthStartResult>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const request = useRef<AbortController | null>(null)
+  const connected = useEffectEvent(saved)
+
+  useEffect(() => () => request.current?.abort(), [])
+  useEffect(() => {
+    if (flow?.mode !== "device") return
+    return pollDevice(flow, () => connected(), message => {
+      setFlow(undefined)
+      setError(message)
+    })
+  }, [flow])
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const controller = new AbortController()
+    request.current = controller
+    const { signal } = controller
+    setError("")
+    setBusy(true)
+    try {
+      if (!flow) {
+        const pool_id = await ensurePool()
+        if (signal.aborted) return
+        const next = await admin.startOAuth({ pool_id, engine_family: provider.engine, mode: provider.login?.mode }, signal)
+        if (signal.aborted) return
+        const device = next?.mode === "device"
+        const page = device ? next.verification_uri : next?.authorize_url
+        if (!next?.flow_id || !page || !/^https:\/\//i.test(page) || (device && !next.user_code)) {
+          throw new Error("Couldn’t open the provider’s sign-in page. Please try again.")
+        }
+        setFlow(next)
+        return
+      }
+      const input = String(new FormData(event.currentTarget).get("callback") ?? "")
+      const result = await admin.completeOAuth(oauthCompletion(flow, input), signal)
+      if (signal.aborted) return
+      if (result.status === "pending") {
+        setError("Finish signing in with your provider, then try again.")
+        return
+      }
+      saved()
+    } catch (error) {
+      if (!signal.aborted) setError(error instanceof Error ? error.message : "Couldn’t sign in.")
+    } finally {
+      if (!signal.aborted) setBusy(false)
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="grid gap-3">
+      {flow ? <OAuthStep flow={flow} busy={busy} cancel={() => { setFlow(undefined); setError("") }} />
+        : <Button type="submit" className="justify-self-start" disabled={busy}>
+          {busy ? "Starting sign-in…" : provider.login?.label}
+        </Button>}
+      {error && <p role="alert" className="text-destructive wrap-anywhere">{error}</p>}
+    </form>
+  )
+}
+
+export function ProviderAuthCard(props: ConnectionProps) {
+  const { login, apiUrl } = props.provider
+  return (
+    <SettingSection title="Connect">
+      <div className="p-4">
+        {login && apiUrl ? (
+          <Tabs defaultValue="subscription" className="gap-4">
+            <TabsList aria-label="Account type" className="group-data-[orientation=horizontal]/tabs:h-8">
+              <TabsTrigger value="subscription">Subscription</TabsTrigger>
+              <TabsTrigger value="api">API Key</TabsTrigger>
+            </TabsList>
+            <TabsContent value="subscription"><Subscription {...props} /></TabsContent>
+            <TabsContent value="api"><AccountForm {...props} /></TabsContent>
+          </Tabs>
+        ) : login ? <Subscription {...props} /> : <AccountForm {...props} />}
+      </div>
+    </SettingSection>
+  )
+}

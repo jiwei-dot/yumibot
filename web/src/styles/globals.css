@@ -27,6 +27,7 @@
   --color-ring: oklch(0.62 0.023 260);
   --color-destructive: var(--danger);
   --color-brand: var(--brand);
+  --color-switch-track: var(--switch-track);
   --animate-shimmer: shimmer 2.4s linear infinite;
 }
 
@@ -41,6 +42,7 @@
   --accent: oklch(0.913 0.007 265);
   --line: oklch(0.2 0.015 265 / 12%);
   --danger: oklch(0.54 0.201 26);
+  --switch-track: oklch(0.82 0.006 265);
   --brand: oklch(0.56 0.135 43);
 }
 
@@ -55,6 +57,7 @@
   --accent: oklch(0.311 0.009 265);
   --line: oklch(1 0 0 / 11%);
   --danger: oklch(0.735 0.159 24);
+  --switch-track: oklch(0.42 0.009 265);
   --brand: oklch(0.77 0.126 48);
 }
 

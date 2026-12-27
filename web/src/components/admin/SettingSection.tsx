@@ -9,12 +9,12 @@ interface Setting {
 
 export function SettingSection({ title, description, children }: Setting & { children: ReactNode }) {
   return (
-    <section className="min-w-0 space-y-2">
-      <header className="space-y-1">
-        <h2 className="text-[13px] font-medium">{title}</h2>
+    <section className="min-w-0">
+      <header className="mb-2 space-y-1">
+        <h2 className="text-[13px] font-semibold">{title}</h2>
         {description && <p className="text-xs text-muted-foreground">{description}</p>}
       </header>
-      <Card className="gap-0 divide-y overflow-hidden rounded-lg border bg-card py-0 shadow-xs dark:inset-shadow-[0_1px_0_#ffffff08]">{children}</Card>
+      <Card className="gap-0 divide-y divide-border/50 overflow-hidden rounded-[10px] border border-border/60 bg-card/50 py-0 shadow-xs/5">{children}</Card>
     </section>
   )
 }
