@@ -37,6 +37,7 @@ CREATE INDEX IF NOT EXISTS thread_activity ON threads(user_id,updated_at);
 CREATE TABLE IF NOT EXISTS turns (
  id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, user_id TEXT NOT NULL, sandbox_id TEXT NOT NULL,
  parent_turn_id TEXT, root_turn_id TEXT NOT NULL, engine TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT '',
+ title TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
  requested_mode TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL,
  created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
  FOREIGN KEY(user_id,thread_id) REFERENCES threads(user_id,id) ON DELETE CASCADE,
@@ -101,6 +102,8 @@ func Open(filename string) (*Store, error) {
 	if err := s.write(context.Background(), func(tx *sql.Tx) error {
 		for _, migration := range []struct{ table, column, sql string }{
 			{"turns", "effort", "ALTER TABLE turns ADD COLUMN effort TEXT NOT NULL DEFAULT ''"},
+			{"turns", "title", "ALTER TABLE turns ADD COLUMN title TEXT NOT NULL DEFAULT ''"},
+			{"turns", "role", "ALTER TABLE turns ADD COLUMN role TEXT NOT NULL DEFAULT ''"},
 			{"turn_events", "work_json", "ALTER TABLE turn_events ADD COLUMN work_json TEXT"},
 		} {
 			var exists bool

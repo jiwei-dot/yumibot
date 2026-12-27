@@ -57,6 +57,7 @@ func Project(p contract.ProductPolicy, in contract.ProjectionInput) contract.Pro
 		out.TurnID, out.Status, out.CreatedAt = t.ID, t.Status, t.CreatedAt
 		if p.ShowExecutionDetails {
 			out.ParentTurnID = t.ParentTurnID
+			out.Title, out.Role = scrub(t.Title), scrub(t.Role)
 			out.Engine, out.Model, out.Effort = t.Engine, t.Model, t.Effort
 		}
 		for _, ev := range in.Events {

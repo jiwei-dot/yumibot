@@ -155,7 +155,7 @@ func setup(t *testing.T) *fixture {
 			return rt, func() {}, nil
 		},
 		Resolve: func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
-			return engine{}, mode, nil
+			return engine{}, strings.TrimPrefix(mode, "codex:"), nil
 		},
 	}})
 	h := srv.Handler()
@@ -446,6 +446,7 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 	root.CreatedAt = time.Now().UTC()
 	child := root
 	child.ID, child.ParentTurnID = "child", "main"
+	child.Title, child.Role, child.Effort = "Inspect patch", "reviewer", "high"
 	child.CreatedAt = root.CreatedAt.Add(time.Second)
 	check(t, f.db.CreateTurn(t.Context(), root, "root prompt"))
 	check(t, f.db.CreateTurn(t.Context(), child, "private child prompt"))
@@ -505,6 +506,7 @@ func TestPolicyMatrixRESTAndWS(t *testing.T) {
 				contains(t, out, true, "finished", "[redacted]", "request_failed")
 				contains(t, out, false, "private child prompt", "secret-key", "secret-error", "sandbox_id", "user_id")
 				contains(t, out, p.ShowExecutionDetails, "codex", "private-model", "detail-log", "child-output", "shell-progress")
+				contains(t, out, p.ShowExecutionDetails, `"turn_id":"child"`, `"title":"Inspect patch"`, `"role":"reviewer"`, `"effort":"high"`)
 				contains(t, out, false, "Working…")
 				contains(t, out, true, `"created_at":"`+root.CreatedAt.Format(time.RFC3339Nano), `"time":"`+events[4].Time.Format(time.RFC3339Nano))
 				contains(t, out, p.ShowExecutionDetails, `"parent_turn_id":"main"`, child.CreatedAt.Format(time.RFC3339Nano), `"work":{"id":"cmd-1"`, `"target":"ls"`)
@@ -534,11 +536,13 @@ func TestOrchestratorEmitAndDelegation(t *testing.T) {
 	response := f.call(t, a, "POST", "/api/threads/"+th+"/turns", `{"prompt":"run","model":"codex:gpt-5.4"}`, 202)
 	root := <-f.rt.runs
 	t.Cleanup(func() { _ = f.turns.CancelTurn(a.ID, root.TurnID) })
-	contains(t, response, true, root.TurnID, "codex:gpt-5.4")
+	contains(t, response, true, root.TurnID, `"engine":"codex"`, `"model":"gpt-5.4"`)
 	contains(t, readEvent(t, c), true, root.TurnID, "running")
 	contains(t, readEvent(t, c), true, "live detail")
 	delegate := func(want int) {
-		r := httptest.NewRequest("POST", "/internal/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"prompt":"review","mode":"async","user_id":"forged"}}}`))
+		r := httptest.NewRequest("POST", "/internal/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{
+			"prompt":"private instructions","mode":"async","user_id":"forged","title":" Check changes ","role":" reviewer ",
+			"engine":"codex","model":"gpt-5.4","effort":"high"}}}`))
 		r.Header.Set("Authorization", "Bearer ticket-"+root.TurnID)
 		w := httptest.NewRecorder()
 		f.internal.ServeHTTP(w, r)
@@ -554,13 +558,27 @@ func TestOrchestratorEmitAndDelegation(t *testing.T) {
 	if child.ParentTurnID != root.TurnID || child.RootTurnID != root.TurnID {
 		t.Fatal(child)
 	}
-	contains(t, readEvent(t, c), true, child.TurnID, "running", `"parent_turn_id":"`+root.TurnID, `"created_at"`, `"time"`)
+	running, detail := readEvent(t, c), readEvent(t, c)
+	contains(t, running, true, `"kind":"status"`, `"created_at"`, `"time"`)
+	contains(t, detail, true, "live detail")
+	var thread struct{ Turns []json.RawMessage }
+	check(t, json.Unmarshal([]byte(f.call(t, a, "GET", "/api/threads/"+th, "", 200)), &thread))
+	if len(thread.Turns) != 2 {
+		t.Fatalf("expected root and child, got %d turns", len(thread.Turns))
+	}
+	for _, out := range []string{running, detail, string(thread.Turns[1])} {
+		contains(t, out, true, child.TurnID, `"status":"running"`, `"parent_turn_id":"`+root.TurnID,
+			`"title":"Check changes"`, `"role":"reviewer"`, `"engine":"codex"`, `"model":"gpt-5.4"`, `"effort":"high"`)
+		contains(t, out, false, "private instructions")
+	}
 	f.call(t, a, "PUT", "/api/admin/policy", `{"policy":{},"allowed_models":[]}`, 200)
 	delegate(403)
 	f.call(t, a, "POST", "/api/turns/"+root.TurnID+"/cancel", "", 200)
 	history := f.call(t, a, "GET", "/api/threads/"+th, "", 200)
-	contains(t, history, true, "canceled")
-	contains(t, history, false, "live detail", "codex:gpt-5.4", child.TurnID)
+	for _, out := range []string{history, readEvent(t, c)} {
+		contains(t, out, true, root.TurnID, "canceled")
+		contains(t, out, false, "live detail", "private instructions", child.TurnID, "Check changes", "reviewer", `"engine"`, `"model"`, `"effort"`)
+	}
 }
 
 func TestVNCBinaryAndRelease(t *testing.T) {

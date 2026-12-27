@@ -108,8 +108,12 @@ func TestPolicyEnforcement(t *testing.T) {
 			child := turn
 			child.ID = "sub"
 			child.ParentTurnID = turn.ID
+			child.Title, child.Role = "Review\nAPI_KEY=TOPSECRET", "Bearer TOPSECRET"
 			out := Project(p, contract.ProjectionInput{Turn: &child, Events: []contract.TurnEvent{{TurnID: "sub", Kind: contract.EventAnswer, Text: "child answer"}}, Err: fmt.Errorf("%s", secret)})
 			check("child", out)
+			if p.ShowExecutionDetails && (out.Title != "Review\n[redacted]" || out.Role != "[redacted]" || out.Engine != child.Engine || out.Model != child.Model || out.Effort != child.Effort) {
+				t.Fatal(out)
+			}
 			if p.ShowExecutionDetails && (len(out.Events) != 1 || out.ParentTurnID != turn.ID || out.CreatedAt != turn.CreatedAt) || !p.ShowExecutionDetails && !reflect.DeepEqual(out, contract.ProjectedResponse{}) {
 				t.Fatal(out)
 			}
