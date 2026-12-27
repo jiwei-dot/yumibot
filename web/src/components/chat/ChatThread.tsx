@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDown, LoaderCircle, Orbit } from "lucide-react"
 import { groupTurns } from "@/api/events"
 import type { Bootstrap, Thread } from "@/api/types"
@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { AssistantTurn } from "./AssistantTurn"
 import { Composer } from "./Composer"
+import { SubagentInspector } from "./SubagentInspector"
 import { useConversation } from "./useConversation"
 
 interface Props {
@@ -18,7 +19,15 @@ interface Props {
 export function ChatThread({ config, id, onCreated, openProviders }: Props) {
   const details = config.policy.show_execution_details
   const chat = useConversation(id, onCreated, details)
-  const groups = groupTurns(chat.turns)
+  const { roots, byId, childrenByParentId } = useMemo(() => groupTurns(chat.turns), [chat.turns])
+  const [selectedStack, setSelectedStack] = useState<string[]>([])
+  const selected = byId.get(selectedStack[selectedStack.length - 1])
+  const inspectingParent = byId.get(selectedStack[0])?.parent_turn_id
+  const selectSubagent = useCallback((turnId: string) => {
+    setSelectedStack(stack => [...stack, turnId])
+  }, [])
+  useLayoutEffect(() => setSelectedStack([]), [id, details])
+
   const viewport = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const sticky = useRef(true)
@@ -46,17 +55,19 @@ export function ChatThread({ config, id, onCreated, openProviders }: Props) {
     return () => observer.disconnect()
   }, [])
 
-  const empty = !groups.length && !chat.loading && !chat.failed
+  const empty = !roots.length && !chat.loading && !chat.failed
   return (
     <div ref={viewport} className="min-h-0 flex-1 overflow-y-auto" onClickCapture={e => {
       // Keep the trigger in view when the user opens a log or a long command.
-      if ((e.target as Element).closest('[data-slot="trace"] button[aria-expanded="false"]')) sticky.current = false
+      if (e.currentTarget.contains(e.target as Node) && (e.target as Element).closest('[data-slot="trace"] button[aria-expanded="false"]')) sticky.current = false
     }} onScroll={trackPosition}>
       <div ref={content} className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-7 px-5 pt-6 sm:px-8">
         {chat.loading && <LoaderCircle aria-label="Loading chat" className="m-auto size-5 animate-spin text-muted-foreground" />}
         {chat.failed && <Button className="mx-auto" variant="outline" onClick={chat.refresh}>Reload chat</Button>}
-        {groups.map(({ turn, subagents }) => (
-          <AssistantTurn threadId={id} key={turn.turn_id} turn={turn} details={details} subagents={subagents} />
+        {roots.map(turn => (
+          <AssistantTurn threadId={id} key={turn.turn_id} turn={turn} details={details}
+            subagents={childrenByParentId.get(turn.turn_id)} onSelectSubagent={selectSubagent}
+            inspecting={inspectingParent === turn.turn_id} />
         ))}
         {empty && (
           <div className="mt-auto text-center">
@@ -79,6 +90,11 @@ export function ChatThread({ config, id, onCreated, openProviders }: Props) {
             }} />}
         </div>
       </div>
+      {details && selected?.parent_turn_id && (
+        <SubagentInspector threadId={id} turn={selected} subagents={childrenByParentId.get(selected.turn_id)}
+          triggerId={selectedStack[0]} onSelectSubagent={selectSubagent} onClose={() => setSelectedStack([])}
+          onBack={selectedStack.length > 1 ? () => setSelectedStack(stack => stack.slice(0, -1)) : undefined} />
+      )}
     </div>
   )
 }

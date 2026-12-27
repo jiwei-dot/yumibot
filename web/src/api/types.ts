@@ -63,6 +63,7 @@ export interface ProjectedEvent {
 }
 
 export interface ProjectedResponse {
+  prompt?: string
   parent_turn_id?: string
   created_at?: string
   turn_id: string
@@ -76,9 +77,7 @@ export interface ProjectedResponse {
   error?: { code: string; message: string }
 }
 
-export interface Turn extends ProjectedResponse {
-  prompt?: string
-}
+export type Turn = ProjectedResponse
 
 export interface TurnInput {
   prompt: string

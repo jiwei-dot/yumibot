@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act, createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { applyUpdate, groupTurns } from "../src/api/events.ts"
+import { applyUpdate, groupTurns, projectTurn } from "../src/api/events.ts"
 import { mounted } from "./mounted.mjs"
 
 const root = { turn_id: "root", status: "running", engine: "codex", model: "demo" }
@@ -15,18 +15,21 @@ const succeeded = event(5, "status", { status: "succeeded" })
 const child = { turn_id: "child", parent_turn_id: "root", status: "succeeded",
   events: [{ turn_id: "child", sequence: 1, kind: "answer", text: "Reviewed the changes" }] }
 
-test("child turns attach only to the correct root, including out-of-order history", () => {
+test("child turns attach only to their immediate parent, including out-of-order history", () => {
   const other = { ...root, turn_id: "other" }
   const nested = { ...child, parent_turn_id: "child", turn_id: "nested" }
-  assert.deepEqual(groupTurns([nested, child, other, root]), [
-    { turn: other, subagents: undefined }, { turn: root, subagents: [nested, child] },
-  ])
+  const orphan = { ...child, turn_id: "orphan", parent_turn_id: "missing" }
+  const { roots, byId, childrenByParentId } = groupTurns([nested, child, other, orphan, root])
+  assert.deepEqual(roots, [other, root])
+  assert.equal(byId.get("nested"), nested)
+  assert.deepEqual(childrenByParentId, new Map([["root", [child]], ["child", [nested]]]))
+  assert.equal(projectTurn({ ...child, prompt: "private" }, false).prompt, undefined)
   assert.deepEqual(applyUpdate([other], child), [other])
   assert.deepEqual(applyUpdate([root], child), [root, child])
 })
 
 test("turn projection and mounted chat", async t => {
-  const { window, createRoot, server, find, byName, press } = await mounted(t)
+  const { window, createRoot, server, find, byName, press, key, action } = await mounted(t)
   const { deriveTurnView } = await server.ssrLoadModule("/src/components/chat/deriveTurnView.ts")
   const { AssistantTurn } = await server.ssrLoadModule("/src/components/chat/AssistantTurn.tsx")
   await server.ssrLoadModule("/src/components/chat/MarkdownAnswer.tsx")
@@ -150,7 +153,8 @@ test("turn projection and mounted chat", async t => {
       assert.ok(rows()[i].querySelector(".lucide-" + icon), icon)
     }
     assert.doesNotMatch(trace().innerHTML, /before:border-l|\|/)
-    assert.match(trace().textContent, /Reviewed the changes/)
+    assert.doesNotMatch(trace().textContent, /Reviewed the changes|Finished/)
+    assert.ok(trace().querySelector('[aria-label="Completed"]'))
     assert.match(rows()[1].textContent, /Ran npm run build/)
     await press(rows()[1].querySelector("button"))
     assert.equal(find("pre").textContent, command.target)
@@ -179,61 +183,102 @@ test("turn projection and mounted chat", async t => {
     assert.equal(rows()[0].querySelector("p").textContent, summary)
   })
 
-  await t.test("Codex item_2 and item_6 become two expandable provider rows in a four-step replay", async t => {
-    const render = mount(t)
+  const sheet = () => find('[data-slot="sheet-content"]')
+  const title = () => sheet().querySelector('[data-slot="sheet-title"]').textContent
+  const info = () => sheet().querySelector('[data-slot="sheet-description"]').textContent
+  const config = details => ({ user: { id: "u" }, policy: { show_execution_details: details } })
+
+  async function mountThread(t, turns) {
+    const { ChatThread } = await server.ssrLoadModule("/src/components/chat/ChatThread.tsx")
+    const socket = captureSocket(t)
+    t.mock.method(globalThis, "fetch", async () => Response.json({ turns }))
+    const render = mount(t, ChatThread)
+    const show = (details, id = "t") => render({ id, config: config(details) })
+    await show(true)
+    const frame = update => act(async () => socket().onmessage({ data: JSON.stringify(update) }))
+    return { frame, show }
+  }
+
+  async function escape() {
+    await key(document.activeElement, "Escape")
+    // Radix restores focus after unmount.
+    await act(async () => new Promise(resolve => setTimeout(resolve, 0)))
+    assert.equal(sheet(), null)
+  }
+
+  await t.test("Codex replay opens a Grok sheet with one copy of each field, Markdown, steps and files", async t => {
     const { providerIcons } = await server.ssrLoadModule("/src/components/providers/ProviderIcons.tsx")
     const commentary = "我会先检查两个子代理的审查结果，确认它们是否覆盖了所有修改过的文件，再逐一核对测试记录和可能遗漏的边界情况，最后把没有解决的问题和建议整理成一份简明的报告，方便你直接查看。"
-    const review = ["Reviewed the changes.\n", "The remaining issue is in the cancellation path."]
+    const review = ["**Reviewed** the changes.\n\n", "- Check cancellation\n- Verify cleanup"]
     const grok = { turn_id: "6b90da65-1000-4000-8000-000000000001", parent_turn_id: root.turn_id,
-      engine: "grok", model: "grok-4.7", effort: "low", title: "Concurrency review", role: "reviewer", status: "succeeded" }
+      prompt: "Review the races\nReport risks", created_at: start, engine: "grok", model: "grok-4.7", effort: "low", title: "Concurrency review", role: "reviewer", status: "succeeded" }
     const gemini = { turn_id: "5bb1ea15-1000-4000-8000-000000000002", parent_turn_id: root.turn_id,
       engine: "antigravity", model: "gemini-4-neon", effort: "low", title: "Coverage check", role: "tester",
       prompt: "Inspect the tests", status: "running" }
-    const subagents = [{ ...grok, events: review.map((text, i) => ({
-      turn_id: grok.turn_id, sequence: i + 1, kind: "answer", text,
-    })) }, gemini]
+    grok.events = [
+      { ...detail(1, { kind: "command", target: "npm test", phase: "succeeded" }), turn_id: grok.turn_id },
+      ...review.map((text, i) => ({ turn_id: grok.turn_id, sequence: i + 2, kind: "answer", text })),
+      { turn_id: grok.turn_id, sequence: 4, kind: "file", file: { attachment_id: "a", name: "report.txt", size_bytes: 8 } },
+      { ...succeeded, turn_id: grok.turn_id, time: end },
+    ]
     const turn = { ...root, events: [
       detail(1, { kind: "commentary" }, commentary),
       detail(2, { kind: "delegation", id: "item_2", name: "delegate_task", phase: "succeeded" }),
-      detail(3, { kind: "commentary" }, "正在检查第二份报告。"),
-      detail(4, { kind: "delegation", id: "item_6", name: "delegate_task", phase: "running" }),
+      detail(3, { kind: "delegation", name: "wait_task", target: gemini.turn_id }),
+      detail(4, { kind: "commentary" }, "正在检查第二份报告。"),
+      detail(5, { kind: "delegation", id: "item_6", name: "mcp__yumibot__delegate_task", phase: "running" }),
+      detail(6, { kind: "tool", name: "task_status", target: grok.turn_id }),
+      detail(7, { kind: "delegation", name: "cancel_task", phase: "running" }),
     ] }
-    await render({ turn, subagents, details: true })
-    assert.doesNotMatch(trace().textContent, /delegate_task/)
+    const { show } = await mountThread(t, [turn, gemini, grok])
+    assert.doesNotMatch(trace().textContent, /delegate_task|cancel_task|Subagent/)
     await press(trigger())
     assert.equal(rows().length, 4)
-    assert.doesNotMatch(trace().innerHTML, /delegate_task/)
+    assert.doesNotMatch(trace().innerHTML, /delegate_task|wait_task|task_status|cancel_task|Finished|Reviewed|low|reviewer|tester/)
     const [progress, first, short, second] = rows()
     assert.equal(short.textContent, "正在检查第二份报告。")
     assert.equal(short.querySelector("button"), null)
-    for (const [row, agent, status] of [[first, grok, "Finished"], [second, gemini, "Running"]]) {
-      const button = row.querySelector("button")
-      for (const value of [agent.model, agent.effort, agent.title, status]) assert.ok(button.textContent.includes(value), value)
+    for (const [row, agent, status] of [[first, grok, "Completed"], [second, gemini, "Running"]]) {
+      const button = row.querySelector('button[aria-haspopup="dialog"]')
+      assert.equal(button.textContent, agent.title + agent.model)
+      assert.ok(button.querySelector(`[aria-label="${status}"]`))
       const path = button.querySelector('svg[fill="currentColor"] path').getAttribute("d")
       assert.ok(renderToStaticMarkup(createElement(providerIcons[agent.engine])).includes(`d="${path}"`))
       assert.equal(button.className, progress.querySelector("button").className)
       assert.ok(button.lastElementChild.matches(".lucide-chevron-right.shrink-0"))
     }
-    assert.equal(first.querySelector("p"), null)
-    await press(first.querySelector("button"))
-    assert.equal(first.querySelector("p.whitespace-pre-wrap").textContent, review.join(""))
-    assert.match(first.textContent, /Grok · grok-4.7 · low · reviewer · Finished/)
     await press(progress.querySelector("button"))
     assert.equal(progress.querySelector("p").textContent, commentary)
+    const writeText = t.mock.fn(async () => {})
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } })
+    t.after(() => { delete navigator.clipboard })
+    const button = first.querySelector("button")
+    await press(button)
+    assert.equal(first.querySelector("p"), null)
+    assert.equal(title(), grok.title)
+    assert.equal(info(), "Grok · grok-4.7 · low · reviewer · Completed in 12s")
+    assert.equal(sheet().querySelector("section p").textContent, grok.prompt)
+    assert.equal(sheet().querySelector('[data-slot="trace-trigger"]').getAttribute("aria-expanded"), "true")
+    assert.match(sheet().textContent, /Ran npm test/)
+    assert.equal(sheet().querySelector('[data-streamdown="strong"]').textContent, "Reviewed")
+    assert.equal(sheet().querySelectorAll(".markdown-answer li").length, 2)
+    assert.equal(sheet().querySelector("a[download]").getAttribute("href"), "/api/threads/t/attachments/a/download")
+    for (const label of ["Copy task", "Copy response"]) {
+      const copy = byName(label)
+      await press(copy)
+      assert.ok(copy.querySelector(".lucide-check"))
+    }
+    assert.deepEqual(writeText.mock.calls.map(call => call.arguments[0]), [grok.prompt, review.join("")])
+    await escape()
+    assert.equal(document.activeElement, button)
     await press(second.querySelector("button"))
-    assert.equal(second.querySelector("p.whitespace-pre-wrap").textContent, gemini.prompt)
-    const privateData = /subagent|grok|gemini|antigravity|\blow\b|reviewer|tester|Concurrency review|Coverage check|delegate_task|检查/i
-    await render({ turn, subagents, details: false })
-    assert.equal(container.textContent, "Working…")
+    assert.equal(title(), gemini.title)
+    await show(false)
+    assert.equal(sheet(), null)
     assert.equal(trace(), null)
-    assert.doesNotMatch(container.innerHTML, privateData)
-    const done = { ...turn, status: "succeeded", events: [...turn.events, event(5, "answer", { text: "Done" })] }
-    const completed = [subagents[0], { ...gemini, status: "succeeded" }]
-    await render({ turn: done, subagents: completed, details: true })
-    assert.equal(trigger().textContent, "4 steps")
-    await render({ turn: done, subagents: completed, details: false })
-    assert.equal(trace(), null)
-    assert.doesNotMatch(container.innerHTML, privateData)
+    assert.doesNotMatch(document.body.innerHTML, /subagent|grok|gemini|antigravity|reviewer|tester|Concurrency review|Coverage check|delegate_task|检查|Inspect the tests|Review the races|npm test/i)
+    await show(true)
+    assert.equal(sheet(), null)
   })
 
   await t.test("delegations use exact IDs and targets first, then phase and FIFO, dropping only raw leftovers", async t => {
@@ -255,18 +300,18 @@ test("turn projection and mounted chat", async t => {
     }))
     await render({ turn, subagents, details: true })
     await press(trigger())
-    assert.deepEqual(rows().map(row => row.querySelector("span").textContent),
-      ["exact", "target", "active", "oldest", "next", "Subagent"])
+    assert.deepEqual(rows().slice(0, -1).map(row => row.querySelector("button").id),
+      ["exact", "target", "active", "oldest", "next"].map(id => "subagent-" + id))
     assert.match(rows().at(-1).textContent, /Independent review/)
     assert.doesNotMatch(trace().textContent, /delegate_task|wait_task|task_status/)
     await render({ turn: { ...turn, events: turn.events.slice(0, 1) }, subagents: [], details: true })
     assert.equal(rows().length, 1)
-    assert.match(rows()[0].textContent, /Subagent.*Running/)
+    assert.equal(rows()[0].textContent, "Subagent")
+    assert.ok(rows()[0].querySelector('[aria-label="running"]'))
     assert.doesNotMatch(trace().textContent, /delegate_task/)
   })
 
-  await t.test("failed and work-only children expand, and prose expands above 80 characters or on newline", async t => {
-    const render = mount(t)
+  await t.test("failed and work-only children open in the inspector, and prose expands above 80 characters or on newline", async t => {
     const turn = { ...root, status: "succeeded", events: [
       detail(1, { kind: "reasoning" }, "a".repeat(81)),
       detail(2, { kind: "commentary" }, "b".repeat(80)),
@@ -275,10 +320,10 @@ test("turn projection and mounted chat", async t => {
     const failed = { ...child, status: "failed", engine: "codex", events: [
       { turn_id: child.turn_id, sequence: 1, kind: "error", text: "Could not complete review" },
     ] }
-    const working = { turn_id: "worker", status: "running", events: [
+    const working = { turn_id: "worker", parent_turn_id: "root", status: "running", events: [
       { ...detail(1, { kind: "command", target: "npm test", phase: "running" }), turn_id: "worker" },
     ] }
-    await render({ turn, subagents: [failed, working], details: true })
+    await mountThread(t, [turn, failed, working])
     assert.equal(trigger().textContent, "5 steps")
     await press(trigger())
     const [reasoning, short, multiline, error, work] = rows()
@@ -288,9 +333,13 @@ test("turn projection and mounted chat", async t => {
     assert.equal(multiline.querySelector("p").textContent, "first\nsecond")
     assert.ok(error.querySelector(".lucide-circle-alert.text-destructive"))
     await press(error.querySelector("button"))
-    assert.equal(error.querySelector("p.text-destructive").textContent, "Could not complete review")
+    assert.equal(sheet().querySelector('[role="alert"].text-destructive').textContent, "Could not complete review")
+    assert.equal(title(), "Codex")
+    assert.equal(info(), "Failed")
+    await escape()
     await press(work.querySelector("button"))
-    assert.match(work.textContent, /Running npm test/)
+    assert.match(sheet().textContent, /Running npm test/)
+    await escape()
   })
 
   function captureSocket(t) {
@@ -301,19 +350,109 @@ test("turn projection and mounted chat", async t => {
     return () => socket
   }
 
-  await t.test("child socket frames stay under their parent in ChatThread", async t => {
-    const { ChatThread } = await server.ssrLoadModule("/src/components/chat/ChatThread.tsx")
-    const socket = captureSocket(t)
-    const turn = { ...root, prompt: "Hello", events: [detail(1, { kind: "command", target: "private" })] }
-    t.mock.method(globalThis, "fetch", async () => Response.json({ turns: [turn] }))
-    const render = mount(t, ChatThread)
-    const config = { user: { id: "u" }, policy: { show_execution_details: true } }
-    await render({ id: "t", config })
-    await act(async () => socket().onmessage({ data: JSON.stringify(child) }))
+  await t.test("Gemini sheet streams live socket frames, freezes on completion and survives parent completion", async t => {
+    let now = Date.parse(start) + 10000
+    t.mock.method(Date, "now", () => now)
+    const interval = t.mock.method(window, "setInterval", () => 1)
+    const { frame } = await mountThread(t, [{ ...root, prompt: "Hello" }])
+    const gemini = { turn_id: "worker", parent_turn_id: root.turn_id, status: "running", created_at: start,
+      engine: "antigravity", title: "Test coverage", prompt: "Inspect the tests", model: "gemini-4-neon", effort: "low" }
+    await frame(gemini)
     assert.equal(container.querySelectorAll("article").length, 1)
     await press(trigger())
-    assert.equal(rows().length, 2)
-    assert.match(trace().textContent, /Reviewed the changes/)
+    assert.equal(rows().length, 1)
+    await press(find("#subagent-worker"))
+    const inspector = sheet()
+    assert.equal(title(), gemini.title)
+    assert.equal(info(), "Antigravity · gemini-4-neon · low · Running for 10s")
+    assert.equal(inspector.querySelector("section p").textContent, gemini.prompt)
+    assert.equal(inspector.querySelector(".shimmer").textContent, "Working…")
+    assert.equal(inspector.querySelector('[data-slot="trace"]'), null)
+    assert.equal(byName("Copy response"), null)
+    now += 1000
+    await act(async () => interval.mock.calls.at(-1).arguments[0]())
+    assert.match(info(), /Running for 11s/)
+    const update = (status, ...events) => frame({ turn_id: gemini.turn_id, status,
+      events: events.map(event => ({ ...event, turn_id: gemini.turn_id })) })
+    await update("running", detail(1, { kind: "command", target: "npm test", id: "cmd", phase: "running" }))
+    assert.match(inspector.textContent, /Running npm test/)
+    await update("running", event(2, "answer", { text: "**First** " }))
+    assert.equal(inspector.querySelector(".shimmer"), null)
+    assert.equal(inspector.querySelector('[data-streamdown="strong"]').textContent, "First")
+    await update("running", event(4, "answer", { text: "last" }))
+    await update("succeeded", event(3, "answer", { text: "and " }), { ...succeeded, time: end })
+    assert.equal(inspector.querySelector(".markdown-answer").textContent, "First and last")
+    assert.match(inspector.textContent, /Ran npm test/)
+    assert.match(info(), /Completed in 12s/)
+    await frame({ ...root, status: "succeeded", events: [answer, succeeded] })
+    await update("running", event(2, "answer", { text: "**First** " }))
+    assert.equal(sheet(), inspector)
+    assert.equal(inspector.querySelector(".markdown-answer").textContent, "First and last")
+    assert.equal(inspector.querySelector("section p").textContent, gemini.prompt)
+    assert.match(info(), /Completed in 12s/)
+    assert.doesNotMatch(document.body.textContent, /Finished/)
+    await escape()
+    assert.equal(document.activeElement.id, "subagent-worker")
+    assert.ok(document.activeElement.querySelector('[aria-label="Completed"]'))
+  })
+
+  await t.test("out-of-order nested history navigates within one sheet, Back returns, thread change resets", async t => {
+    const parent = { ...child, title: "Parent review", prompt: "Run the review" }
+    const nested = { turn_id: "grandchild", parent_turn_id: child.turn_id, role: "Verifier",
+      prompt: "Check the private patch", status: "canceled", model: "nested-model" }
+    const { show } = await mountThread(t, [nested, parent, { ...root, status: "succeeded" }])
+    assert.equal(trigger().textContent, "1 step")
+    await press(trigger())
+    assert.equal(rows().length, 1)
+    assert.doesNotMatch(container.innerHTML, /grandchild|Verifier|nested-model|private patch/)
+    await press(find("#subagent-child"))
+    const inspector = sheet()
+    assert.equal(title(), parent.title)
+    assert.equal(action("Back"), undefined)
+    assert.equal(inspector.querySelectorAll('[data-slot="trace-step"]').length, 1)
+    assert.match(inspector.textContent, /Verifiernested-modelStopped/)
+    await press(inspector.querySelector("#subagent-grandchild"))
+    assert.equal(sheet(), inspector)
+    assert.equal(title(), nested.role)
+    assert.equal(info(), "nested-model · Stopped")
+    assert.equal(inspector.querySelector("section p").textContent, nested.prompt)
+    assert.doesNotMatch(inspector.textContent, /Run the review|Parent review|Reviewed the changes/)
+    await press(action("Back"))
+    assert.equal(sheet(), inspector)
+    assert.equal(title(), parent.title)
+    assert.match(inspector.textContent, /Reviewed the changes/)
+    assert.equal(action("Back"), undefined)
+    await press(find("#subagent-grandchild"))
+    await escape()
+    assert.equal(document.activeElement, find("#subagent-child"))
+    await press(find("#subagent-child"))
+    await show(true, "different")
+    assert.equal(sheet(), null)
+    await show(true)
+    assert.equal(sheet(), null)
+  })
+
+  await t.test("child creation times order local calls without consuming a later exact match", async t => {
+    const turn = { ...root, status: "succeeded", events: [
+      detail(1, { kind: "delegation", id: "cli", name: "delegate_task" }),
+      detail(2, { kind: "delegation", id: "other", name: "delegate_task" }),
+      detail(3, { kind: "delegation", id: "exact", name: "delegate_task" }),
+    ] }
+    const children = [["late", end], ["early", "2026-01-01T01:00:06Z"], ["exact", start]]
+      .map(([id, created_at]) => ({ ...child, turn_id: id, title: id, created_at }))
+    await mountThread(t, [turn, ...children])
+    await press(trigger())
+    assert.deepEqual(rows().map(row => row.textContent), ["early", "late", "exact"])
+  })
+
+  await t.test("timestamped child without a tool call is interleaved with parent work", async t => {
+    const turn = { ...root, status: "succeeded", events: [
+      { ...detail(1, { kind: "commentary" }, "Before"), time: start },
+      { ...detail(2, { kind: "commentary" }, "After"), time: end },
+    ] }
+    await mountThread(t, [turn, { ...child, title: "Middle", created_at: "2026-01-01T01:00:06Z" }])
+    await press(trigger())
+    assert.deepEqual(rows().map(row => row.textContent), ["Before", "Middle", "After"])
   })
 
   await t.test("policy changes clear projections, disconnect stale sockets and reject late detailed history", async t => {

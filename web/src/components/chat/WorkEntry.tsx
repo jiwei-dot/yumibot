@@ -3,9 +3,10 @@ import { Bot, Brain, ChevronRight, CircleAlert, FileText, MessageSquare, Search,
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import type { WorkItem } from "./deriveTurnView"
 
-export function delegationLabel(item: WorkItem) {
-  const label = item.name || item.text
-  return /^(?:mcp__yumibot__)?(?:delegate_task|wait_task|task_status)$/.test(label) ? undefined : label
+export const traceButton = "group/step flex min-h-6 w-full items-center gap-2 rounded text-left hover:text-foreground"
+
+export function delegationTool(item: WorkItem) {
+  return /^(?:mcp__yumibot__)?(delegate_task|wait_task|task_status|cancel_task)$/.exec(item.name || item.text)?.[1]
 }
 
 export function describe(item: WorkItem) {
@@ -23,7 +24,7 @@ export function describe(item: WorkItem) {
       const Icon = /search|grep|glob/i.test(name || text) ? Search : Wrench
       return { Icon, label: name && name !== subject ? `${name} ${subject}` : subject }
     }
-    case "delegation": return { Icon: Bot, label: delegationLabel(item) || "Subagent" }
+    case "delegation": return { Icon: Bot, label: delegationTool(item) ? "Subagent" : item.name || text }
     case "commentary": return { Icon: MessageSquare, label: text }
   }
 }
@@ -37,7 +38,7 @@ export function TraceStep({ row, children }: { row: ReactNode; children?: ReactN
   return (
     <li data-slot="trace-step">
       <Collapsible>
-        <CollapsibleTrigger className="group/step flex min-h-6 w-full items-center gap-2 rounded text-left hover:text-foreground">
+        <CollapsibleTrigger className={traceButton}>
           {row}
           <ChevronRight className="size-3.5 shrink-0 transition-transform group-data-[state=open]/step:rotate-90" />
         </CollapsibleTrigger>
