@@ -53,7 +53,11 @@ test("mounted rich rendering", async t => {
     await press(action("Code"))
     assert.equal(find("img"), null)
     assert.match(find("pre").textContent, /animate/)
+    const copy = find('[data-streamdown="code-block-copy-button"]')
+    assert.equal(copy.parentElement, byName("Download original").parentElement)
+    assert.equal(find('[data-streamdown="code-block-actions"]'), null)
     await press(action("Preview"))
+    assert.equal(find('[data-streamdown="code-block-copy-button"]'), null)
     assert.equal(find("img").src, "blob:live-svg")
     assert.equal(create.mock.callCount(), 1)
     await render(null)
@@ -198,9 +202,24 @@ test("mounted rich rendering", async t => {
     await mount(t)({ text, live: false })
     assert.ok(find('[data-streamdown="code-block-copy-button"]'))
     assert.ok(find('[data-streamdown="code-block-download-button"]'))
+    await waitFor('[data-streamdown="code-block-body"] pre span[style*="--shiki-dark"]')
     for (const title of ["Copy table", "Download table", "View fullscreen"]) assert.ok(find(`button[title="${title}"]`))
     await press(find('button[title="View fullscreen"]'))
-    assert.ok(find('[data-streamdown="table-fullscreen"] table'))
+    const fullscreen = find('[data-streamdown="table-fullscreen"] table')
+    assert.ok(fullscreen)
+    assert.equal(fullscreen.closest(".markdown-answer"), null)
+  })
+
+  await t.test("long inline tables grow with the answer during and after streaming", async t => {
+    const render = mount(t)
+    const rows = Array.from({ length: 50 }, (_, i) => `| ${i} | ${i + 1} |`)
+    const text = ["| A | B |", "|---|---|", ...rows].join("\n")
+    for (const live of [true, false]) {
+      await render({ text, live })
+      const table = find('.markdown-answer [data-streamdown="table-wrapper"] > div:last-child > table')
+      assert.equal(table.tBodies[0].rows.length, rows.length)
+      assert.equal(table.parentElement.style.maxHeight, "")
+    }
   })
 
   await t.test("CJK emphasis, inline math, display math and math fences render with KaTeX trust disabled", async t => {
@@ -232,5 +251,8 @@ test("mounted rich rendering", async t => {
     const diagram = await waitFor('[data-streamdown="mermaid"] [role="img"] svg')
     assert.match(diagram.textContent, /A/)
     assert.match(diagram.textContent, /B/)
+    assert.ok(find('[data-streamdown="mermaid-block-actions"] button[title="View fullscreen"]'))
+    assert.ok(byName("Zoom in"))
+    assert.ok(byName("Reset zoom and pan"))
   })
 })

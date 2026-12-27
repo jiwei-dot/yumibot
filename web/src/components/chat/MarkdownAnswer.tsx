@@ -39,8 +39,9 @@ const components = { img: ImagePreview, a: MarkdownLink }
 export default function MarkdownAnswer({ text, live }: { text: string; live: boolean }) {
   const plugins = useMarkdownPlugins(text)
   return (
-    <Streamdown className="min-w-0 space-y-3 [--text-sm:0.875rem] text-sm leading-relaxed [overflow-wrap:anywhere]"
+    <Streamdown className="markdown-answer min-w-0 space-y-3 [--text-sm:0.875rem] text-sm leading-relaxed [overflow-wrap:anywhere]"
       mode={live ? "streaming" : "static"} isAnimating={live}
+      tableMaxHeight={0}
       animated={live && !matchMedia("(prefers-reduced-motion: reduce)").matches}
       remarkPlugins={remarkPlugins} components={components}
       plugins={plugins} controls={{ code: { copy: true, download: true }, table: { copy: true, download: true, fullscreen: true } }}>
