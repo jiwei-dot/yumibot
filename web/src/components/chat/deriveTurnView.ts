@@ -48,8 +48,9 @@ function normalizeWork(events: ProjectedEvent[], status: Turn["status"]) {
   }
 
   if (!active(status)) {
+    const finalPhase = status === "waiting_for_user" ? "succeeded" : status
     for (const item of items) {
-      if (item.phase === "running") item.phase = status
+      if (item.phase === "running") item.phase = finalPhase
     }
     return { workItems: items, currentActivity: undefined }
   }

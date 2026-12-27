@@ -65,6 +65,8 @@ export interface Directory {
 export interface Thread {
   id: string
   title: string
+  status?: Status
+  revision?: number
 }
 
 export interface Attachment {
@@ -73,7 +75,7 @@ export interface Attachment {
   size_bytes: number
 }
 
-export type Status = "pending" | "running" | "succeeded" | "failed" | "canceled"
+export type Status = "pending" | "running" | "waiting_for_user" | "succeeded" | "failed" | "canceled"
 
 export interface ProjectedWork {
   id?: string
@@ -81,6 +83,19 @@ export interface ProjectedWork {
   phase?: "running" | "succeeded" | "failed" | "canceled"
   name?: string
   target?: string
+}
+
+export interface ProjectedHandoff {
+  reason: string
+  instruction: string
+  open_desktop: boolean
+}
+
+export interface ProjectedDeliverable {
+  path: string
+  name: string
+  size_bytes: number
+  kind: "image" | "video" | "audio" | "pdf" | "html" | "markdown" | "code" | "file"
 }
 
 export interface ProjectedEvent {
@@ -92,6 +107,8 @@ export interface ProjectedEvent {
   status?: Status
   text?: string
   file?: Attachment
+  handoff?: ProjectedHandoff
+  deliverables?: ProjectedDeliverable[]
 }
 
 export interface ProjectedError {
@@ -103,7 +120,13 @@ export interface ProjectedError {
 
 export interface ProjectedResponse {
   prompt?: string
+  thread_id?: string
+  thread_status?: Status
+  thread_revision?: number
   parent_turn_id?: string
+  review_of_turn_id?: string
+  resume_of_turn_id?: string
+  attachments?: Attachment[]
   created_at?: string
   turn_id: string
   status: Status
@@ -123,6 +146,8 @@ export interface TurnInput {
   model?: string
   effort?: string
   attachment_ids?: string[]
+  review_of_turn_id?: string
+  resume_of_turn_id?: string
 }
 
 export interface UserQuota {
