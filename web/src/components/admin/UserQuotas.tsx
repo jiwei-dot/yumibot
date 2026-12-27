@@ -1,116 +1,109 @@
-import { useId, useState } from "react"
-import { ChevronRight } from "lucide-react"
+import { useState } from "react"
 import { admin } from "@/api/client"
-import type { Quota, User } from "@/api/types"
-import { SettingsForm } from "@/components/settings/SettingsForm"
-import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
+import type { User, UserQuota } from "@/api/types"
+import { SettingsGroup, SettingsSection } from "@/components/settings/SettingsLayout"
+import { useSettings } from "@/components/settings/useSettings"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { limit, presetLabels } from "@/lib/usage"
+import { reportError } from "@/lib/utils"
 import { InvitesSection } from "./InvitesSection"
-import { UnitInput } from "./UnitInput"
-import { useSettings } from "./useSettings"
+import { QuotaEditor } from "./QuotaEditor"
 
-const limits = [
-  ["daily", "Daily API budget", "Maximum API spending per person each day.", "/ day"],
-  ["task", "API budget per task", "Includes any work Yumi delegates.", "/ task"],
-  ["rate", "Request limit", "How often Yumi can call a provider.", "req / min"],
-] as const
-
-interface FormProps {
-  quota: Quota
-  user?: User
-  saved: (quota: Quota) => void
-  inherit?: () => Promise<void>
+function summary(quota?: UserQuota) {
+  if (!quota) return "Limits unavailable"
+  const { rolling_5h_micros, rolling_7d_micros, requests_per_minute, max_active_roots } = quota
+  return [
+    `5h ${limit(rolling_5h_micros)}`, `7d ${limit(rolling_7d_micros)}`,
+    `RPM ${limit(requests_per_minute, false)}`, `Tasks ${limit(max_active_roots, false)}`,
+  ].join(" · ")
 }
 
-function QuotaForm({ quota, user, saved, inherit }: FormProps) {
-  const id = useId()
-  const [draft, setDraft] = useState<Record<string, string>>({})
-  const original = {
-    daily: quota.daily_api_micros / 1e6, task: quota.root_turn_api_micros / 1e6, rate: quota.requests_per_minute,
-  }
-  const fields = { ...original, ...draft }
-  const dirty = limits.some(([key]) => draft[key] === "" || Number(fields[key]) !== original[key])
+interface RowProps {
+  user: User
+  self: boolean
+  defaults?: UserQuota
+  update: (changes: Partial<User>) => void
+}
 
-  async function save() {
-    const next = {
-      daily_api_micros: Math.round(Number(fields.daily) * 1e6),
-      root_turn_api_micros: Math.round(Number(fields.task) * 1e6),
-      requests_per_minute: Number(fields.rate),
+function UserRow({ user, self, defaults, update }: RowProps) {
+  const [busy, setBusy] = useState(false)
+  const paused = (user.status ?? user.quota?.status) === "disabled"
+  const quota = user.has_quota_override === false ? defaults : user.quota ?? defaults
+  const preset = quota?.preset
+  const legacyZero = user.has_quota_override === undefined && quota && !preset && quota.rolling_5h_micros == null &&
+    !quota.daily_api_micros && !quota.root_turn_api_micros && !quota.requests_per_minute
+
+  async function toggleStatus() {
+    setBusy(true)
+    try {
+      const { user: changed } = await admin.setUserStatus(user.id, paused ? "active" : "disabled")
+      update({ status: changed.status, ...(changed.quota && { quota: changed.quota }) })
+    } catch (error) {
+      reportError(error)
+    } finally {
+      setBusy(false)
     }
-    if (user) await admin.quota(user.id, next)
-    else await admin.saveDefaultQuota(next)
-    saved(next)
-    setDraft({})
   }
 
   return (
-    <SettingsForm dirty={dirty} reset={() => setDraft({})} action={user ? "Apply personal limits" : undefined}
-      save={save} inherit={inherit && (async () => { await inherit(); setDraft({}) })}>
-      <SettingsGroup variant={user ? "flat" : undefined}>
-        {limits.map(([key, title, description, unit]) => (
-          <SettingsRow key={key} target={user ? undefined : key} htmlFor={id + key} title={title} description={description}
-            control={<UnitInput id={id + key} name={key} currency={key !== "rate"} unit={unit}
-              min={0} step={key === "rate" ? 1 : "0.000001"} value={fields[key]}
-              onChange={e => setDraft({ ...draft, [key]: e.target.value })} />} />
-        ))}
-      </SettingsGroup>
-    </SettingsForm>
+    <Collapsible data-slot="settings-disclosure">
+      <div className="flex flex-wrap items-center gap-3 p-4">
+        <CollapsibleTrigger className="min-w-0 flex-[1_1_16rem] space-y-1 rounded text-left wrap-anywhere focus-visible:ring-2 focus-visible:ring-ring">
+          <span className="flex flex-wrap items-center gap-2 font-medium">
+            {user.username}
+            <Badge variant={paused ? "destructive" : "secondary"}>{paused ? "Paused" : "Active"}</Badge>
+            {preset && <Badge variant="outline">{presetLabels[preset]}</Badge>}
+          </span>
+          <span className="block text-xs text-muted-foreground">
+            {user.email}{user.has_quota_override === false ? " · Uses default limits" : legacyZero && " · Default or zero limits"}
+          </span>
+          <span className="block text-xs tabular-nums">{summary(quota)}</span>
+        </CollapsibleTrigger>
+        <div className="flex gap-2">
+          <Button variant="ghost" size="sm" disabled={busy || (self && !paused)} onClick={toggleStatus}>
+            {paused ? "Resume" : "Pause"}
+          </Button>
+          <CollapsibleTrigger asChild><Button variant="outline" size="sm" disabled={!quota}>Edit</Button></CollapsibleTrigger>
+        </div>
+      </div>
+      <CollapsibleContent className="bg-muted/20 pb-3">
+        {quota && <QuotaEditor personal quota={quota} save={async next => {
+          const policy = { ...next, status: user.status ?? user.quota?.status }
+          if (user.has_quota_override === false) delete policy.revision
+          const result = await admin.quota(user.id, policy)
+          update({ quota: result?.quota ?? policy, has_quota_override: true })
+        }} inherit={user.has_quota_override ? async () => {
+          await admin.resetQuota(user.id)
+          update({ quota: undefined, has_quota_override: false })
+        } : undefined} />}
+      </CollapsibleContent>
+    </Collapsible>
   )
 }
 
-function summary({ has_quota_override, quota }: User) {
-  if (has_quota_override === false) return "Uses default limits"
-  if (!quota) return "Limits unavailable"
-  const { daily_api_micros, root_turn_api_micros, requests_per_minute } = quota
-  if (has_quota_override === undefined && !daily_api_micros && !root_turn_api_micros && !requests_per_minute) {
-    return "Default or zero limits"
-  }
-  return `$${daily_api_micros / 1e6} / day · $${root_turn_api_micros / 1e6} / task · ${requests_per_minute} req / min`
-}
-
-export function UserQuotas() {
+export function UserQuotas({ currentUserId }: { currentUserId: string }) {
   const defaults = useSettings(admin.defaultQuota)
   const users = useSettings(admin.users)
-
-  function updateUser(id: string, quota?: Quota) {
-    users.setData(current => current && ({
-      users: current.users.map(user => user.id === id ? {
-        ...user, quota, has_quota_override: user.has_quota_override === undefined ? undefined : !!quota,
-      } : user),
-    }))
-  }
 
   return (
     <>
       <InvitesSection />
-      <SettingsSection title="Default limits" description="These apply to everyone without personal limits. Zero blocks that allowance.">
-        {defaults.data ? <QuotaForm quota={defaults.data} saved={defaults.setData} /> : defaults.fallback}
+      <SettingsSection title="Default limits" description="Applies to people without personal limits. Zero blocks an allowance. Budgets are in USD.">
+        {defaults.data ? <QuotaEditor quota={defaults.data} save={async next => {
+          await admin.saveDefaultQuota(next)
+          defaults.setData(next)
+        }} /> : defaults.fallback}
       </SettingsSection>
       <SettingsSection title="Personal limits" target="personal">
         <SettingsGroup>
-          {!users.data ? users.fallback : users.data.users?.length ? users.data.users.map(user => {
-            const quota = user.has_quota_override === false ? defaults.data : user.quota ?? defaults.data
-            return (
-              <Collapsible key={user.id} data-slot="settings-disclosure">
-                <CollapsibleTrigger className="group flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/50 sm:px-4">
-                  <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-90" />
-                  <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
-                    <span className="min-w-0 text-sm font-medium wrap-anywhere">{user.username}
-                      <span className="block text-xs leading-[18px] font-normal text-muted-foreground">{user.email}</span>
-                    </span>
-                    <span className="text-xs text-muted-foreground tabular-nums">{summary(user)}</span>
-                  </span>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="bg-muted/20 pb-3">
-                  {quota ? <QuotaForm user={user} quota={quota} saved={next => updateUser(user.id, next)}
-                    inherit={user.has_quota_override ? async () => {
-                      await admin.resetQuota(user.id)
-                      updateUser(user.id)
-                    } : undefined} /> : defaults.fallback}
-                </CollapsibleContent>
-              </Collapsible>
-            )
-          }) : <p className="p-4 text-muted-foreground">No users yet.</p>}
+          {!users.data ? users.fallback : users.data.users?.length ? users.data.users.map(user =>
+            <UserRow key={user.id} self={user.id === currentUserId} user={user} defaults={defaults.data}
+              update={changes => users.setData(current => current && ({
+                users: current.users.map(item => item.id === user.id ? { ...item, ...changes } : item),
+              }))} />
+          ) : <p className="p-4 text-muted-foreground">No users yet.</p>}
         </SettingsGroup>
       </SettingsSection>
     </>

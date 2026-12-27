@@ -3,16 +3,19 @@ import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { SettingsBreadcrumb } from "./SettingsBreadcrumb"
 import { SearchDestination, SettingsPage } from "./SettingsLayout"
 import { SettingsNavigation } from "./SettingsNavigation"
-import type { Destination, Tab } from "./settingsRegistry"
+import { visibleTabs, type Destination, type Tab } from "./settingsRegistry"
 
 interface Props {
+  isAdmin: boolean
   close: () => void
   children: (tab: Tab) => ReactNode
   initialSection?: Tab
 }
 
-export function SettingsShell({ close, children, initialSection = "General" }: Props) {
+export function SettingsShell({ isAdmin, close, children, initialSection = "General" }: Props) {
   const [destination, setDestination] = useState<Destination>({ tab: initialSection })
+  const tabs = visibleTabs(isAdmin)
+  const active = tabs.some(tab => tab.label === destination.tab) ? destination.tab : "General"
   const [query, setQuery] = useState("")
   const search = useRef<HTMLInputElement>(null)
   const pane = useRef<HTMLDivElement>(null)
@@ -52,12 +55,12 @@ export function SettingsShell({ close, children, initialSection = "General" }: P
           e.preventDefault()
           search.current?.focus()
         }}>
-        <SettingsNavigation active={destination.tab} navigate={navigate} query={query} setQuery={setQuery} search={search} />
+        <SettingsNavigation tabs={tabs} active={active} navigate={navigate} query={query} setQuery={setQuery} search={search} />
         <div className="flex min-w-0 flex-1 flex-col">
-          <SettingsBreadcrumb active={destination.tab} />
+          <SettingsBreadcrumb active={active} />
           <div tabIndex={-1} ref={pane} className="min-h-0 flex-1 overflow-y-auto outline-none [scrollbar-gutter:stable]">
             <SearchDestination value={destination}>
-              <SettingsPage>{children(destination.tab)}</SettingsPage>
+              <SettingsPage>{children(active)}</SettingsPage>
             </SearchDestination>
           </div>
         </div>

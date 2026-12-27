@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/auth"
 	"github.com/jiwei-dot/yumibot/internal/contract"
@@ -52,7 +53,7 @@ type Server struct {
 	gateway      contract.GatewayControlClient
 	restrictions []string
 	admin        *adminClient
-	quotaMu      sync.Mutex
+	quotaMu      sync.RWMutex
 	runtimeMu    sync.Mutex
 	live         subscribers
 	static       fs.FS
@@ -66,6 +67,14 @@ func New(c Config) *Server {
 	s := &Server{db: c.Store, auth: auth.New(c.Store, c.SecureCookies), sandbox: c.Sandbox, gateway: cfg.Gateway,
 		restrictions: cfg.AllowedModels, admin: newAdminClient(c.GatewayEndpoint, c.GatewaySecret)}
 	cfg.Store, cfg.History, cfg.Policy, cfg.Emit = c.Store, c.Store.LoadHandoff, s.currentPolicy, s.Emit
+	cfg.UserQuota, cfg.PrepareLease = s.db.EffectiveQuota, s.syncQuota
+	cfg.UserRole = func(ctx context.Context, id string) (string, error) {
+		u, err := s.db.User(ctx, id)
+		if u.Status == contract.UserDisabled {
+			return "", control.ErrUserDisabled
+		}
+		return u.Role, err
+	}
 	cfg.ModelCatalog = s.effectiveCatalog
 	cfg.Resolve = s.withAutoOrder(cfg.Resolve)
 	s.turns = control.NewOrchestrator(cfg)
@@ -117,6 +126,8 @@ func (s *Server) Handler() http.Handler {
 		return nil
 	})
 	api("GET /api/bootstrap", s.bootstrap)
+	api("GET /api/usage/me", s.myUsage)
+	api("GET /api/usage/me/turns/{root_turn_id}", s.myTurnUsage)
 	api("GET /api/threads", s.listThreads)
 	api("POST /api/threads", s.createThread)
 	api("GET /api/threads/{id}", s.thread)
@@ -140,13 +151,14 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/admin/policy", s.settings)
 	admin("PUT /api/admin/policy", s.settings)
 	admin("GET /api/admin/users", s.users)
+	admin("PUT /api/admin/users/{id}/status", s.setUserStatus)
 	admin("GET /api/admin/invites", s.listInvites)
 	admin("POST /api/admin/invites", s.createInvite)
 	admin("DELETE /api/admin/invites/{id}", s.revokeInvite)
 	for _, method := range []string{"GET", "PUT"} {
 		admin(method+" /api/admin/runtime", s.runtime)
 		admin(method+" /api/admin/providers/{engine}/models", s.providerModels)
-		admin(method+" /api/admin/quotas/default", s.defaultQuota)
+		admin(method+" /api/admin/quotas/default", s.manageDefaultQuota)
 		admin(method+" /api/admin/network", s.network)
 	}
 	admin("POST /api/admin/oauth/start", s.startOAuth)
@@ -224,7 +236,18 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 	case errors.Is(err, errGateway):
 		status = 502
 	}
-	reply(w, status, policy.Project(s.currentPolicy(), contract.ProjectionInput{Err: err}))
+	out := policy.Project(s.currentPolicy(), contract.ProjectionInput{Err: err})
+	switch out.Error.Code {
+	case contract.ErrCodeUserDisabled:
+		status = http.StatusForbidden
+	case contract.ErrCodeConcurrencyExceeded, contract.ErrCodeQuotaWindowExceeded, contract.ErrCodeQuotaRootExceeded, contract.ErrCodeRateLimited:
+		status = http.StatusTooManyRequests
+	case contract.ErrCodeModelNotAllowed:
+		status = http.StatusBadRequest
+	case contract.ErrCodeCapacityUnavailable:
+		status = http.StatusServiceUnavailable
+	}
+	reply(w, status, out)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) error {
@@ -266,6 +289,13 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.failure(w, err)
 		return
+	}
+	if status == http.StatusCreated {
+		// Redemption and session creation are already committed. A later lease
+		// always requires a successful sync, even if gatewayd is offline now.
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		_, _ = s.syncQuota(ctx, u.ID)
 	}
 	reply(w, status, object{"user": u})
 }

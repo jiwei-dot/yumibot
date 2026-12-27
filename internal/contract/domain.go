@@ -26,6 +26,7 @@ type UsageSource string
 const (
 	UsageProviderExact UsageSource = "provider_exact"
 	UsageEstimated     UsageSource = "estimated"
+	UsageMissing       UsageSource = "missing"
 )
 
 type ProductPolicy struct {
@@ -34,12 +35,25 @@ type ProductPolicy struct {
 	AllowMultiAgent      bool `json:"allow_multi_agent"`
 }
 
-// UserQuota expresses API spending limits in millionths of a US dollar.
+// UserQuota expresses spending and concurrency limits in millionths of a US dollar.
 // A root turn's limits include all descendants.
+// For optional pointer fields: nil means unspecified/inherit, 0 blocks spending,
+// and QuotaUnlimited (-1) explicitly disables the cap.
 type UserQuota struct {
-	DailyAPIMicros    int64 `json:"daily_api_micros"`
-	RootTurnAPIMicros int64 `json:"root_turn_api_micros"`
-	RequestsPerMinute int   `json:"requests_per_minute"`
+	Revision            int64       `json:"revision,omitempty"`
+	Status              UserStatus  `json:"status,omitempty"`
+	Preset              QuotaPreset `json:"preset,omitempty"`
+	Rolling5hMicros     *int64      `json:"rolling_5h_micros,omitempty"`
+	Rolling7dMicros     *int64      `json:"rolling_7d_micros,omitempty"`
+	Rolling30dMicros    *int64      `json:"rolling_30d_micros,omitempty"`
+	RootBudgetMicros    *int64      `json:"root_budget_micros,omitempty"`
+	DailyAPIMicros      int64       `json:"daily_api_micros"`
+	RootTurnAPIMicros   int64       `json:"root_turn_api_micros"`
+	RequestsPerMinute   int         `json:"requests_per_minute"`
+	MaxActiveRoots      *int        `json:"max_active_roots,omitempty"`
+	MaxParallelRequests *int        `json:"max_parallel_requests,omitempty"`
+	AllowAPIFallback    bool        `json:"allow_api_fallback,omitempty"`
+	AllowedModels       []string    `json:"allowed_models,omitempty"`
 }
 
 type TurnStatus string

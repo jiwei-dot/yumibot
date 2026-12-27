@@ -27,8 +27,6 @@ export function AppShell({ config, reload, logout }: Props) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [initialSection, setInitialSection] = useState<Tab>()
   const afterSheet = useRef(false)
-  const admin = config.user.role === "admin"
-  const showSettings = admin && settingsOpen
   const returnFocus = useRef<HTMLElement | null>(null)
   const sidebarToggle = useRef<HTMLButtonElement>(null)
   const [threads, setThreads] = useState<Thread[]>()
@@ -65,16 +63,15 @@ export function AppShell({ config, reload, logout }: Props) {
   }
 
   useLayoutEffect(() => {
-    if (!showSettings && returnFocus.current) {
+    if (!settingsOpen && returnFocus.current) {
       const target = returnFocus.current
       returnFocus.current = null
       if (target.isConnected && target !== document.body) target.focus()
       else sidebarToggle.current?.focus()
     }
-  }, [showSettings])
+  }, [settingsOpen])
 
   useEffect(() => {
-    if (!admin) return
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.repeat) return
       const toggle = (event.metaKey || event.ctrlKey) && event.key === ","
@@ -87,7 +84,7 @@ export function AppShell({ config, reload, logout }: Props) {
     }
     window.addEventListener("keydown", shortcut, true)
     return () => window.removeEventListener("keydown", shortcut, true)
-  }, [admin, settingsOpen, desktop, sidebar])
+  }, [settingsOpen, desktop, sidebar])
 
   function openSettings(section?: Tab, trigger?: HTMLElement) {
     setInitialSection(section)
@@ -104,8 +101,8 @@ export function AppShell({ config, reload, logout }: Props) {
 
   return (
     <>
-      {showSettings && <Suspense fallback={<p role="status" className="fixed inset-0 z-50 bg-background/60 p-6 text-muted-foreground">Loading settings…</p>}>
-        <AdminSettings initialSection={initialSection} allowSelection={config.policy.allow_model_selection}
+      {settingsOpen && <Suspense fallback={<p role="status" className="fixed inset-0 z-50 bg-background/60 p-6 text-muted-foreground">Loading settings…</p>}>
+        <AdminSettings user={config.user} initialSection={initialSection} allowSelection={config.policy.allow_model_selection}
           close={() => setSettingsOpen(false)} reload={reload} />
       </Suspense>}
       {/* Preserve drafts, uploads and the live conversation beneath the Settings dialog. */}
@@ -135,7 +132,8 @@ export function AppShell({ config, reload, logout }: Props) {
                   <Monitor /><span className="hidden sm:inline">Computer</span>
                 </Button>
               </header>
-              {threads && <ChatThread key={key} id={current} config={config} openProviders={trigger => openSettings("Providers", trigger)} onCreated={thread => {
+              {threads && <ChatThread key={key} id={current} config={config} openUsage={trigger => openSettings("Usage & limits", trigger)}
+                openProviders={trigger => openSettings("Providers", trigger)} onCreated={thread => {
                 setThreads(prev => [thread, ...(prev ?? [])])
                 setSelection(prev => prev.key === key ? { key, id: thread.id } : prev)
               }} />}
@@ -144,7 +142,7 @@ export function AppShell({ config, reload, logout }: Props) {
           {desktop && cloud && <Separator className="w-px bg-border hover:bg-brand focus-visible:bg-brand" />}
           {desktop && cloud && <Panel id="computer" minSize={330} defaultSize="45%">{computer}</Panel>}
         </Group>
-        {!desktop && !showSettings && <Sheet open={cloud} onOpenChange={setCloud}>
+        {!desktop && !settingsOpen && <Sheet open={cloud} onOpenChange={setCloud}>
           <SheetContent showCloseButton={false} aria-describedby={undefined} className="w-full sm:max-w-2xl">
             <SheetTitle className="sr-only">Cloud computer</SheetTitle>{computer}
           </SheetContent>

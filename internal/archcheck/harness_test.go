@@ -16,6 +16,7 @@ import (
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/gateway/pricing"
 	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 	"github.com/jiwei-dot/yumibot/internal/store"
 )
@@ -95,7 +96,7 @@ func gatewayHarnesses(t *testing.T) map[string]map[string]bool {
 	proxy := harnessGo(t, "gateway/proxy/proxy.go")
 	probe := harnessGo(t, "gateway/proxy/probe.go")
 	checks := map[string]map[string]bool{
-		"oauth defaults": {}, "store PutAccount": {}, "proxy route": {}, "models.go": {}, "probe.go": {},
+		"oauth defaults": {}, "store PutAccount": {}, "proxy route": {}, "models.go": {}, "probe.go": {}, "pricing.go": {},
 	}
 	for _, elem := range oauth.Elts {
 		key := elem.(*ast.KeyValueExpr).Key
@@ -129,6 +130,17 @@ func gatewayHarnesses(t *testing.T) map[string]map[string]bool {
 	}
 	collect("models.go", harnessGo(t, "gateway/proxy/models.go"))
 	collect("probe.go", probe)
+	for n := range ast.Preorder(harnessFunc(t, harnessGo(t, "gateway/pricing/pricing.go"), "Lookup")) {
+		sw, ok := n.(*ast.SwitchStmt)
+		if !ok || sw.Tag == nil || types.ExprString(sw.Tag) != "engine" {
+			continue
+		}
+		for _, stmt := range sw.Body.List {
+			for _, expr := range stmt.(*ast.CaseClause).List {
+				checks["pricing.go"][types.ExprString(expr)] = true
+			}
+		}
+	}
 	// Probe checks some providers through predicates defined in proxy.go.
 	for n := range ast.Preorder(probe) {
 		if call, ok := n.(*ast.CallExpr); ok {
@@ -271,4 +283,59 @@ func TestNoHardcodedEngineSubsets(t *testing.T) {
 		}
 	}
 	t.Fatal("TestCapabilityPolicyAndDelegation must delegate to every engine in modelcatalog.Engines()")
+}
+
+// TestSelectableModelsHavePricing ensures every selectable model across all
+// engines in harness fixtures and live provider catalogs maps to an explicit,
+// non-zero entry in internal/gateway/pricing.
+func TestSelectableModelsHavePricing(t *testing.T) {
+	// Parse selectable model fixtures directly from harness_matrix_test.go so new
+	// harness models cannot drift from the built-in pricing table.
+	matrixSrc := harnessSource(t, "internal/server/harness_matrix_test.go")
+	entryRe := regexp.MustCompile(`contract\.(Engine\w+)\s*:\s*\{modelcatalog\.ModelOption\{ID:\s*"([^"]+)"`)
+	names := engineConstants(t)
+	byConst := make(map[string]contract.EngineKind, len(names))
+	for val, constName := range names {
+		byConst[constName] = contract.EngineKind(val)
+	}
+	checkedEngines := make(map[contract.EngineKind]bool)
+	assertPriced := func(engine contract.EngineKind, modelID string) {
+		t.Helper()
+		r, known := pricing.Lookup(engine, modelID)
+		if !known {
+			t.Errorf("selectable model %s:%s is missing from internal/gateway/pricing (known=false)", engine, modelID)
+		}
+		if r.Input <= 0 || r.Output <= 0 {
+			t.Errorf("selectable model %s:%s has invalid pricing rates %+v", engine, modelID, r)
+		}
+		if res := pricing.EstimateReserve(engine, modelID, pricing.AccountMeta{Auth: contract.AuthOAuthSubscription}); res <= 0 {
+			t.Errorf("selectable model %s:%s has non-positive reserve %d", engine, modelID, res)
+		}
+		checkedEngines[engine] = true
+	}
+	for _, m := range entryRe.FindAllStringSubmatch(matrixSrc, -1) {
+		eng, ok := byConst[m[1]]
+		if !ok {
+			t.Fatalf("unknown engine constant %s in harness_matrix_test.go", m[1])
+		}
+		assertPriced(eng, m[2])
+	}
+	// Verify every live-discovered selectable model family across all engines,
+	// including cross-hosted Claude models under Antigravity.
+	for eng, models := range map[contract.EngineKind][]string{
+		contract.EngineClaude:      {"claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"},
+		contract.EngineCodex:       {"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-luna", "gpt-5.4", "gpt-5.4-mini"},
+		contract.EngineAntigravity: {"gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"},
+		contract.EngineGrok:        {"grok-4.7", "grok-4.3-reasoning", "grok-4-fast"},
+		contract.EngineDSH:         {"deepseek-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"},
+	} {
+		for _, id := range models {
+			assertPriced(eng, id)
+		}
+	}
+	for _, eng := range modelcatalog.Engines() {
+		if !checkedEngines[eng] {
+			t.Errorf("engine %s had no selectable models verified against pricing", eng)
+		}
+	}
 }

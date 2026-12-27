@@ -4,7 +4,7 @@ import { Switch } from "@/components/ui/switch"
 import { useSaveFeedback } from "@/components/settings/SaveFeedback"
 import { SettingsGroup, SettingsRow, SettingsSection } from "@/components/settings/SettingsLayout"
 import { reportError } from "@/lib/utils"
-import { useSettings } from "./useSettings"
+import { useSettings } from "@/components/settings/useSettings"
 
 export function PolicySwitches({ reload }: { reload: () => Promise<void> }) {
   const { data, setData, fallback } = useSettings(admin.policy)

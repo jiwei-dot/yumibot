@@ -1,7 +1,8 @@
 import type {
   Account, AccountTest, Attachment, AuthStatus, Bootstrap, ConnectedAccount, CreatedInvite, CreateInvite,
   Directory, Engine, Invite, NetworkSettings, ProviderCatalog,
-  OAuthComplete, OAuthStartResult, OAuthStart, Pool, Quota, RuntimeSettings, Sandbox, Thread, Turn, TurnInput, Usage, User,
+  OAuthComplete, OAuthStartResult, OAuthStart, Pool, QuotaSnapshot, RuntimeSettings, Sandbox, Thread,
+  Turn, TurnInput, TurnUsageSummary, UsageSummary, User, UserQuota, UserStatus,
 } from "./types"
 
 const encode = encodeURIComponent
@@ -58,6 +59,8 @@ export const api = {
   logout: () => request("/auth/logout", "POST"),
   me: () => request<{ user: User }>("/auth/me"),
   bootstrap: () => request<Bootstrap>("/bootstrap"),
+  myUsage: () => request<QuotaSnapshot>("/usage/me"),
+  myTurnUsage: (rootTurnId: string) => request<TurnUsageSummary>("/usage/me/turns/" + encode(rootTurnId)),
   threads: () => request<{ threads: Thread[] }>("/threads"),
   create: (title?: string) => request<{ thread: Thread }>("/threads", "POST", { title }),
   remove: (id: string) => request("/threads/" + encode(id), "DELETE"),
@@ -96,6 +99,16 @@ export function oauthCompletion(flow: OAuthStartResult, input: string): OAuthCom
   return { flow_id, code, state: flow.state }
 }
 
+interface UsageQuery {
+  user_id?: string
+  engine?: string
+  model?: string
+  from?: string
+  until?: string
+  limit?: number
+  cursor?: string
+}
+
 export const admin = {
   policy: () => request<Settings>("/admin/policy"),
   savePolicy: ({ policy }: Settings) => request("/admin/policy", "PUT", { policy }),
@@ -111,10 +124,12 @@ export const admin = {
   createInvite: (data: CreateInvite) => request<CreatedInvite>("/admin/invites", "POST", data),
   revokeInvite: (id: string) => request("/admin/invites/" + encode(id), "DELETE"),
   users: () => request<{ users: User[] }>("/admin/users"),
-  quota: (id: string, data: Quota) => request("/admin/quotas/" + encode(id), "PUT", data),
+  setUserStatus: (userId: string, status: UserStatus) =>
+    request<{ user: User }>(`/admin/users/${encode(userId)}/status`, "PUT", { status }),
+  quota: (id: string, data: UserQuota) => request<{ quota: UserQuota } | undefined>("/admin/quotas/" + encode(id), "PUT", data),
   resetQuota: (id: string) => request("/admin/quotas/" + encode(id), "DELETE"),
-  defaultQuota: () => request<Quota>("/admin/quotas/default"),
-  saveDefaultQuota: (data: Quota) => request("/admin/quotas/default", "PUT", data),
+  defaultQuota: () => request<UserQuota>("/admin/quotas/default"),
+  saveDefaultQuota: (data: UserQuota) => request("/admin/quotas/default", "PUT", data),
   network: () => request<NetworkSettings>("/admin/network"),
   saveNetwork: ({ outbound_proxy, allowed_hosts }: Omit<NetworkSettings, "default_hosts">) =>
     request("/admin/network", "PUT", { outbound_proxy, allowed_hosts }),
@@ -128,7 +143,13 @@ export const admin = {
     throw new Error("Authorization failed. Start a new sign-in.")
   },
   testAccount: (id: string) => request<AccountTest>(`/admin/accounts/${encode(id)}/test`, "POST"),
-  usage: () => request<{ usage: Usage }>("/admin/usage").then(result => result.usage),
+  usage: (params: UsageQuery = {}) => {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(params)) {
+      if (value != null && value !== "") query.set(key, String(value))
+    }
+    return request<{ usage: UsageSummary }>("/admin/usage" + (query.size ? "?" + query : "")).then(r => r.usage)
+  },
   pools: () => request<{ pools: Pool[] }>("/admin/pools").then(result => result.pools),
   accounts: () => request<{ accounts: Account[] }>("/admin/accounts").then(result => result.accounts),
   savePool: (data: Pool, edit: boolean) => request("/admin/pools", edit ? "PUT" : "POST", data),

@@ -22,7 +22,11 @@ type TurnStore interface {
 }
 
 type Config struct {
-	Store                   TurnStore
+	Store     TurnStore
+	UserQuota func(context.Context, string) (contract.UserQuota, error)
+	UserRole  func(context.Context, string) (string, error)
+	// PrepareLease refreshes C1 and returns the policy to bind after provisioning.
+	PrepareLease            func(context.Context, string) (contract.UserQuota, error)
 	Gateway                 contract.GatewayControlClient
 	Policy                  func() contract.ProductPolicy
 	AllowedModels           []string // Optional operator restrictions for server catalog composition.
@@ -44,9 +48,17 @@ type Config struct {
 	Emit func(userID, threadID string, update contract.ProjectedResponse)
 }
 
+// A slot covers provisioning and lease issuance before the runner is live.
+type rootSlot struct {
+	interrupt context.CancelFunc
+	released  chan struct{}
+}
+
 type Orchestrator struct {
-	cfg   Config
-	tasks sync.Map // turn ID -> *task, including completed children until root exit
+	cfg     Config
+	rootsMu sync.Mutex
+	roots   map[string]map[string]rootSlot // user -> root
+	tasks   sync.Map                       // turn ID -> *task, including completed children until root exit
 }
 
 func NewOrchestrator(cfg Config) *Orchestrator {
@@ -62,7 +74,7 @@ func NewOrchestrator(cfg Config) *Orchestrator {
 	if cfg.MaxTreeChildren <= 0 {
 		cfg.MaxTreeChildren = 16
 	}
-	return &Orchestrator{cfg: cfg}
+	return &Orchestrator{cfg: cfg, roots: make(map[string]map[string]rootSlot)}
 }
 
 // RootRequest identity is supplied by the authenticated control plane.
@@ -78,10 +90,62 @@ type turnPrompt struct {
 }
 
 var (
-	ErrForbidden      = errors.New("turn access denied")
-	ErrChildLimit     = errors.New("subagent limit reached")
-	ErrInvalidRequest = errors.New("invalid turn request")
+	ErrConcurrencyExceeded = policy.ErrConcurrencyExceeded
+	ErrUserDisabled        = policy.ErrUserDisabled
+	ErrForbidden           = errors.New("turn access denied")
+	ErrChildLimit          = errors.New("subagent limit reached")
+	ErrInvalidRequest      = errors.New("invalid turn request")
 )
+
+type DenialError struct{ Denial *contract.TurnDenial }
+
+func (*DenialError) Error() string                      { return "gateway denied turn" }
+func (e *DenialError) TurnDenial() *contract.TurnDenial { return e.Denial }
+
+func (o *Orchestrator) ActiveRootCount(userID string) int {
+	o.rootsMu.Lock()
+	defer o.rootsMu.Unlock()
+	return len(o.roots[userID])
+}
+
+func (o *Orchestrator) reserveRoot(userID, id string, limit *int, cancel context.CancelFunc) (func(), error) {
+	o.rootsMu.Lock()
+	defer o.rootsMu.Unlock()
+	roots := o.roots[userID]
+	if limit != nil && *limit >= 0 && len(roots) >= *limit {
+		return nil, ErrConcurrencyExceeded
+	}
+	if roots == nil {
+		roots = make(map[string]rootSlot)
+		o.roots[userID] = roots
+	}
+	slot := rootSlot{interrupt: cancel, released: make(chan struct{})}
+	roots[id] = slot
+	return func() {
+		o.rootsMu.Lock()
+		defer o.rootsMu.Unlock()
+		delete(roots, id)
+		close(slot.released)
+		if len(roots) == 0 {
+			delete(o.roots, userID)
+		}
+	}, nil
+}
+
+func (o *Orchestrator) quota(ctx context.Context, userID string, lease bool) (contract.UserQuota, error) {
+	lookup := o.cfg.UserQuota
+	if lease && o.cfg.PrepareLease != nil {
+		lookup = o.cfg.PrepareLease
+	}
+	if lookup == nil {
+		return contract.UserQuota{}, nil
+	}
+	q, err := lookup(ctx, userID)
+	if err == nil && q.Status == contract.UserDisabled {
+		return q, ErrUserDisabled
+	}
+	return q, err
+}
 
 // Admission holds gate for the entire launch. The separate mutex protects
 // reservations across siblings without serializing remote service calls.
@@ -151,21 +215,44 @@ func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (cont
 	if req.UserID == "" || req.SandboxID == "" || req.ThreadID == "" || strings.TrimSpace(req.Prompt) == "" {
 		return contract.Turn{}, ErrInvalidRequest
 	}
+	q, err := o.quota(ctx, req.UserID, false)
+	if err != nil {
+		return contract.Turn{}, err
+	}
 	mode, err := o.validateSelection(ctx, o.cfg.Policy(), req.Model, req.Effort)
 	if err != nil {
 		return contract.Turn{}, err
 	}
+	id := uuid.NewString()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	free, err := o.reserveRoot(req.UserID, id, q.MaxActiveRoots, cancel)
+	if err != nil {
+		return contract.Turn{}, err
+	}
+	// On successful acquisition the task owns both releases, including on
+	// launch failure. Before handoff only the admission slot needs cleanup.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			free()
+		}
+	}()
 	runner, release, err := o.cfg.Acquire(ctx, req.UserID, req.SandboxID)
 	if err != nil {
 		return contract.Turn{}, err
 	}
-	id := uuid.NewString()
+	handedOff = true
 	t := &task{
 		turn: contract.Turn{
 			ID: id, RootTurnID: id, UserID: req.UserID, SandboxID: req.SandboxID,
 			ThreadID: req.ThreadID, RequestedMode: mode, Effort: req.Effort,
 		},
-		runner: runner, release: release, tree: &taskTree{},
+		runner: runner, tree: &taskTree{},
+		release: func() {
+			free()
+			release()
+		},
 	}
 	if req.EnginePrompt == "" {
 		req.EnginePrompt = req.Prompt
@@ -200,7 +287,9 @@ func (o *Orchestrator) start(ctx context.Context, t *task, prompt turnPrompt) er
 	t.tree.gate.RUnlock()
 	if err != nil {
 		if t.done != nil {
-			o.finish(t, contract.TurnFailed, "", err)
+			if denial := o.finish(t, contract.TurnFailed, "", err); denial != nil {
+				err = denial
+			}
 			if t.parent != nil {
 				t.parent.children.Delete(t.turn.ID)
 				o.forget(t)
@@ -245,6 +334,17 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 			return nil, err
 		}
 	}
+	q, err := o.quota(ctx, turn.UserID, true)
+	if err != nil {
+		return nil, err
+	}
+	role := "user"
+	if o.cfg.UserRole != nil {
+		role, err = o.cfg.UserRole(ctx, turn.UserID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err = o.cfg.Store.CreateTurn(ctx, turn, prompt.display); err != nil {
 		return nil, err
 	}
@@ -262,6 +362,7 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	lease, err := o.cfg.Gateway.IssueLease(ctx, contract.LeaseRequest{
 		UserID: turn.UserID, SandboxID: turn.SandboxID, ThreadID: turn.ThreadID,
 		TurnID: turn.ID, RootTurnID: turn.RootTurnID, ParentTurnID: turn.ParentTurnID,
+		UserRole: role, Engine: turn.Engine, Model: turn.Model, Effort: turn.Effort, PolicyRevision: q.Revision,
 		Scopes: scopes, TTLSeconds: o.cfg.LeaseTTLSeconds,
 	})
 	if err != nil {
@@ -291,6 +392,9 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	stop := context.AfterFunc(t.ctx, cancelStart)
 	defer stop()
 	o.tasks.Store(turn.ID, t)
+	if err := startCtx.Err(); err != nil {
+		return nil, err
+	}
 	handle, err := t.runner.StartRun(startCtx, spec)
 	if err != nil {
 		return nil, err
@@ -445,7 +549,27 @@ func (o *Orchestrator) stop(t *task, status contract.TurnStatus) {
 	})
 }
 
-func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string, cause error) {
+func (o *Orchestrator) failureEvent(ctx context.Context, turnID string) (contract.TurnEvent, *DenialError) {
+	fallback := contract.TurnEvent{Kind: contract.EventError, Text: "Task failed."}
+	ext, ok := o.cfg.Gateway.(contract.GatewayQuotaExt)
+	if !ok {
+		return fallback, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	d, err := ext.QueryTurnDenial(ctx, turnID)
+	if err != nil {
+		return fallback, nil
+	}
+	event, ok := policy.DenialEvent(d)
+	if !ok {
+		return fallback, nil
+	}
+	return event, &DenialError{Denial: d}
+}
+
+func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string, cause error) *DenialError {
+	var denial *DenialError
 	o.stop(t, status)
 	// Stop admitting children before clearing the token used to scrub them.
 	t.tree.mu.Lock()
@@ -459,7 +583,12 @@ func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string
 		if t.err != nil {
 			t.result.Status = contract.TurnFailed
 			t.result.Error = "Task failed."
-			t.err = errors.Join(t.err, o.record(ctx, t, contract.TurnEvent{Kind: contract.EventError, Text: t.result.Error}))
+			var event contract.TurnEvent
+			event, denial = o.failureEvent(ctx, t.turn.ID)
+			if denial != nil {
+				t.err = errors.Join(denial, t.err)
+			}
+			t.err = errors.Join(t.err, o.record(ctx, t, event))
 		} else {
 			t.result.Answer = answer
 		}
@@ -474,6 +603,7 @@ func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string
 		defer t.tree.mu.Unlock()
 	}
 	close(t.done)
+	return denial
 }
 
 func (o *Orchestrator) forget(t *task) {
@@ -484,13 +614,36 @@ func (o *Orchestrator) forget(t *task) {
 // Shutdown cancels active trees in parallel after admission has stopped. Wait
 // for terminal events and lease revocation before the caller closes the store.
 func (o *Orchestrator) Shutdown(ctx context.Context) error {
+	return o.cancelRoots(ctx, "")
+}
+
+func (o *Orchestrator) CancelUserTurns(ctx context.Context, userID string) error {
+	if userID == "" {
+		return ErrInvalidRequest
+	}
+	return o.cancelRoots(ctx, userID)
+}
+
+func (o *Orchestrator) cancelRoots(ctx context.Context, userID string) error {
 	var roots []*task
-	o.tasks.Range(func(_, v any) bool {
-		if t := v.(*task); t.parent == nil {
-			roots = append(roots, t)
+	var pending []<-chan struct{}
+	o.rootsMu.Lock()
+	for user, slots := range o.roots {
+		if userID != "" && user != userID {
+			continue
 		}
-		return true
-	})
+		for id, slot := range slots {
+			// Interrupt any in-flight launch first. launch checks its context
+			// after publishing to tasks, so this cannot miss a new runner.
+			slot.interrupt()
+			if v, ok := o.tasks.Load(id); ok {
+				roots = append(roots, v.(*task))
+			} else {
+				pending = append(pending, slot.released)
+			}
+		}
+	}
+	o.rootsMu.Unlock()
 	results := make(chan error, len(roots))
 	for _, root := range roots {
 		go func() { results <- o.cancel(root) }()
@@ -500,6 +653,13 @@ func (o *Orchestrator) Shutdown(ctx context.Context) error {
 		select {
 		case e := <-results:
 			err = errors.Join(err, e)
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	for _, released := range pending {
+		select {
+		case <-released:
 		case <-ctx.Done():
 			return errors.Join(err, ctx.Err())
 		}

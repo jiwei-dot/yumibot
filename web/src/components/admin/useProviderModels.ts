@@ -2,7 +2,7 @@ import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
 import { admin, RequestError } from "@/api/client"
 import type { Engine, ModelOption, ProviderCatalog } from "@/api/types"
 import { reportError } from "@/lib/utils"
-import { useSettings } from "./useSettings"
+import { useSettings } from "@/components/settings/useSettings"
 
 type Edit = (models: ModelOption[]) => ModelOption[]
 type Pending = { edit: Edit; resolve: (saved: boolean) => void }

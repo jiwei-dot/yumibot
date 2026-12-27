@@ -11,11 +11,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 )
+
+type rpcStatus int
+
+func (s rpcStatus) Error() string { return fmt.Sprintf("internal RPC returned HTTP %d", int(s)) }
 
 type internalClient struct {
 	base, token string
@@ -71,7 +76,7 @@ func (c internalClient) request(ctx context.Context, method, path string, in any
 	if resp.StatusCode/100 != 2 {
 		resp.Body.Close()
 		// The remote response may echo credentials.
-		return nil, fmt.Errorf("internal RPC returned HTTP %d", resp.StatusCode)
+		return nil, rpcStatus(resp.StatusCode)
 	}
 	return resp.Body, nil
 }
@@ -93,6 +98,7 @@ func (c internalClient) call(ctx context.Context, method, path string, in, out a
 
 type GatewayClient struct{ internalClient }
 
+var _ contract.GatewayQuotaExt = (*GatewayClient)(nil)
 var _ contract.GatewayControlClient = (*GatewayClient)(nil)
 
 // NewGatewayClient accepts a loopback URL or unix:///absolute/socket/path.
@@ -119,6 +125,53 @@ func (c *GatewayClient) SyncUserQuota(ctx context.Context, userID string, quota 
 }
 
 func (c *GatewayClient) QueryUsage(ctx context.Context, filter contract.UsageFilter) (out contract.UsageSummary, err error) {
-	err = c.call(ctx, http.MethodPost, "/control/usage/query", filter, &out)
+	v := url.Values{}
+	for key, value := range map[string]string{
+		"user_id": filter.UserID, "root_turn_id": filter.RootTurnID, "turn_id": filter.TurnID,
+		"engine": string(filter.Engine), "model": filter.Model, "cursor": filter.Cursor,
+	} {
+		if value != "" {
+			v.Set(key, value)
+		}
+	}
+	if filter.Limit != 0 {
+		v.Set("limit", strconv.Itoa(filter.Limit))
+	}
+	if !filter.From.IsZero() {
+		v.Set("from", filter.From.Format(time.RFC3339Nano))
+	}
+	if !filter.Until.IsZero() {
+		v.Set("until", filter.Until.Format(time.RFC3339Nano))
+	}
+	err = c.call(ctx, http.MethodGet, "/control/usage?"+v.Encode(), nil, &out)
+	// During rolling upgrades the old endpoint can serve only the original
+	// filters. Never broaden a filtered or paginated query on fallback.
+	if (errors.Is(err, rpcStatus(http.StatusNotFound)) || errors.Is(err, rpcStatus(http.StatusMethodNotAllowed))) &&
+		filter.Engine == "" && filter.Model == "" && filter.Limit == 0 && filter.Cursor == "" {
+		err = c.call(ctx, http.MethodPost, "/control/usage/query", filter, &out)
+	}
 	return
+}
+
+func (c *GatewayClient) RevokeUser(ctx context.Context, userID string) error {
+	return c.call(ctx, http.MethodPost, "/control/users/"+url.PathEscape(userID)+"/revoke", nil, nil)
+}
+
+func (c *GatewayClient) QueryQuotaSnapshot(ctx context.Context, userID string) (out contract.QuotaSnapshot, err error) {
+	err = c.call(ctx, http.MethodGet, "/control/quotas/"+url.PathEscape(userID)+"/snapshot", nil, &out)
+	return
+}
+
+func (c *GatewayClient) QueryTurnUsage(ctx context.Context, userID, rootTurnID string) (out contract.TurnUsageSummary, err error) {
+	err = c.call(ctx, http.MethodGet, "/control/usage/turns/"+url.PathEscape(rootTurnID)+"?user_id="+url.QueryEscape(userID), nil, &out)
+	return
+}
+
+func (c *GatewayClient) QueryTurnDenial(ctx context.Context, turnID string) (*contract.TurnDenial, error) {
+	var out *contract.TurnDenial
+	err := c.call(ctx, http.MethodGet, "/control/turns/"+url.PathEscape(turnID)+"/denial", nil, &out)
+	if errors.Is(err, rpcStatus(http.StatusNotFound)) || errors.Is(err, io.EOF) {
+		return nil, nil
+	}
+	return out, err
 }

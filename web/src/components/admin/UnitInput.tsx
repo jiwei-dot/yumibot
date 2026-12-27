@@ -10,7 +10,7 @@ export function UnitInput({ unit, currency, ...props }: Props) {
       "text-xs whitespace-nowrap text-muted-foreground shadow-xs/5 focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/40",
       unit ? "w-48" : "w-full")}>
       {currency && <span>$</span>}
-      <Input {...props} type="number" required aria-description={[currency && "USD", unit].filter(Boolean).join(" ")}
+      <Input required {...props} type="number" aria-description={[currency && "USD", unit].filter(Boolean).join(" ")}
         className="h-full min-w-0 flex-1 [appearance:textfield] rounded-none border-0 bg-transparent p-0 text-right text-foreground tabular-nums shadow-none focus-visible:ring-0 sm:h-full dark:bg-transparent [&::-webkit-inner-spin-button]:appearance-none" />
       {unit && <span className="min-w-14">{unit}</span>}
     </div>

@@ -273,7 +273,7 @@ test("mounted settings", async t => {
     const close = t.mock.fn()
     const reload = t.mock.fn(async () => {})
     t.after(async () => { await act(async () => app.unmount()) })
-    await act(async () => app.render(createElement(ThemeProvider, null, createElement(AdminSettings, { close, reload, allowSelection: false }))))
+    await act(async () => app.render(createElement(ThemeProvider, null, createElement(AdminSettings, { user: { id: "me", role: "admin" }, close, reload, allowSelection: false }))))
     return { sent, close, reload }
   }
 
@@ -563,7 +563,7 @@ test("mounted settings", async t => {
     await press(byName("Users & quotas"))
     const row = name => [...document.querySelectorAll("button")].find(b => b.textContent.startsWith(name))
     assert.match(row("Ann").textContent, /Uses default limits/)
-    assert.match(row("Ben").textContent, /\$0 \/ day · \$0 \/ task · 0 req \/ min/)
+    assert.match(row("Ben").textContent, /RPM Blocked/)
     assert.match(row("Cal").textContent, /Default or zero limits/)
     assert.equal(action("Apply changes"), undefined)
     await press(row("Cal"))
@@ -583,7 +583,7 @@ test("mounted settings", async t => {
     assert.match(row("Ben").textContent, /Uses default limits/)
     await input(document.querySelectorAll("input[name=daily]")[1], "7")
     await press(action("Apply personal limits"))
-    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/quotas/a", { ...quota, daily_api_micros: 7e6 }])
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/quotas/a", { ...quota, preset: "custom", daily_api_micros: 7e6 }])
     assert.equal(action("Apply personal limits"), undefined)
   })
 
@@ -605,11 +605,12 @@ test("mounted settings", async t => {
     const totals = { cost_micros: 15e6, input_tokens: 2, output_tokens: 3 }
     const attempts = Array.from({ length: 51 }, (_, id) => ({ id, engine: "claude", status: "ok", ...totals }))
     const next = Promise.withResolvers()
-    await shell(t, { usage: { ...totals, attempts } }, next.promise, Response.json({}, { status: 503 }))
+    await shell(t, { usage: { ...totals, attempts: attempts.slice(0, 50), next_cursor: "next" } },
+      { usage: { ...totals, attempts: attempts.slice(50) } }, next.promise, Response.json({}, { status: 503 }))
     await press(byName("Usage"))
     assert.equal(document.querySelectorAll("tbody tr").length, 50)
     assert.match(find("tbody").textContent, /Claude Code/)
-    await press(action("Show 50 more"))
+    await press(action("Load more"))
     assert.equal(document.querySelectorAll("tbody tr").length, 51)
     await press(byName("Refresh usage"))
     assert.match(find('[data-slot="settings-page"]').textContent, /\$15/)
@@ -882,7 +883,7 @@ test("mounted settings", async t => {
     assert.equal(byName("Message").value, "unfinished message")
   })
 
-  await t.test("non-admins retain the theme toggle without access to Settings", async t => {
+  await t.test("members can open personal settings by keyboard and sidebar, with restricted search", async t => {
     const { AppShell } = await server.ssrLoadModule("/src/components/layout/AppShell.tsx")
     mockRequests(t, [{ threads: [] }])
     const app = createRoot(container)
@@ -890,12 +891,24 @@ test("mounted settings", async t => {
     t.after(async () => { await act(async () => app.unmount()) })
     await act(async () => app.render(createElement(ThemeProvider, null, createElement(AppShell, { config }))))
     await key(byName("Message"), ",", { metaKey: true })
-    assert.equal(byName("Close settings"), null)
+    assert.ok(byName("Usage & limits"))
+    assert.ok(byName("General"))
+    for (const label of ["Providers", "Users & quotas", "Usage", "Network", "Access", "Runtime"]) {
+      assert.equal(byName(label), null)
+    }
+    await input(byName("Search settings"), "proxy")
+    assert.match(document.body.textContent, /No settings found/)
+    await press(byName("Close settings"))
     await press(byName("Toggle sidebar"))
-    assert.equal(find('button[aria-label="Settings"]'), null)
+    assert.ok(find('button[aria-label="Settings"]'))
     const before = localStorage.getItem("yumibot.theme")
     await press(find('button[aria-label^="Theme:"]'))
     assert.notEqual(localStorage.getItem("yumibot.theme"), before)
+    await press(find('button[aria-label="Settings"]'))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.ok(byName("Usage & limits"))
+    assert.equal(byName("Providers"), null)
+    assert.ok(fetch.mock.calls.every(call => !call.arguments[0].startsWith("/api/admin")))
   })
 })
 

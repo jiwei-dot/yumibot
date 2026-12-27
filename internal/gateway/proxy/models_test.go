@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -195,13 +197,28 @@ func TestModelCacheControl(t *testing.T) {
 		}
 	}
 	check("", "", 0)
+	if cached := s.models.snapshot([]contract.EngineKind{contract.EngineGrok}); len(cached) != 1 || len(cached[contract.EngineGrok]) != 0 {
+		t.Fatalf("successful empty discovery missing from snapshot: %v", cached)
+	}
 	const account = `{"id":"g","engine_family":"grok","auth_kind":"api_key","pool_id":"p","base_url":"https://up.example","metadata":{"reserve_micros":1},"credential":{"api_key":"key"}}`
 	if w := send(h, "POST", "/control/accounts", "admin", account); w.Code != 204 {
 		t.Fatal(w.Code)
 	}
 	check("", "", 1)
 	status, body = 200, `{"models":[{"id":"grok-one"}]}`
-	check("", "grok-one", 2)
+	check("", "", 1)
+	if wait := time.Until(s.models.entries[contract.EngineGrok].retryAfter); wait <= 29*time.Second || wait > 30*time.Second {
+		t.Fatalf("failure cooldown = %v", wait)
+	}
+	req := httptest.NewRequest("GET", "/control/availability", nil)
+	req.Header.Set("Authorization", "Bearer admin")
+	req.Header.Set("X-Include-Cached-Models", "1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"cached_models":{"grok":[]}`) {
+		t.Fatalf("missing empty snapshot during cooldown: %d %s", w.Code, w.Body)
+	}
+	check("?refresh=1", "grok-one", 2)
 	body = `{"models":[{"id":"grok-two"}]}`
 	check("", "grok-one", 2)
 	check("?refresh=1", "grok-two", 3)
@@ -216,6 +233,10 @@ func TestModelCacheControl(t *testing.T) {
 	}
 	check("", "", 8)
 	status, body = 200, `{"models":[{"id":"grok-three"}]}`
+	s.models.entries[contract.EngineGrok].retryAfter = time.Now().Add(-time.Second)
+	if cached := s.models.snapshot([]contract.EngineKind{contract.EngineGrok}); len(cached) != 0 {
+		t.Fatalf("cold engine still in cooldown: %v", cached)
+	}
 	check("", "grok-three", 9)
 	if w := send(h, "DELETE", "/control/accounts/g", "admin", ""); w.Code != 204 {
 		t.Fatal(w.Code)
@@ -223,42 +244,171 @@ func TestModelCacheControl(t *testing.T) {
 	check("", "", 9)
 }
 
-func TestModelCacheExpiryAndConcurrentInvalidation(t *testing.T) {
+func TestModelCacheStaleWhileRevalidate(t *testing.T) {
+	for _, test := range []string{"get", "snapshot", "invalidate", "failure"} {
+		t.Run(test, func(t *testing.T) {
+			s, _ := testServer(t)
+			t.Cleanup(s.Close)
+			const engine = contract.EngineGrok
+			add(t, s, "x", engine, contract.AuthAPIKey, 1)
+			var calls atomic.Int32
+			started, release := make(chan struct{}), make(chan struct{})
+			s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				n := calls.Add(1)
+				if n == 2 {
+					close(started)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					if test == "failure" {
+						return response(503, ""), nil
+					}
+				}
+				return response(200, fmt.Sprintf(`{"data":[{"id":"grok-%d"}]}`, n)), nil
+			})
+			c := s.models
+			get := func() []modelcatalog.ModelOption { return c.get(t.Context(), engine, false) }
+			snapshot := func() []modelcatalog.ModelOption {
+				return c.snapshot([]contract.EngineKind{engine})[engine]
+			}
+			check := func(got []modelcatalog.ModelOption, want string) {
+				t.Helper()
+				if len(got) != 1 || got[0].ID != want {
+					t.Fatalf("models = %v, want %s", got, want)
+				}
+			}
+			check(get(), "grok-1")
+			if warm := c.snapshot([]contract.EngineKind{engine, contract.EngineClaude}); len(warm) != 1 || warm[engine][0].ID != "grok-1" {
+				t.Fatal(warm)
+			}
+			e := c.entries[engine]
+			if ttl := time.Until(e.expires); ttl > 15*time.Minute || ttl < 14*time.Minute {
+				t.Fatal(ttl)
+			}
+			e.expires = time.Now().Add(-time.Second)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			start := time.Now()
+			var got []modelcatalog.ModelOption
+			if test == "snapshot" {
+				got = snapshot()
+			} else {
+				got = c.get(ctx, engine, false)
+			}
+			if elapsed := time.Since(start); elapsed >= 50*time.Millisecond {
+				t.Fatalf("stale read blocked for %v", elapsed)
+			}
+			cancel()
+			check(got, "grok-1")
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("refresh did not start")
+			}
+			c.mu.Lock()
+			done := e.loading
+			c.mu.Unlock()
+			results := make(chan []modelcatalog.ModelOption, 16)
+			for range cap(results) / 2 {
+				go func() { results <- get() }()
+				go func() { results <- snapshot() }()
+			}
+			for range cap(results) {
+				check(<-results, "grok-1")
+			}
+			if calls.Load() != 2 || done == nil {
+				t.Fatalf("expected one active refresh, total calls = %d", calls.Load())
+			}
+			if test == "invalidate" {
+				c.invalidate()
+				check(get(), "grok-3")
+			}
+			close(release)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("refresh did not finish")
+			}
+			switch test {
+			case "invalidate":
+				check(get(), "grok-3")
+				check(snapshot(), "grok-3")
+			case "failure":
+				check(snapshot(), "grok-1")
+				check(get(), "grok-1")
+				c.mu.Lock()
+				cooling := e.loading == nil && time.Now().Before(e.retryAfter)
+				c.mu.Unlock()
+				if !cooling {
+					t.Fatal("failed refresh did not enter cooldown")
+				}
+				check(c.get(t.Context(), engine, true), "grok-3")
+			default:
+				check(get(), "grok-2")
+				check(snapshot(), "grok-2")
+			}
+		})
+	}
+}
+
+func TestWarmModels(t *testing.T) {
 	s, _ := testServer(t)
+	t.Cleanup(s.Close)
 	add(t, s, "x", contract.EngineGrok, contract.AuthAPIKey, 1)
-	var calls atomic.Int32
-	started, release := make(chan struct{}), make(chan struct{})
-	s.client.Transport = transport(func(*http.Request) (*http.Response, error) {
-		n := calls.Add(1)
-		if n == 2 {
-			close(started)
-			<-release
+	add(t, s, "open", contract.EngineCodex, contract.AuthAPIKey, 1)
+	started := make(chan struct{}, 2)
+	release, canceled := make(chan struct{}), make(chan struct{})
+	s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		started <- struct{}{}
+		if r.Header.Get("Authorization") == "Bearer key-x" {
+			select {
+			case <-release:
+				return response(200, `{"data":[{"id":"grok-warm"}]}`), nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
 		}
-		return response(200, fmt.Sprintf(`{"data":[{"id":"grok-%d"}]}`, n)), nil
+		<-r.Context().Done()
+		close(canceled)
+		return nil, r.Context().Err()
 	})
-	c := modelCache{server: s}
-	get := func() []modelcatalog.ModelOption { return c.get(t.Context(), contract.EngineGrok, false) }
-	if got := get(); len(got) != 1 || got[0].ID != "grok-1" {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.WarmModels(ctx)
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("available engines did not warm concurrently")
+		}
+	}
+	c := s.models
+	c.mu.Lock()
+	count := len(c.entries)
+	done := c.entries[contract.EngineGrok].loading
+	c.mu.Unlock()
+	if count != 2 {
+		t.Fatalf("warmed %d engines, want 2", count)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("warmup did not complete")
+	}
+	if got := c.snapshot([]contract.EngineKind{contract.EngineGrok})[contract.EngineGrok]; len(got) != 1 || got[0].ID != "grok-warm" {
 		t.Fatal(got)
 	}
-	if warm := c.snapshot([]contract.EngineKind{contract.EngineGrok, contract.EngineClaude}); len(warm) != 1 || warm[contract.EngineGrok][0].ID != "grok-1" {
-		t.Fatal(warm)
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not cancel discovery")
 	}
-	e := c.entries[contract.EngineGrok]
-	if ttl := time.Until(e.expires); ttl > 5*time.Minute || ttl < 4*time.Minute {
-		t.Fatal(ttl)
-	}
-	e.expires = time.Now().Add(-time.Second)
-	if warm := c.snapshot([]contract.EngineKind{contract.EngineGrok}); len(warm) != 0 {
-		t.Fatal(warm)
-	}
-	done := make(chan []modelcatalog.ModelOption, 1)
-	go func() { done <- get() }()
-	<-started
-	c.invalidate()
-	got := get()
-	close(release)
-	if old := <-done; len(old) != 0 || len(got) != 1 || got[0].ID != "grok-3" || get()[0].ID != "grok-3" || calls.Load() != 3 {
-		t.Fatal(old, got, calls.Load())
+	s.Close()
+	if c.entries[contract.EngineCodex].loading != nil {
+		t.Fatal("Close returned before discovery finished")
 	}
 }

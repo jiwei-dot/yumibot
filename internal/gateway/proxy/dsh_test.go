@@ -113,8 +113,8 @@ func TestDSHInferenceAndFailover(t *testing.T) {
 				t.Fatal("bad failover", calls, w.Code, w.Body.String())
 			}
 			u, err := s.db.QueryUsage(contract.UsageFilter{})
-			if err != nil || len(u.Attempts) != 2 || u.Attempts[0].Status != tc.status || u.Attempts[1].Status != "succeeded" ||
-				u.Attempts[0].RequestID != u.Attempts[1].RequestID || u.CostMicros != 18 || u.InputTokens != 10 || u.OutputTokens != 4 {
+			if err != nil || len(u.Attempts) != 2 || u.Attempts[0].Status != "succeeded" || u.Attempts[1].Status != tc.status ||
+				u.Attempts[0].RequestID != u.Attempts[1].RequestID || u.CostMicros != 14 || u.InputTokens != 2 || u.CachedInputTokens != 5 || u.CacheCreationTokens != 3 || u.OutputTokens != 4 {
 				t.Fatal(u, err)
 			}
 			a, err := s.db.Account("private-grant")
@@ -274,7 +274,7 @@ data: {"type":"message_delta","usage":{"input_tokens":0,"cache_creation_input_to
 		status, ending string
 		cost           int64
 	}{
-		{"succeeded", stop, 31},
+		{"succeeded", stop, 25},
 		{"interrupted", "", 100},
 		{"failed", "event: error\ndata: {\"error\":{\"type\":\"overloaded_error\"}}\n\n" + stop, 100},
 		{"failed", "data: {\"type\":\"error\"}\n\n", 100},
@@ -299,7 +299,7 @@ data: {"type":"message_delta","usage":{"input_tokens":0,"cache_creation_input_to
 			w := send(s, "POST", dshPath, lease, `{"stream":true}`)
 			u, err := s.db.QueryUsage(contract.UsageFilter{})
 			if err != nil || calls != 1 || !w.Flushed || w.Body.String() != events+tc.ending ||
-				len(u.Attempts) != 1 || u.Attempts[0].Status != tc.status || u.InputTokens != 15 || u.OutputTokens != 8 || u.CostMicros != tc.cost {
+				len(u.Attempts) != 1 || u.Attempts[0].Status != tc.status || u.InputTokens != 5 || u.CachedInputTokens != 7 || u.CacheCreationTokens != 3 || u.OutputTokens != 8 || u.CostMicros != tc.cost {
 				t.Fatal(calls, u, err)
 			}
 			if grant {

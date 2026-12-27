@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,10 +57,108 @@ func (s *Server) users(w http.ResponseWriter, r *http.Request, _ store.User) err
 
 func decodeQuota(w http.ResponseWriter, r *http.Request) (contract.UserQuota, error) {
 	var q *contract.UserQuota
-	if err := decode(w, r, &q); err != nil || q == nil || q.DailyAPIMicros < 0 || q.RootTurnAPIMicros < 0 || q.RequestsPerMinute < 0 {
+	if err := decode(w, r, &q); err != nil || q == nil || contract.ValidateQuota(*q) != nil {
 		return contract.UserQuota{}, control.ErrInvalidRequest
 	}
 	return *q, nil
+}
+
+// Serialize pre-lease refreshes against admin writes. A stale registration
+// or launch must never overwrite a suspension or a newer policy in C1.
+func (s *Server) syncQuota(ctx context.Context, id string) (contract.UserQuota, error) {
+	s.quotaMu.RLock()
+	defer s.quotaMu.RUnlock()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	q, err := s.db.EffectiveQuota(ctx, id)
+	if err != nil {
+		return q, err
+	}
+	if q.Status == contract.UserDisabled {
+		return q, control.ErrUserDisabled
+	}
+	if err = s.gateway.SyncUserQuota(ctx, id, q); err != nil {
+		return q, errGateway
+	}
+	return q, nil
+}
+
+func (s *Server) setUserStatus(w http.ResponseWriter, r *http.Request, admin store.User) error {
+	id := r.PathValue("id")
+	var in struct {
+		Status contract.UserStatus `json:"status"`
+	}
+	if decode(w, r, &in) != nil || (in.Status != contract.UserActive && in.Status != contract.UserDisabled) || (id == admin.ID && in.Status == contract.UserDisabled) {
+		return control.ErrInvalidRequest
+	}
+
+	s.quotaMu.Lock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+	defer cancel()
+	if err := s.db.SetUserStatus(ctx, id, in.Status); err != nil {
+		s.quotaMu.Unlock()
+		return err
+	}
+	// Keep the local suspension in force even when C1 is unreachable. Start
+	// cleanup immediately and wait outside the lock used by child admission.
+	var cleanup chan error
+	var err error
+	if in.Status == contract.UserDisabled {
+		err = s.db.DeleteUserSessions(ctx, id)
+		s.live.closeUser(id)
+		cleanup = make(chan error, 2)
+		go func() { cleanup <- s.turns.CancelUserTurns(ctx, id) }()
+		go func() {
+			if ext, ok := s.gateway.(contract.GatewayQuotaExt); ok && ext.RevokeUser(ctx, id) != nil {
+				cleanup <- errGateway
+				return
+			}
+			cleanup <- nil
+		}()
+	}
+	q, syncErr := s.db.EffectiveQuota(ctx, id)
+	if syncErr == nil && s.gateway.SyncUserQuota(ctx, id, q) != nil {
+		syncErr = errGateway
+	}
+	s.quotaMu.Unlock()
+	if cleanup != nil {
+		err = errors.Join(err, <-cleanup, <-cleanup)
+	}
+	if err = errors.Join(err, syncErr); err != nil {
+		return err
+	}
+	reply(w, 200, object{"status": in.Status})
+	return nil
+}
+
+func (s *Server) manageDefaultQuota(w http.ResponseWriter, r *http.Request, u store.User) error {
+	if r.Method == http.MethodGet {
+		if s.admin.endpoint != "" {
+			return s.defaultQuota(w, r, u)
+		}
+		q, err := s.db.DefaultQuota(r.Context())
+		if err != nil {
+			return err
+		}
+		reply(w, 200, q)
+		return nil
+	}
+	q, err := decodeQuota(w, r)
+	if err != nil {
+		return err
+	}
+	s.quotaMu.Lock()
+	defer s.quotaMu.Unlock()
+	if s.gateway.SyncUserQuota(r.Context(), "_default", q) != nil {
+		return errGateway
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	if err = s.db.SaveDefaultQuota(ctx, q); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) updateQuota(w http.ResponseWriter, r *http.Request, _ store.User) error {
@@ -74,14 +174,20 @@ func (s *Server) updateQuota(w http.ResponseWriter, r *http.Request, _ store.Use
 	}
 	s.quotaMu.Lock()
 	defer s.quotaMu.Unlock()
-	if _, err := s.db.User(r.Context(), id); err != nil {
+	u, err := s.db.User(r.Context(), id)
+	if err != nil {
 		return err
 	}
 	if reset {
-		if err := s.admin.call(r.Context(), http.MethodDelete, "quotas/"+url.PathEscape(id), nil, nil); err != nil {
+		q, err = s.db.InheritedQuota(r.Context(), u)
+		if err != nil {
 			return err
 		}
-	} else if err := s.gateway.SyncUserQuota(r.Context(), id, q); err != nil {
+	} else if u.Status == contract.UserDisabled || q.Status != "" {
+		// Account status is controlled exclusively by the suspension endpoint.
+		q.Status = u.Status
+	}
+	if err := s.gateway.SyncUserQuota(r.Context(), id, q); err != nil {
 		return errGateway
 	}
 	// Finish recording an acknowledged C1 mutation even after disconnection.
@@ -103,7 +209,15 @@ func (s *Server) updateQuota(w http.ResponseWriter, r *http.Request, _ store.Use
 
 func (s *Server) usage(w http.ResponseWriter, r *http.Request, _ store.User) error {
 	query := r.URL.Query()
-	filter := contract.UsageFilter{UserID: query.Get("user_id"), RootTurnID: query.Get("root_turn_id"), TurnID: query.Get("turn_id")}
+	filter := contract.UsageFilter{UserID: query.Get("user_id"), RootTurnID: query.Get("root_turn_id"), TurnID: query.Get("turn_id"),
+		Engine: contract.EngineKind(query.Get("engine")), Model: query.Get("model"), Cursor: query.Get("cursor")}
+	if v := query.Get("limit"); v != "" {
+		limit, err := strconv.Atoi(v)
+		if err != nil || limit < 0 {
+			return control.ErrInvalidRequest
+		}
+		filter.Limit = limit
+	}
 	for key, dst := range map[string]*time.Time{"from": &filter.From, "until": &filter.Until} {
 		if v := query.Get(key); v != "" {
 			parsed, err := time.Parse(time.RFC3339, v)
@@ -116,6 +230,19 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, _ store.User) err
 	result, err := s.gateway.QueryUsage(r.Context(), filter)
 	if err != nil {
 		return errGateway
+	}
+	if len(result.ByUser) > 0 {
+		users, err := s.db.Users(r.Context())
+		if err != nil {
+			return err
+		}
+		labels := make(map[string]string, len(users))
+		for _, u := range users {
+			labels[u.ID] = u.Username + " (" + u.Email + ")"
+		}
+		for i, b := range result.ByUser {
+			result.ByUser[i].Label = labels[b.Key]
+		}
 	}
 	if result.Attempts == nil {
 		result.Attempts = []contract.AttemptSummary{}

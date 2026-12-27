@@ -155,6 +155,11 @@ func (c *client) call(method string, params any, result any) error {
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "id": c.next, "method": method, "params": params}); err != nil {
 		return err
 	}
+	if method == "session/prompt" {
+		if sent, _ := c.ctx.Value(promptSentKey{}).(*bool); sent != nil {
+			*sent = true
+		}
+	}
 	for c.scan.Scan() && c.ctx.Err() == nil {
 		var m message
 		if json.Unmarshal(c.scan.Bytes(), &m) != nil {
@@ -205,6 +210,15 @@ func (c *client) set(key, value string) (session, error) {
 	return s, err
 }
 
+type promptSentKey struct{}
+
+// TrackPrompt lets the caller distinguish worker setup failures from
+// interruptions after session/prompt was written. Inspect sent after Run.
+func TrackPrompt(ctx context.Context) (tracked context.Context, sent *bool) {
+	sent = new(bool)
+	return context.WithValue(ctx, promptSentKey{}, sent), sent
+}
+
 func (c *client) prompt(req Request, emit func(Event) error) (*Usage, error) {
 	s, err := c.open("/scratch")
 	if err != nil {
@@ -227,13 +241,20 @@ func (c *client) prompt(req Request, emit func(Event) error) (*Usage, error) {
 	c.emit = emit
 	var final struct {
 		StopReason string
-		Usage      *Usage
+		Usage      *struct {
+			InputTokens, OutputTokens *int64
+			ThoughtTokens             int64
+		}
 	}
 	err = c.call("session/prompt", map[string]any{"sessionId": c.id, "prompt": []map[string]string{{"type": "text", "text": req.Prompt}}}, &final)
 	if err == nil && final.StopReason != "end_turn" && final.StopReason != "max_tokens" {
 		err = ErrProtocol
 	}
-	return final.Usage, err
+	u := final.Usage
+	if u == nil || u.InputTokens == nil || u.OutputTokens == nil {
+		return nil, err
+	}
+	return &Usage{InputTokens: *u.InputTokens, OutputTokens: *u.OutputTokens, ThoughtTokens: u.ThoughtTokens}, err
 }
 
 // DiscoverStdio performs only the metadata handshake, never a prompt.

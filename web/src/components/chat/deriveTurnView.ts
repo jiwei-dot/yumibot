@@ -65,7 +65,8 @@ export function deriveTurnView(turn: Turn, details: boolean, children: Turn[] = 
   const finishedAt = live ? undefined : terminal?.time || events.findLast(event => event.time)?.time
   const answer = events.filter(event => event.kind === "answer").map(event => event.text).join("")
   const files = events.flatMap(event => event.kind === "file" && event.file ? [event.file] : [])
-  const error = turn.error?.message || events.findLast(event => event.kind === "error")?.text
+  const message = events.findLast(event => event.kind === "error")?.text
+  const error = turn.error ?? (message ? { code: "", message } : undefined)
   const { workItems, currentActivity } = normalizeWork(details ? events : [], turn.status)
   return { answer, files, live, currentActivity, workItems, startedAt, finishedAt, error, subagents: details ? children : [] }
 }

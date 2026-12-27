@@ -92,6 +92,7 @@ func run(ctx context.Context) error {
 			log.Print("ACP worker image unavailable, subscription turns disabled")
 		}
 	}
+	gateway.WarmModels(ctx)
 	servers := []*http.Server{
 		{Addr: control, Handler: gateway.Control(secret), WriteTimeout: 30 * time.Second},
 		{Addr: env("GATEWAY_PROXY_ADDR", "127.0.0.1:9090"), Handler: gateway},

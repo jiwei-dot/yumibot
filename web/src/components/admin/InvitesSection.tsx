@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { reportError } from "@/lib/utils"
-import { useSettings } from "./useSettings"
+import { useSettings } from "@/components/settings/useSettings"
 
 function InviteCallout({ code, dismiss }: { code: string; dismiss: () => void }) {
   const [copied, setCopied] = useState<"code" | "link">()
