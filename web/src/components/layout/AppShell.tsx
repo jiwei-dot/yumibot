@@ -70,7 +70,8 @@ export function AppShell({ config, reload, logout }: Props) {
     <div className="flex h-dvh overflow-hidden">
       {desktop ? sidebar && <div className="w-60 shrink-0 border-r">{nav}</div> : (
         <Sheet open={sidebar} onOpenChange={setSidebar}>
-          <SheetContent side="left" aria-describedby={undefined} className="w-72">
+          <SheetContent side="left" aria-describedby={undefined} className="w-72"
+            onCloseAutoFocus={e => { if (settingsOpen) e.preventDefault() }}>
             <SheetTitle className="sr-only">Chats</SheetTitle>{nav}
           </SheetContent>
         </Sheet>
