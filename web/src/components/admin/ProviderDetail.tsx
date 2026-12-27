@@ -101,14 +101,20 @@ interface Props extends Omit<ConnectionProps, "saved">, ModelSettings {
 
 export function ProviderDetail({ provider, accounts, pools, ensurePool, refresh, allowSelection, reload }: Props) {
   const [session, setSession] = useState(0)
+  const [accountRevision, setAccountRevision] = useState(0)
   const Icon = providerIcons[provider.engine]
   const rows = accounts.filter(account => account.engine_family === provider.engine)
   const connection = { provider, pools, ensurePool }
 
+  function accountsChanged() {
+    setAccountRevision(current => current + 1)
+    refresh()
+  }
+
   function saved(adding: boolean) {
     if (adding) setSession(current => current + 1)
     toast.success(adding ? "Account connected" : "Account updated")
-    refresh()
+    accountsChanged()
   }
 
   return (
@@ -121,10 +127,10 @@ export function ProviderDetail({ provider, accounts, pools, ensurePool, refresh,
       <h4 className="mt-2 border-t border-border/50 pt-4 text-xs font-medium text-muted-foreground/80">Connected accounts</h4>
       <SettingsGroup variant="flat" className="-mx-3 sm:-mx-4">
         {rows.length ? rows.map(account => (
-          <AccountRow key={account.id} account={account} {...connection} refresh={refresh} saved={() => saved(false)} />
+          <AccountRow key={account.id} account={account} {...connection} refresh={accountsChanged} saved={() => saved(false)} />
         )) : <p className="px-3 py-3 text-xs leading-[18px] text-muted-foreground sm:px-4">No accounts connected yet.</p>}
       </SettingsGroup>
-      <ProviderModelsSection engine={provider.engine} allowSelection={allowSelection} reload={reload} />
+      <ProviderModelsSection accountRevision={accountRevision} engine={provider.engine} allowSelection={allowSelection} reload={reload} />
     </div>
   )
 }

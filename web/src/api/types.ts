@@ -43,7 +43,17 @@ export interface Attachment {
 
 export type Status = "pending" | "running" | "succeeded" | "failed" | "canceled"
 
+export interface ProjectedWork {
+  id?: string
+  kind: "reasoning" | "command" | "file" | "tool" | "delegation" | "commentary"
+  phase?: "running" | "succeeded" | "failed" | "canceled"
+  name?: string
+  target?: string
+}
+
 export interface ProjectedEvent {
+  time?: string
+  work?: ProjectedWork
   turn_id: string
   sequence: number
   kind: "progress" | "detail" | "status" | "answer" | "file" | "error"
@@ -53,6 +63,8 @@ export interface ProjectedEvent {
 }
 
 export interface ProjectedResponse {
+  parent_turn_id?: string
+  created_at?: string
   turn_id: string
   status: Status
   model?: string

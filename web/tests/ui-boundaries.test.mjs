@@ -50,12 +50,19 @@ test("ui-boundaries: business components stay within 250 lines", () => {
   for (const file of components.filter(file => business.test(file))) checkLength(file, 250)
 })
 
-test("ui-boundaries: business components use theme tokens and shared page primitives", () => {
+test("ui-boundaries: chat and other business components use semantic colors", () => {
+  const checked = components.filter(file => business.test(file))
+  assert.ok(checked.includes("src/components/chat/AgentTrace.tsx"))
+  for (const file of checked) {
+    assert.doesNotMatch(read(file), /#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})\b|oklch\s*\(/i, file)
+  }
+})
+
+test("ui-boundaries: settings pages use shared page primitives", () => {
   const pages = new Set(["PolicySwitches", "UserQuotas", "RuntimeSettings", "NetworkSettings", "UsageOverview",
     "ProviderModelsSection", "ProviderHub", "ProviderDetail", "AutoRoutingSection", "GeneralSettings"])
   for (const file of components.filter(path => /^src\/components\/(settings|admin|chat|providers)\//.test(path))) {
     const source = read(file)
-    assert.doesNotMatch(source, /#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})\b|oklch\s*\(/i, file)
     const name = file.split("/").at(-1).replace(/\.tsx$/, "")
     if (pages.delete(name)) {
       assert.match(source, /from\s+["'][^"']*\/SettingsLayout["']/, file)

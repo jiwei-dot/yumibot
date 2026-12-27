@@ -6,7 +6,7 @@ export function socketURL(path: string) {
   return url.href
 }
 
-export function active(status: Status) {
+export function active(status: Status): status is "pending" | "running" {
   return status === "pending" || status === "running"
 }
 
@@ -56,4 +56,45 @@ export function subscribe(onUpdate: (response: ProjectedResponse) => void, onCon
     socket.onmessage = socket.onopen = null
     socket.close()
   }
+}
+
+// A policy change can race an older history response, POST or socket frame.
+export function projectTurn(turn: Turn, details: boolean): Turn {
+  if (details) return turn
+  const { turn_id, status, error } = turn
+  const events = turn.events?.filter(event => event.kind !== "detail" && event.kind !== "progress")
+    .map(({ work: _, ...event }) => event)
+  return {
+    turn_id, status, events,
+    ...(turn.created_at && { created_at: turn.created_at }),
+    ...(turn.prompt && { prompt: turn.prompt }),
+    ...(error && { error }),
+  }
+}
+
+// The socket is shared by all threads. Only attach a new turn to a known parent.
+export function applyUpdate(turns: Turn[], update: ProjectedResponse) {
+  const index = turns.findIndex(turn => turn.turn_id === update.turn_id)
+  if (index >= 0) return turns.with(index, mergeTurn(turns[index], update))
+  if (update.parent_turn_id && turns.some(turn => turn.turn_id === update.parent_turn_id)) return [...turns, update]
+  return turns
+}
+
+export function groupTurns(turns: Turn[]) {
+  const byId = new Map(turns.map(turn => [turn.turn_id, turn]))
+  const children = new Map<string, Turn[]>()
+  for (const turn of turns) {
+    if (!turn.parent_turn_id) continue
+    let parent = byId.get(turn.parent_turn_id)
+    const visited = new Set([turn.turn_id])
+    while (parent?.parent_turn_id && !visited.has(parent.turn_id)) {
+      visited.add(parent.turn_id)
+      parent = byId.get(parent.parent_turn_id)
+    }
+    if (!parent || parent.parent_turn_id) continue
+    const group = children.get(parent.turn_id) ?? []
+    group.push(turn)
+    children.set(parent.turn_id, group)
+  }
+  return turns.filter(turn => !turn.parent_turn_id).map(turn => ({ turn, subagents: children.get(turn.turn_id) }))
 }

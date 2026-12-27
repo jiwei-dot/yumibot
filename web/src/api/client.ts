@@ -90,7 +90,8 @@ export function oauthCompletion(flow: OAuthStartResult, input: string): OAuthCom
 export const admin = {
   policy: () => request<Settings>("/admin/policy"),
   savePolicy: ({ policy }: Settings) => request("/admin/policy", "PUT", { policy }),
-  providerModels: (engine: Engine) => request<ProviderCatalog>(`/admin/providers/${engine}/models`),
+  providerModels: (engine: Engine, refresh?: boolean) =>
+    request<ProviderCatalog>(`/admin/providers/${encode(engine)}/models${refresh ? "?refresh=1" : ""}`),
   saveProviderModels: ({ engine, revision, models }: ProviderCatalog) =>
     request<ProviderCatalog>(`/admin/providers/${engine}/models`, "PUT", {
       revision: revision ?? 0,

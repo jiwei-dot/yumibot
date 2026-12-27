@@ -1,0 +1,33 @@
+import { lazy, memo, Suspense } from "react"
+import type { Turn } from "@/api/types"
+import { AgentTrace } from "./AgentTrace"
+import { deriveTurnView } from "./deriveTurnView"
+import { FileCards } from "./FileCards"
+import { MessageActions } from "./MessageActions"
+
+const MarkdownAnswer = memo(lazy(() => import("./MarkdownAnswer")))
+
+interface Props {
+  turn: Turn
+  details: boolean
+  subagents?: Turn[]
+}
+
+export const AssistantTurn = memo(function AssistantTurn({ turn, details, subagents }: Props) {
+  const view = deriveTurnView(turn, details, subagents)
+  const { answer, files, error, live } = view
+  return (
+    <article className="group space-y-3">
+      {turn.prompt && <p className="mb-4 ml-auto w-fit max-w-[85%] rounded-xl bg-muted px-3.5 py-2.5 text-[13px] whitespace-pre-wrap wrap-anywhere">{turn.prompt}</p>}
+      <AgentTrace view={view} details={details} />
+      {answer && <Suspense fallback={<p className="whitespace-pre-wrap wrap-anywhere">{answer}</p>}>
+        <MarkdownAnswer text={answer} live={live} />
+      </Suspense>}
+      {!!files.length && <FileCards files={files} />}
+      {turn.status === "canceled" ? <p className="text-sm text-muted-foreground">Stopped</p> :
+        (error || turn.status === "failed") && <p role="alert" className="text-sm text-destructive">{error || "Couldn’t finish this task."}</p>}
+      {!live && answer && <MessageActions answer={answer} timestamp={view.finishedAt ?? view.startedAt}
+        engine={details ? turn.engine : undefined} model={details ? turn.model : undefined} />}
+    </article>
+  )
+})

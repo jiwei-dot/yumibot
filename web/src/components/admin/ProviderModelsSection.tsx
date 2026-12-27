@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { Plus, Trash2 } from "lucide-react"
+import { Plus, RefreshCw, Trash2 } from "lucide-react"
 import type { Engine, ModelOption } from "@/api/types"
 import { SettingsGroup, useSearchTarget } from "@/components/settings/SettingsLayout"
 import { Button } from "@/components/ui/button"
@@ -13,8 +13,15 @@ export interface ModelSettings {
   reload: () => Promise<void>
 }
 
-export function ProviderModelsSection({ engine, allowSelection, reload }: ModelSettings & { engine: Engine }) {
-  const { models, fallback, update, error, saving } = useProviderModels(engine, reload)
+interface Props extends ModelSettings {
+  engine: Engine
+  accountRevision?: number
+}
+
+export function ProviderModelsSection({ engine, allowSelection, reload, accountRevision = 0 }: Props) {
+  const { catalog, fallback, update, error, saving, refreshModels, refreshing, loading } =
+    useProviderModels(engine, reload, accountRevision)
+  const models = catalog?.models
   const [query, setQuery] = useState("")
   const [adding, setAdding] = useState(false)
   const ref = useSearchTarget<HTMLElement>("models")
@@ -29,28 +36,34 @@ export function ProviderModelsSection({ engine, allowSelection, reload }: ModelS
   }
 
   return (
-    <section ref={ref} tabIndex={-1} aria-label="Models" aria-busy={saving}
+    <section ref={ref} tabIndex={-1} aria-label="Models" aria-busy={saving || refreshing}
       className="mt-2 space-y-3 border-t border-border/50 pt-4 outline-none">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex-[1_1_13rem]">
           <h4 className="font-medium">Models</h4>
           <p className="mt-1 text-xs leading-[18px] text-muted-foreground">Turning a model off hides it from the model picker.</p>
         </div>
-        <Button size="sm" variant="outline" disabled={!models || adding || saving} onClick={() => setAdding(true)}>
+        <Button variant="ghost" size="icon-sm" aria-label="Refresh models" title="Refresh models"
+          disabled={saving || refreshing || loading} onClick={refreshModels}>
+          <RefreshCw className={refreshing ? "size-3.5 animate-spin" : "size-3.5"} />
+        </Button>
+        <Button size="sm" variant="outline" disabled={!models || adding || saving || refreshing} onClick={() => setAdding(true)}>
           <Plus className="size-3.5" /> Add custom model
         </Button>
       </header>
       {!allowSelection && <p className="text-xs text-muted-foreground">Model selection is currently off in Access.</p>}
       {adding && <AddCustomModel engine={engine} models={models ?? []} close={() => setAdding(false)}
         add={model => update(rows => [...rows, model])} />}
-      {!models ? fallback : <>
+      {!models ? fallback : !catalog.available && models.length === 0 ? (
+        <p className="py-2 text-sm text-muted-foreground">Connect an account above to load available models.</p>
+      ) : <>
         <div className="grid grid-cols-[1fr_auto] items-center gap-2 @min-[44rem]/providers:grid-cols-[1fr_auto_auto]">
           <Input aria-label="Filter models" placeholder="Filter models" className="col-span-full @min-[44rem]/providers:col-auto"
             value={query} onChange={event => setQuery(event.target.value)} />
           <span className="text-xs whitespace-nowrap text-muted-foreground tabular-nums">
             {models.length} {models.length === 1 ? "model" : "models"}{hidden > 0 && ` · ${hidden} hidden`}
           </span>
-          <Button size="sm" variant="ghost" disabled={!matches.length} onClick={() => visibility(matches, hide)}>
+          <Button size="sm" variant="ghost" disabled={refreshing || !matches.length} onClick={() => visibility(matches, hide)}>
             {hide ? "Hide" : "Show"} {term ? "matches" : "all"}
           </Button>
         </div>
@@ -66,11 +79,11 @@ export function ProviderModelsSection({ engine, allowSelection, reload }: ModelS
                 {model.name !== model.id && <p className="truncate text-xs text-muted-foreground" title={model.id}>{model.id}</p>}
               </div>
               {model.custom && <Button variant="ghost" size="icon-sm" aria-label={`Delete ${model.name}`}
-                className="text-muted-foreground hover:text-destructive" disabled={saving}
+                className="text-muted-foreground hover:text-destructive" disabled={saving || refreshing}
                 onClick={() => void update(rows => rows.filter(row => row.id !== model.id))}>
                 <Trash2 className="size-3.5" />
               </Button>}
-              <Switch aria-label={model.name} checked={!model.hidden}
+              <Switch disabled={refreshing} aria-label={model.name} checked={!model.hidden}
                 onCheckedChange={checked => visibility([model], !checked)} />
             </div>
           ))}

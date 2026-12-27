@@ -2,7 +2,7 @@ import { useContext, useEffect, useRef, useState } from "react"
 import { admin } from "@/api/client"
 import type { Account, Pool } from "@/api/types"
 import { Button } from "@/components/ui/button"
-import { cn, reportError } from "@/lib/utils"
+import { cn } from "@/lib/utils"
 import { SearchDestination, SettingsGroup, SettingsSection, useSearchTarget } from "@/components/settings/SettingsLayout"
 import { AccountPools } from "./AccountPools"
 import { AutoRoutingSection } from "./AutoRoutingSection"
@@ -88,10 +88,7 @@ export function ProviderHub({ allowSelection, reload }: ModelSettings) {
                 active={selected === provider} select={() => setSelected(provider)} />)}
             </nav>
             <ProviderDetail key={selected.engine} provider={selected} {...data} ensurePool={ensurePool}
-              allowSelection={allowSelection} reload={reload} refresh={() => {
-                refresh()
-                void reload().catch(reportError)
-              }} />
+              allowSelection={allowSelection} reload={reload} refresh={refresh} />
           </div>
         </SettingsGroup>
       </SettingsSection>

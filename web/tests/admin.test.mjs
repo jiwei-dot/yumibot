@@ -8,7 +8,7 @@ function mockRequests(t, responses) {
   const sent = []
   t.mock.method(globalThis, "fetch", async (url, { method, body }) => {
     // Account and routing fixtures have their own request sequences.
-    const catalog = url.match(/^\/api\/admin\/providers\/(\w+)\/models$/)
+    const catalog = url.match(/^\/api\/admin\/providers\/(\w+)\/models(?:\?refresh=1)?$/)
     if (catalog && method === "GET") return Response.json({ engine: catalog[1], name: catalog[1], revision: 1, models: [] })
     sent.push([method, url, body && JSON.parse(body)])
     const response = responses.shift()
@@ -146,6 +146,7 @@ test("mounted settings", async t => {
       assert.ok(container.textContent.includes(`Auto currently routes to ${name}`))
       await tick(t, 30000)
       assert.equal(sent.length, 9)
+      assert.ok(fetch.mock.calls.some(call => call.arguments[0] === `/api/admin/providers/${engine}/models?refresh=1`))
     })
   }
 
@@ -698,6 +699,7 @@ test("mounted settings", async t => {
     assert.match(routing(), /Connect at least one provider/)
     assert.deepEqual(sent[4], ["DELETE", "/api/admin/accounts?id=12345678-secret", undefined])
     assert.equal(byName("Account actions"), null)
+    assert.ok(fetch.mock.calls.some(call => call.arguments[0] === "/api/admin/providers/claude/models?refresh=1"))
   })
 
   await t.test("leaving Providers aborts an in-flight sign-in and ignores any late response", async t => {

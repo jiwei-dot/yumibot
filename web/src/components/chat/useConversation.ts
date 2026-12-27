@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { api } from "@/api/client"
-import { active, mergeTurn, subscribe } from "@/api/events"
+import { active, applyUpdate, mergeTurn, projectTurn, subscribe } from "@/api/events"
 import type { ProjectedResponse, Thread, Turn, TurnInput } from "@/api/types"
 import { reportError } from "@/lib/utils"
 
-export function useConversation(initial: string | undefined, created: (thread: Thread) => void) {
+export function useConversation(initial: string | undefined, created: (thread: Thread) => void, details: boolean) {
   const [turns, setTurns] = useState<Turn[]>([])
   const [loading, setLoading] = useState(!!initial)
   const [offline, setOffline] = useState(false)
@@ -12,14 +12,16 @@ export function useConversation(initial: string | undefined, created: (thread: T
   const thread = useRef(initial)
   const creating = useRef<Promise<string> | null>(null)
   const pending = useRef(new Map<string, ProjectedResponse>())
+  const policy = useRef(details)
   const revision = useRef(0)
   const reading = useRef(false)
   const sending = useRef(false)
 
   // A socket frame can beat both the history snapshot and the POST response.
-  function applyBuffered(turn: Turn) {
-    const update = pending.current.get(turn.turn_id)
-    return update ? mergeTurn(turn, update) : turn
+  function applyBuffered(turns: Turn[]) {
+    let snapshot = turns
+    for (const update of pending.current.values()) snapshot = applyUpdate(snapshot, update)
+    return snapshot
   }
 
   const refresh = useCallback(async () => {
@@ -29,8 +31,9 @@ export function useConversation(initial: string | undefined, created: (thread: T
     try {
       const { turns } = await api.history(thread.current)
       if (version !== revision.current) return
-      const snapshot = (turns ?? []).map(applyBuffered)
-      setTurns(snapshot)
+      const snapshot = (turns ?? []).filter(turn => policy.current || !turn.parent_turn_id)
+        .map(turn => projectTurn(turn, policy.current))
+      setTurns(applyBuffered(snapshot))
       setFailed(false)
     } catch (error) {
       if (version !== revision.current) return
@@ -45,23 +48,25 @@ export function useConversation(initial: string | undefined, created: (thread: T
     }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    policy.current = details
+    pending.current.clear()
+    setTurns([])
     void refresh()
-    const disconnect = subscribe(update => {
+    const disconnect = subscribe(frame => {
+      if (!details && frame.parent_turn_id) return
+      const update = projectTurn(frame, details)
       if (sending.current || reading.current) {
         const previous = pending.current.get(update.turn_id)
         pending.current.set(update.turn_id, previous ? mergeTurn(previous, update) : update)
       }
-      setTurns(prev => {
-        const index = prev.findIndex(t => t.turn_id === update.turn_id)
-        return index < 0 ? prev : prev.with(index, mergeTurn(prev[index], update))
-      })
+      setTurns(prev => applyUpdate(prev, update))
     }, online => {
       setOffline(!online)
       if (online) void refresh()
     })
     return () => { revision.current++; disconnect() }
-  }, [refresh])
+  }, [refresh, details])
 
   function ensureThread(title?: string) {
     if (thread.current) return Promise.resolve(thread.current)
@@ -78,8 +83,9 @@ export function useConversation(initial: string | undefined, created: (thread: T
     sending.current = true
     try {
       const { turn } = await api.send(id, input)
-      const next = applyBuffered({ ...turn, prompt: input.prompt })
-      setTurns(prev => [...prev.filter(t => t.turn_id !== next.turn_id), next])
+      const next = projectTurn({ ...turn, prompt: input.prompt }, policy.current)
+      const buffered = applyBuffered([next])
+      setTurns(prev => [...prev.filter(t => !buffered.some(item => item.turn_id === t.turn_id)), ...buffered])
     } finally {
       sending.current = false
       void refresh()
@@ -87,7 +93,7 @@ export function useConversation(initial: string | undefined, created: (thread: T
   }
 
   // Only root turns carry the user prompt. Stop must cancel the whole task tree.
-  const running = turns.findLast(turn => turn.prompt && active(turn.status))
+  const running = turns.findLast(turn => !turn.parent_turn_id && active(turn.status))
     ?? turns.findLast(turn => active(turn.status))
   useEffect(() => {
     if (!offline || !running) return

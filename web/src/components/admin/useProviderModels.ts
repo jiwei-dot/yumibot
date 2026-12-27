@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
 import { admin, RequestError } from "@/api/client"
 import type { Engine, ModelOption, ProviderCatalog } from "@/api/types"
 import { reportError } from "@/lib/utils"
@@ -7,12 +7,33 @@ import { useSettings } from "./useSettings"
 type Edit = (models: ModelOption[]) => ModelOption[]
 type Pending = { edit: Edit; resolve: (saved: boolean) => void }
 
-export function useProviderModels(engine: Engine, reload: () => Promise<void>) {
-  const load = useCallback(() => admin.providerModels(engine), [engine])
-  const { data, setData, fallback, refresh } = useSettings(load)
+export function useProviderModels(engine: Engine, reload: () => Promise<void>, accountRevision: number) {
+  const discover = useRef(false)
+  const lastRevision = useRef(accountRevision)
+  const onDiscovered = useEffectEvent(() => { void reload().catch(reportError) })
+  const load = useCallback(() => {
+    const live = discover.current
+    discover.current = false
+    const request = admin.providerModels(engine, live)
+    // Refresh the picker only once discovery has updated the gateway catalog.
+    return live ? request.finally(onDiscovered) : request
+  }, [engine])
+  const { data, setData, fallback, refresh, refreshing, loading } = useSettings(load)
   const queue = useRef<Pending[]>([])
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
+
+  function refreshModels() {
+    setError("")
+    discover.current = true
+    refresh()
+  }
+
+  useEffect(() => {
+    if (lastRevision.current === accountRevision || saving) return
+    lastRevision.current = accountRevision
+    refreshModels()
+  }, [accountRevision, saving])
 
   // Replay only pending edits over each server response. Never write an optimistic revision.
   async function drain(confirmed: ProviderCatalog) {
@@ -48,7 +69,7 @@ export function useProviderModels(engine: Engine, reload: () => Promise<void>) {
   }
 
   function update(edit: Edit) {
-    if (!data) return Promise.resolve(false)
+    if (!data || refreshing) return Promise.resolve(false)
     setError("")
     return new Promise<boolean>(resolve => {
       queue.current.push({ edit, resolve })
@@ -57,5 +78,5 @@ export function useProviderModels(engine: Engine, reload: () => Promise<void>) {
     })
   }
 
-  return { models: data?.models, fallback, update, error, saving }
+  return { catalog: data, fallback, update, error, saving, refreshModels, refreshing, loading }
 }

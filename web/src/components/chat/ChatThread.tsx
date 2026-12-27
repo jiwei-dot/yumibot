@@ -1,34 +1,11 @@
-import { lazy, memo, Suspense, useLayoutEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { ArrowDown, LoaderCircle, Orbit } from "lucide-react"
-import { active } from "@/api/events"
-import type { Bootstrap, Thread, Turn } from "@/api/types"
+import { groupTurns } from "@/api/events"
+import type { Bootstrap, Thread } from "@/api/types"
 import { Button } from "@/components/ui/button"
-import { AgentTrace } from "./AgentTrace"
+import { AssistantTurn } from "./AssistantTurn"
 import { Composer } from "./Composer"
-import { FileCards } from "./FileCards"
 import { useConversation } from "./useConversation"
-
-const MarkdownAnswer = lazy(() => import("./MarkdownAnswer"))
-
-const Message = memo(function Message({ turn, details }: { turn: Turn; details: boolean }) {
-  const events = turn.events ?? []
-  const answer = events.filter(e => e.kind === "answer").map(e => e.text).join("")
-  const files = events.flatMap(e => e.kind === "file" && e.file ? [e.file] : [])
-  const error = turn.error?.message || events.findLast(e => e.kind === "error")?.text
-
-  return (
-    <article className="space-y-3">
-      {turn.prompt && <p className="mb-4 ml-auto w-fit max-w-[85%] rounded-xl bg-muted px-3.5 py-2.5 text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.prompt}</p>}
-      <AgentTrace turn={turn} details={details} />
-      {answer && <Suspense fallback={<p className="whitespace-pre-wrap">{answer}</p>}>
-        <MarkdownAnswer text={answer} live={active(turn.status)} />
-      </Suspense>}
-      {!!files.length && <FileCards files={files} />}
-      {turn.status === "canceled" ? <p className="text-sm text-muted-foreground">Stopped</p> :
-        (error || turn.status === "failed") && <p role="alert" className="text-sm text-destructive">{error || "Couldn’t finish this task."}</p>}
-    </article>
-  )
-})
 
 interface Props {
   config: Bootstrap
@@ -38,7 +15,9 @@ interface Props {
 }
 
 export function ChatThread({ config, id, onCreated, openProviders }: Props) {
-  const chat = useConversation(id, onCreated)
+  const details = config.policy.show_execution_details
+  const chat = useConversation(id, onCreated, details)
+  const groups = groupTurns(chat.turns)
   const viewport = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const sticky = useRef(true)
@@ -49,25 +28,36 @@ export function ChatThread({ config, id, onCreated, openProviders }: Props) {
     if (el) el.scrollTop = el.scrollHeight
   }
 
+  function trackPosition() {
+    const el = viewport.current
+    if (!el) return
+    sticky.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
+    setAway(!sticky.current)
+  }
+
   useLayoutEffect(() => {
-    const observer = new ResizeObserver(() => { if (sticky.current) scrollDown() })
+    const observer = new ResizeObserver(() => {
+      if (sticky.current) scrollDown()
+      else trackPosition()
+    })
     observer.observe(content.current!)
     observer.observe(viewport.current!)
     return () => observer.disconnect()
   }, [])
 
-  const empty = !chat.turns.length && !chat.loading && !chat.failed
+  const empty = !groups.length && !chat.loading && !chat.failed
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div ref={viewport} className="min-h-0 flex-1 overflow-y-auto" onScroll={e => {
-        const el = e.currentTarget
-        sticky.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
-        setAway(!sticky.current)
-      }}>
+      <div ref={viewport} className="min-h-0 flex-1 overflow-y-auto" onClickCapture={e => {
+        // Keep the trigger in view when the user opens a log or a long command.
+        if ((e.target as Element).closest('[data-slot="trace"] button[aria-expanded="false"]')) sticky.current = false
+      }} onScroll={trackPosition}>
         <div ref={content} className="mx-auto flex min-h-full max-w-3xl flex-col gap-7 px-5 py-6 sm:px-8">
           {chat.loading && <LoaderCircle aria-label="Loading chat" className="m-auto size-5 animate-spin text-muted-foreground" />}
           {chat.failed && <Button className="mx-auto" variant="outline" onClick={chat.refresh}>Reload chat</Button>}
-          {chat.turns.map(turn => <Message key={turn.turn_id} turn={turn} details={config.policy.show_execution_details} />)}
+          {groups.map(({ turn, subagents }) => (
+            <AssistantTurn key={turn.turn_id} turn={turn} details={details} subagents={subagents} />
+          ))}
           {empty && (
             <div className="mt-auto text-center">
               <Orbit className="mx-auto mb-3 size-8 text-brand" strokeWidth={1.5} />
