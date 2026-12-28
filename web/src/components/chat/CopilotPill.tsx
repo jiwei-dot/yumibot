@@ -20,7 +20,7 @@ export function CopilotPill({ draft, roots, resumed, threadId, details }: Props)
   const running = roots.findLast(turn => active(turn.status))
   const activity = details && running && deriveTurnView(running, details).currentActivity
   const waiting = roots.some(turn => turn.status === "waiting_for_user" && !resumed.has(turn.turn_id))
-  const status = draft.deviceOffline ? "Device offline — reconnect yumibot-local to continue" : activity ? describe(activity).label :
+  const status = draft.deviceOffline ? "Local folder disconnected — open it again to continue" : activity ? describe(activity).label :
     running || draft.running ? "Working…" : waiting ? "Waiting for you" : "Ready"
   return (
     <Collapsible aria-label="Copilot"

@@ -113,7 +113,7 @@ export function ChatThread({ config, id, onCreated, onWorkspaceChange, openProvi
           </Button>}
           {chat.offline && <p role="status" className="mb-2 text-center text-xs text-muted-foreground">Reconnecting…</p>}
           {draft.deviceOffline && <div role="status" className="mb-2 text-center text-xs text-muted-foreground">
-            Device offline — reconnect yumibot-local to continue
+            Local folder disconnected — open it again to continue
             <Button variant="link" size="xs" onClick={bridge.reconcileActivity}>Refresh</Button>
           </div>}
           {!chat.loading && <Composer config={config} chooseWorkspace={chat.chooseWorkspace}
