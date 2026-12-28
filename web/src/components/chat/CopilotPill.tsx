@@ -20,7 +20,7 @@ export function CopilotPill({ draft, roots, resumed, threadId, details }: Props)
   const running = roots.findLast(turn => active(turn.status))
   const activity = details && running && deriveTurnView(running, details).currentActivity
   const waiting = roots.some(turn => turn.status === "waiting_for_user" && !resumed.has(turn.turn_id))
-  const status = activity ? describe(activity).label :
+  const status = draft.deviceOffline ? "Device offline — reconnect yumibot-local to continue" : activity ? describe(activity).label :
     running || draft.running ? "Working…" : waiting ? "Waiting for you" : "Ready"
   return (
     <Collapsible aria-label="Copilot"
@@ -32,7 +32,7 @@ export function CopilotPill({ draft, roots, resumed, threadId, details }: Props)
       </CollapsibleTrigger>
       <CollapsibleContent>
         <MiniConversation roots={roots} resumed={resumed} threadId={threadId}
-          disabled={draft.busy || draft.running} onSend={draft.sendAction} />
+          disabled={draft.busy || draft.running || draft.deviceOffline} onSend={draft.sendAction} />
       </CollapsibleContent>
       <DraftForm draft={draft} compact />
     </Collapsible>

@@ -1,10 +1,11 @@
 import { useCallback, useRef, useState, type ClipboardEvent } from "react"
-import type { Attachment, Bootstrap, TurnInput } from "@/api/types"
+import type { Attachment, Bootstrap, TurnInput, WorkspaceRef } from "@/api/types"
 import { reportError } from "@/lib/utils"
 import { useModelSelection } from "./useModelSelection"
 
 export interface DraftOptions {
   config: Bootstrap
+  workspace?: WorkspaceRef
   running: boolean
   onUpload: (file: File) => Promise<Attachment>
   onSend: (input: TurnInput, attachments?: Attachment[]) => Promise<void>
@@ -17,15 +18,16 @@ interface DraftFile {
   attachment?: Attachment
 }
 
-export function useComposerDraft({ config, running, onUpload, onSend, onStop }: DraftOptions) {
+export function useComposerDraft({ config, workspace, running, onUpload, onSend, onStop }: DraftOptions) {
   const [prompt, setPrompt] = useState("")
-  const selection = useModelSelection(config)
+  const selection = useModelSelection(config, workspace?.kind)
+  const deviceOffline = workspace?.kind === "local" && !workspace.online
   const [files, setFiles] = useState<DraftFile[]>([])
   const [busy, setBusy] = useState(false)
   const locked = useRef(false)
   const nextId = useRef(0)
   const uploading = files.filter(item => !item.attachment).length
-  const canSend = !busy && !running && !uploading && !!prompt.trim()
+  const canSend = !deviceOffline && !busy && !running && !uploading && !!prompt.trim()
 
   const removeFile = useCallback((id: number) => {
     setFiles(prev => prev.filter(item => item.id !== id))
@@ -91,9 +93,11 @@ export function useComposerDraft({ config, running, onUpload, onSend, onStop }: 
     })
   }
 
-  const sendAction = useCallback((input: TurnInput) => run(() => onSend(input)), [onSend, run])
+  const sendAction = useCallback(async (input: TurnInput) => {
+    if (!deviceOffline) await run(() => onSend(input))
+  }, [deviceOffline, onSend, run])
   return {
-    prompt, setPrompt, files, uploading, busy, selection, running, canSend,
+    workspace, deviceOffline, prompt, setPrompt, files, uploading, busy, selection, running, canSend,
     attachFiles, removeFile, onPaste, submit, stop: () => run(onStop), sendAction,
   }
 }

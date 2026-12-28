@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { ChevronRight, Download, File, Folder, MoreHorizontal, RefreshCw } from "lucide-react"
 import { api } from "@/api/client"
-import type { Directory } from "@/api/types"
+import type { Directory, WorkspaceRef } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { fileSize, reportError } from "@/lib/utils"
@@ -41,7 +41,23 @@ function Breadcrumbs({ parts, navigate }: { parts: string[]; navigate: (path: st
   )
 }
 
-export function FileExplorer() {
+interface Props { workspace?: WorkspaceRef }
+
+export function FileExplorer({ workspace }: Props) {
+  const notice = workspace?.kind === "none"
+    ? "This chat has no workspace. Start a chat with a Cloud or Local workspace to browse files."
+    : workspace?.kind === "local" && !workspace.online
+      ? "Local device is offline. Reconnect yumibot-local to browse files." : null
+  if (notice) return <p role="status" className="p-5 text-sm text-muted-foreground">{notice}</p>
+
+  // Remount before fetching so even the first request in the next workspace starts at its root.
+  const key = JSON.stringify([workspace?.kind, workspace?.id, workspace?.device_id, workspace?.root_id])
+  return <DirectoryBrowser key={key} workspace={workspace} />
+}
+
+function DirectoryBrowser({ workspace: scope }: Props) {
+  // The key owns scope changes. Thread status refreshes should leave the folder and scroll position intact.
+  const [workspace] = useState(scope)
   const [path, setPath] = useState(".")
   const [preview, setPreview] = useState<string>()
   const [dir, setDir] = useState<Directory>()
@@ -53,13 +69,13 @@ export function FileExplorer() {
     let current = true
     setDir(undefined)
     setFailed(false)
-    api.files(path).then(data => { if (current) setDir(data) }).catch(error => {
+    api.files(path, workspace).then(data => { if (current) setDir(data) }).catch(error => {
       if (!current) return
       setFailed(true)
       reportError(error)
     })
     return () => { current = false }
-  }, [path, revision])
+  }, [path, revision, workspace])
 
   return (
     <div className="mt-3 flex min-h-0 flex-1 flex-col border-t border-border/60 text-sm">
@@ -96,13 +112,13 @@ export function FileExplorer() {
               </>}
               <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{fileSize(entry.size_bytes)}</span>
               <Button asChild variant="ghost" size="icon-sm" className="text-muted-foreground">
-                <a href={api.download(location)} download={entry.name} aria-label={`Download ${entry.name}`}><Download /></a>
+                <a href={api.download(location, workspace)} download={entry.name} aria-label={`Download ${entry.name}`}><Download /></a>
               </Button>
             </div>
           )
         })}
       </div>
-      {preview && <FilePreview path={preview} close={() => setPreview(undefined)} />}
+      {preview && <FilePreview workspace={workspace} path={preview} close={() => setPreview(undefined)} />}
     </div>
   )
 }

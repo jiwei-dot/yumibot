@@ -1,4 +1,4 @@
-import { ChartNoAxesColumn, Cpu, Gauge, Network, PanelsTopLeft, Settings, ShieldCheck, Users } from "lucide-react"
+import { ChartNoAxesColumn, Cpu, Gauge, Laptop, Network, PanelsTopLeft, Settings, ShieldCheck, Users } from "lucide-react"
 import { providers } from "@/components/providers/providers"
 
 export const tabs = [
@@ -8,6 +8,11 @@ export const tabs = [
   { id: "my-usage", adminOnly: false, label: "Usage & limits", icon: Gauge, group: "", rows: [
     ["windows", "Rolling limits", "personal quota remaining reserved release"],
     ["today", "Today’s usage", "cached reasoning tokens"],
+  ] },
+  { id: "local-devices", adminOnly: false, label: "Local devices", icon: Laptop, group: "", rows: [
+    ["pair", "Connect a computer", "pairing command local device"],
+    ["computers", "Connected computers", "mounted folders roots revoke"],
+    ["cloud", "Cloud workspaces", "create rename delete workspace"],
   ] },
   { adminOnly: true, label: "Providers", icon: PanelsTopLeft, group: "Workspace", rows: [
     ...providers.map(p => [p.engine, p.name, [p.subtitle, p.login.label, "connected accounts"].join(" ")]),

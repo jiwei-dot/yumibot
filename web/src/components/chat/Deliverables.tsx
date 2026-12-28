@@ -2,6 +2,7 @@ import { useState } from "react"
 import { Download, File, FileCode, FileText, Film, Globe, Image, Music, NotebookText } from "lucide-react"
 import { api } from "@/api/client"
 import type { ProjectedDeliverable } from "@/api/types"
+import { useWorkspaceBridge } from "@/components/layout/WorkspaceBridge"
 import { FilePreview } from "@/components/sandbox/FilePreview"
 import { Button } from "@/components/ui/button"
 import { fileSize } from "@/lib/utils"
@@ -12,6 +13,7 @@ const icons = {
 }
 
 export function Deliverables({ files }: { files: ProjectedDeliverable[] }) {
+  const { activeWorkspace } = useWorkspaceBridge()
   const [preview, setPreview] = useState<string>()
   return (
     <div aria-label="Deliverables" role="group" className="flex flex-wrap gap-2">
@@ -29,12 +31,12 @@ export function Deliverables({ files }: { files: ProjectedDeliverable[] }) {
               </span>
             </Button>
             <Button asChild variant="ghost" size="icon-sm" className="text-muted-foreground">
-              <a href={api.download(path)} download={file.name} aria-label={`Download ${file.name}`}><Download /></a>
+              <a href={api.download(path, activeWorkspace)} download={file.name} aria-label={`Download ${file.name}`}><Download /></a>
             </Button>
           </div>
         )
       })}
-      {preview && <FilePreview path={preview} close={() => setPreview(undefined)} />}
+      {preview && <FilePreview workspace={activeWorkspace} path={preview} close={() => setPreview(undefined)} />}
     </div>
   )
 }

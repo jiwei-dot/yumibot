@@ -1,15 +1,17 @@
 import { Download, FileText } from "lucide-react"
 import { api } from "@/api/client"
 import type { Attachment } from "@/api/types"
+import { useWorkspaceBridge } from "@/components/layout/WorkspaceBridge"
 import { previewKind } from "@/components/sandbox/fileTypes"
 import { fileSize } from "@/lib/utils"
 import { ImagePreview } from "./ImagePreview"
 
 export function FileCards({ files, threadId }: { files: Attachment[]; threadId?: string }) {
+  const { activeWorkspace } = useWorkspaceBridge()
   return (
     <div className="grid gap-2 sm:grid-cols-2">
       {files.map(file => {
-        const href = threadId ? api.attachmentDownload(threadId, file.attachment_id) : api.download(file.name)
+        const href = threadId ? api.attachmentDownload(threadId, file.attachment_id) : api.download(file.name, activeWorkspace)
         return (
           <div key={file.attachment_id} className="min-w-0 rounded-xl border">
             {threadId && previewKind(file.name) === "image" && (

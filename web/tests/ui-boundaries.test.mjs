@@ -60,7 +60,7 @@ test("ui-boundaries: chat and other business components use semantic colors", ()
 
 test("ui-boundaries: settings pages use shared page primitives", () => {
   const pages = new Set(["PolicySwitches", "UserQuotas", "RuntimeSettings", "NetworkSettings", "UsageOverview",
-    "ProviderModelsSection", "ProviderHub", "ProviderDetail", "AutoRoutingSection", "GeneralSettings"])
+    "ProviderModelsSection", "ProviderHub", "ProviderDetail", "AutoRoutingSection", "GeneralSettings", "LocalDevices"])
   for (const file of components.filter(path => /^src\/components\/(settings|admin|chat|providers)\//.test(path))) {
     const source = read(file)
     const name = file.split("/").at(-1).replace(/\.tsx$/, "")

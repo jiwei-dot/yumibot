@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactNode } from "react"
 import { ArrowUp, Paperclip, Square } from "lucide-react"
-import type { Bootstrap } from "@/api/types"
+import type { Bootstrap, WorkspaceRef } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
@@ -8,8 +8,10 @@ import { AttachmentChips } from "./AttachmentChips"
 import { ComposerModelPicker } from "./ComposerModelPicker"
 import { QuotaIndicator } from "./QuotaIndicator"
 import { useComposerDraft, type ComposerDraft, type DraftOptions } from "./useComposerDraft"
+import { WorkspacePicker } from "./WorkspacePicker"
 
 interface Props {
+  chooseWorkspace?: (workspace: WorkspaceRef) => void
   openUsage: (trigger: HTMLElement) => void
   openProviders: (trigger: HTMLElement) => void
   config: Bootstrap
@@ -22,6 +24,7 @@ export function Composer(props: Props & ({ draft: ComposerDraft } | DraftOptions
     <DraftForm draft={draft}>
       {config.policy.allow_model_selection && <ComposerModelPicker selection={draft.selection}
         openProviders={config.user.role === "admin" ? openProviders : undefined} />}
+      <WorkspacePicker value={draft.workspace} choose={props.chooseWorkspace} />
       {openUsage && <QuotaIndicator openUsage={openUsage} running={draft.running || draft.busy} />}
     </DraftForm>
   )

@@ -108,7 +108,7 @@ test("mounted rich rendering", async t => {
     const render = mount(t)
     for (const ext of ["svg", "gif", "png", "jpg", "webp", "avif"]) {
       await render({ text: `![Ride](sandbox:/workspace/sub/a%20b.${ext})`, live: false })
-      const src = "/api/sandbox/preview?path=sub%2Fa%20b." + ext
+      const src = "/api/sandbox/preview?path=sub%2Fa+b." + ext
       assert.equal(find("img").getAttribute("src"), src)
       await press(find("img"))
       const image = dialog().querySelector("img")
@@ -119,10 +119,20 @@ test("mounted rich rendering", async t => {
       assert.equal(image.style.width, "100%")
       await press(byName("Zoom out"))
       assert.equal(image.style.width, "75%")
-      assert.equal(dialog().querySelector("a[download]").getAttribute("href"), "/api/sandbox/download?path=sub%2Fa%20b." + ext)
+      assert.equal(dialog().querySelector("a[download]").getAttribute("href"), "/api/sandbox/download?path=sub%2Fa+b." + ext)
       await escape()
       assert.equal(dialog(), null)
     }
+  })
+
+  await t.test("workspace Markdown scopes inline images, downloads and linked previews to the same root", async t => {
+    const workspace = { kind: "local", device_id: "a", root_id: "b", online: true }
+    await mount(t)({ workspace, text: "![Map](./map.png) [Movie](./movie.mp4)", live: false })
+    assert.equal(find("img").getAttribute("src"), api.preview("map.png", workspace))
+    assert.equal(byName("Download original").getAttribute("href"), api.download("map.png", workspace))
+    assert.equal(find("a[download]:not([aria-label])").getAttribute("href"), api.download("movie.mp4", workspace))
+    await press(byName("Preview movie.mp4"))
+    assert.equal(dialog().querySelector("video").getAttribute("src"), api.media("movie.mp4", workspace))
   })
 
   await t.test("workspace links retain downloads alongside media previews", async t => {
