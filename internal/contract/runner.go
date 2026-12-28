@@ -17,12 +17,14 @@ type TurnRunnerClient interface {
 	Health(ctx context.Context) error
 }
 
-// RunSpec starts Command directly in /workspace. Env carries the CLI's
-// gateway URL and short-lived turn lease. Never log it.
+// RunSpec starts Command in WorkDir (defaulting to /workspace), or in a
+// per-run temporary directory when Ephemeral is true.
 type RunSpec struct {
 	TurnID       string            `json:"turn_id"`
 	ParentTurnID string            `json:"parent_turn_id,omitempty"`
 	RootTurnID   string            `json:"root_turn_id"`
+	WorkDir      string            `json:"work_dir,omitempty"`
+	Ephemeral    bool              `json:"ephemeral,omitempty"`
 	Command      string            `json:"command"`
 	Args         []string          `json:"args,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
@@ -47,6 +49,8 @@ type RunBuildInput struct {
 	Turn        Turn
 	Prompt      string
 	SessionID   string
+	WorkDir     string
+	Ephemeral   bool
 	GatewayURL  string
 	DelegateURL string
 	Lease       Lease

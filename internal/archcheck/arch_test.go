@@ -40,7 +40,7 @@ func under(path, dir string) bool {
 }
 
 func controlPlane(path string) bool {
-	for _, name := range []string{"control", "server", "store", "sandbox", "engine", "auth", "policy", "modelcatalog", "fsroot"} {
+	for _, name := range []string{"control", "server", "store", "sandbox", "engine", "auth", "policy", "modelcatalog", "fsroot", "localbridge"} {
 		if under(path, module+"internal/"+name) {
 			return true
 		}

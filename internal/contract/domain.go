@@ -75,9 +75,10 @@ type Turn struct {
 	ThreadID       string     `json:"thread_id"`
 	ParentTurnID   string     `json:"parent_turn_id,omitempty"`
 	RootTurnID     string     `json:"root_turn_id"`
-	ReviewOfTurnID string     `json:"review_of_turn_id,omitempty"`
-	ResumeOfTurnID string     `json:"resume_of_turn_id,omitempty"`
-	Title          string     `json:"title,omitempty"`
+	ReviewOfTurnID string        `json:"review_of_turn_id,omitempty"`
+	ResumeOfTurnID string        `json:"resume_of_turn_id,omitempty"`
+	Workspace      *WorkspaceRef `json:"workspace,omitempty"`
+	Title          string        `json:"title,omitempty"`
 	Role           string     `json:"role,omitempty"`
 	Engine         EngineKind `json:"engine"`
 	Model          string     `json:"model"`

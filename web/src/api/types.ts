@@ -62,11 +62,67 @@ export interface Directory {
   entries: { name: string; is_dir: boolean; size_bytes: number }[]
 }
 
+export type WorkspaceKind = "none" | "cloud" | "local"
+export type WorkspaceAccessMode = "read_only" | "read_write"
+
+export interface WorkspaceRef {
+  kind: WorkspaceKind
+  id?: string
+  name?: string
+  device_id?: string
+  device_name?: string
+  root_id?: string
+  access_mode?: WorkspaceAccessMode
+  online?: boolean
+}
+
+export interface WorkspaceSelection {
+  kind: WorkspaceKind
+  id?: string
+  device_id?: string
+  root_id?: string
+}
+
+export interface CloudWorkspace {
+  id: string
+  name: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface LocalRoot {
+  id: string
+  name: string
+  access_mode: WorkspaceAccessMode
+}
+
+export interface LocalDevice {
+  id: string
+  name: string
+  platform?: string
+  online: boolean
+  roots?: LocalRoot[]
+  last_seen_at?: string
+  created_at?: string
+}
+
+export interface PairingTokenResponse {
+  token: string
+  expires_at: string
+  command: string
+}
+
+export interface WorkspacesResponse {
+  cloud: CloudWorkspace[]
+  devices: LocalDevice[]
+}
+
 export interface Thread {
   id: string
   title: string
   status?: Status
   revision?: number
+  workspace?: WorkspaceRef
 }
 
 export interface Attachment {
@@ -190,6 +246,8 @@ export interface ProviderCatalog {
   name: string
   available?: boolean
   revision?: number
+  supports_cloud_files?: boolean
+  supports_local_mcp?: boolean
   models: ModelOption[]
 }
 

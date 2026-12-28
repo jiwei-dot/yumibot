@@ -1,8 +1,9 @@
 import type {
-  Account, AccountTest, Attachment, AuthStatus, Bootstrap, ConnectedAccount, CreatedInvite, CreateInvite,
-  Directory, Engine, Invite, NetworkSettings, ProviderCatalog,
+  Account, AccountTest, Attachment, AuthStatus, Bootstrap, CloudWorkspace, ConnectedAccount, CreatedInvite, CreateInvite,
+  Directory, Engine, Invite, NetworkSettings, PairingTokenResponse, ProviderCatalog,
   OAuthComplete, OAuthStartResult, OAuthStart, Pool, QuotaSnapshot, RuntimeSettings, Sandbox, Thread,
   Turn, TurnInput, TurnUsageSummary, UsageSummary, User, UserQuota, UserStatus,
+  WorkspaceRef, WorkspaceSelection, WorkspacesResponse,
 } from "./types"
 
 const encode = encodeURIComponent
@@ -52,6 +53,17 @@ async function request<T = void>(path: string, method = "GET", data?: unknown, s
 
 type Credentials = { email: string; password: string }
 
+function fileQuery(path: string, workspace?: WorkspaceRef | WorkspaceSelection) {
+  const params = new URLSearchParams({ path })
+  if (workspace?.kind) {
+    params.set("workspace_kind", workspace.kind)
+    if (workspace.id) params.set("workspace_id", workspace.id)
+    if (workspace.device_id) params.set("device_id", workspace.device_id)
+    if (workspace.root_id) params.set("root_id", workspace.root_id)
+  }
+  return params.toString()
+}
+
 export const api = {
   authStatus: () => request<AuthStatus>("/auth/status"),
   login: (data: Credentials) => request("/auth/login", "POST", data),
@@ -61,8 +73,16 @@ export const api = {
   bootstrap: () => request<Bootstrap>("/bootstrap"),
   myUsage: () => request<QuotaSnapshot>("/usage/me"),
   myTurnUsage: (rootTurnId: string) => request<TurnUsageSummary>("/usage/me/turns/" + encode(rootTurnId)),
+  workspaces: () => request<WorkspacesResponse>("/workspaces"),
+  createCloudWorkspace: (name: string) => request<{ workspace: CloudWorkspace }>("/workspaces/cloud", "POST", { name }),
+  renameCloudWorkspace: (id: string, name: string) =>
+    request<{ workspace: CloudWorkspace }>("/workspaces/cloud/" + encode(id), "PUT", { name }),
+  deleteCloudWorkspace: (id: string) => request("/workspaces/cloud/" + encode(id), "DELETE"),
+  createPairingToken: (name?: string) => request<PairingTokenResponse>("/local/pair", "POST", name ? { name } : {}),
+  revokeLocalDevice: (id: string) => request("/local/devices/" + encode(id), "DELETE"),
   threads: () => request<{ threads: Thread[] }>("/threads"),
-  create: (title?: string) => request<{ thread: Thread }>("/threads", "POST", { title }),
+  create: (title?: string, workspace?: WorkspaceSelection) =>
+    request<{ thread: Thread }>("/threads", "POST", workspace ? { title, workspace } : { title }),
   remove: (id: string) => request("/threads/" + encode(id), "DELETE"),
   history: (id: string) => request<{ thread: Thread; turns: Turn[] }>("/threads/" + encode(id)),
   upload: async (id: string, file: File) => {
@@ -77,15 +97,20 @@ export const api = {
   sandbox: () => request<{ sandbox: Sandbox }>("/sandbox").then(result => result.sandbox),
   wake: () => request("/sandbox/wake", "POST"),
   reset: () => request("/sandbox/reset", "POST"),
-  files: (path: string) => request<Directory>("/sandbox/files?path=" + encode(path)),
-  download: (path: string) => "/api/sandbox/download?path=" + encode(path),
-  media: (path: string) => "/api/sandbox/media?path=" + encode(path),
-  source: (path: string) => "/api/sandbox/source?path=" + encode(path),
+  files: (path: string, workspace?: WorkspaceRef | WorkspaceSelection) =>
+    request<Directory>("/sandbox/files?" + fileQuery(path, workspace)),
+  download: (path: string, workspace?: WorkspaceRef | WorkspaceSelection) =>
+    "/api/sandbox/download?" + fileQuery(path, workspace),
+  media: (path: string, workspace?: WorkspaceRef | WorkspaceSelection) =>
+    "/api/sandbox/media?" + fileQuery(path, workspace),
+  source: (path: string, workspace?: WorkspaceRef | WorkspaceSelection) =>
+    "/api/sandbox/source?" + fileQuery(path, workspace),
   attachmentPreview: (threadId: string, attachmentId: string) =>
     "/api/threads/" + encode(threadId) + "/attachments/" + encode(attachmentId) + "/preview",
   attachmentDownload: (threadId: string, attachmentId: string) =>
     "/api/threads/" + encode(threadId) + "/attachments/" + encode(attachmentId) + "/download",
-  preview: (path: string) => "/api/sandbox/preview?path=" + encode(path),
+  preview: (path: string, workspace?: WorkspaceRef | WorkspaceSelection) =>
+    "/api/sandbox/preview?" + fileQuery(path, workspace),
 }
 
 type Settings = Pick<Bootstrap, "policy">

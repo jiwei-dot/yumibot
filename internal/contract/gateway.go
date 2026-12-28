@@ -17,9 +17,10 @@ type GatewayControlClient interface {
 type LeaseScope string
 
 const (
-	ScopeGatewayProxy LeaseScope = "gateway_proxy"
-	ScopeDelegateTask LeaseScope = "delegate_task"
-	ScopeHumanHandoff LeaseScope = "human_handoff"
+	ScopeGatewayProxy   LeaseScope = "gateway_proxy"
+	ScopeDelegateTask   LeaseScope = "delegate_task"
+	ScopeHumanHandoff   LeaseScope = "human_handoff"
+	ScopeLocalWorkspace LeaseScope = "local_workspace"
 )
 
 type LeaseRequest struct {
