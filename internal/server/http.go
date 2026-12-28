@@ -46,6 +46,7 @@ type Config struct {
 }
 
 type Server struct {
+	localBridge  contract.LocalBridge
 	db           *store.Store
 	auth         *auth.Service
 	sandbox      SandboxRuntime
@@ -77,6 +78,10 @@ func New(c Config) *Server {
 	}
 	cfg.ModelCatalog = s.effectiveCatalog
 	cfg.Workspace = s.workspace
+	resolve := cfg.Resolve
+	cfg.ResolveAuto = func(ctx context.Context, exclude contract.EngineKind, kind contract.WorkspaceKind) (contract.EngineRunner, string, error) {
+		return s.resolveAuto(ctx, resolve, exclude, kind)
+	}
 	cfg.ResolveReview = s.reviewResolver(cfg.Resolve)
 	cfg.Resolve = s.withAutoOrder(cfg.Resolve)
 	s.turns = control.NewOrchestrator(cfg)
@@ -130,6 +135,14 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/bootstrap", s.bootstrap)
 	api("GET /api/usage/me", s.myUsage)
 	api("GET /api/usage/me/turns/{root_turn_id}", s.myTurnUsage)
+	api("GET /api/workspaces", s.workspaces)
+	api("POST /api/workspaces/cloud", s.cloudWorkspace)
+	api("PUT /api/workspaces/cloud/{id}", s.cloudWorkspace)
+	api("DELETE /api/workspaces/cloud/{id}", s.cloudWorkspace)
+	api("POST /api/local/pair", s.pair)
+	api("DELETE /api/local/devices/{id}", s.revokeDevice)
+	m.HandleFunc("POST /api/local/exchange", s.exchange)
+	m.HandleFunc("GET /api/local/connect", s.connect)
 	api("GET /api/threads", s.listThreads)
 	api("POST /api/threads", s.createThread)
 	api("GET /api/threads/{id}", s.thread)
@@ -144,10 +157,10 @@ func (s *Server) Handler() http.Handler {
 	api("POST /api/sandbox/wake", s.sandboxAction)
 	api("POST /api/sandbox/reset", s.sandboxAction)
 	api("GET /api/sandbox/files", s.files)
-	api("GET /api/sandbox/download", s.download)
-	api("GET /api/sandbox/preview", s.preview)
-	api("GET /api/sandbox/media", s.media)
-	api("GET /api/sandbox/source", s.source)
+	api("GET /api/sandbox/download", s.files)
+	api("GET /api/sandbox/preview", s.files)
+	api("GET /api/sandbox/media", s.files)
+	api("GET /api/sandbox/source", s.files)
 	api("GET /api/sandbox/vnc", s.vnc)
 	api("GET /api/events", s.events)
 	admin := func(pattern string, fn endpoint) { m.HandleFunc(pattern, s.protected(true, fn)) }
@@ -218,6 +231,10 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 	}
 	status := http.StatusInternalServerError
 	switch {
+	case errors.Is(err, control.ErrDeviceOffline):
+		status = http.StatusConflict
+	case errors.Is(err, control.ErrWorkspaceEngine):
+		status = http.StatusBadRequest
 	case errors.Is(err, auth.ErrInvalidInvite):
 		reply(w, http.StatusForbidden, contract.ProjectedResponse{Error: &contract.ProjectedError{
 			Code: "invite_required", Message: "Valid invite code required.",
@@ -231,7 +248,7 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 		status = 404
 	case errors.Is(err, store.ErrDuplicateUser), errors.Is(err, store.ErrConflict):
 		status = 409
-	case errors.Is(err, store.ErrInvalidInviteOptions), errors.Is(err, auth.ErrInvalidRegistration),
+	case errors.Is(err, store.ErrInvalidWorkspace), errors.Is(err, store.ErrInvalidInviteOptions), errors.Is(err, auth.ErrInvalidRegistration),
 		errors.Is(err, control.ErrInvalidRequest), errors.Is(err, policy.ErrModelNotAllowed), errors.Is(err, modelcatalog.ErrInvalid):
 		status = 400
 	case errors.Is(err, errLarge):
@@ -319,7 +336,15 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request, u store.User)
 	if err != nil {
 		return err
 	}
-	reply(w, 200, object{"user": u, "policy": cfg.Policy, "model_catalog": catalog, "allowed_models": modelcatalog.Modes(catalog), "sandbox": info})
+	type provider struct {
+		modelcatalog.ProviderCatalog
+		contract.EngineCapabilities
+	}
+	providers := make([]provider, len(catalog))
+	for i, p := range catalog {
+		providers[i] = provider{p, contract.CapabilitiesFor(p.Engine)}
+	}
+	reply(w, 200, object{"user": u, "policy": cfg.Policy, "model_catalog": providers, "allowed_models": modelcatalog.Modes(catalog), "sandbox": info})
 	return nil
 }
 

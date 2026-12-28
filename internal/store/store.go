@@ -47,6 +47,21 @@ CREATE TABLE IF NOT EXISTS sessions (
  expires_at DATETIME NOT NULL, created_at DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires_at);
+CREATE TABLE IF NOT EXISTS cloud_workspaces (
+ id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+ name TEXT NOT NULL, dir_name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cloud_owner ON cloud_workspaces(user_id,updated_at);
+CREATE TABLE IF NOT EXISTS local_devices (
+ id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+ name TEXT NOT NULL, platform TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL UNIQUE,
+ last_seen_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, revoked_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS device_owner ON local_devices(user_id,revoked_at);
+CREATE TABLE IF NOT EXISTS pairing_tokens (
+ token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+ device_name TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, consumed_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS threads (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
  title TEXT NOT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
@@ -137,6 +152,10 @@ func Open(filename string) (*Store, error) {
 			{"turn_events", "deliverables_json", "ALTER TABLE turn_events ADD COLUMN deliverables_json TEXT"},
 			{"turn_events", "thread_status", "ALTER TABLE turn_events ADD COLUMN thread_status TEXT"},
 			{"turn_events", "thread_revision", "ALTER TABLE turn_events ADD COLUMN thread_revision INTEGER"},
+			{"threads", "workspace_kind", "ALTER TABLE threads ADD COLUMN workspace_kind TEXT NOT NULL DEFAULT ''"},
+			{"threads", "workspace_id", "ALTER TABLE threads ADD COLUMN workspace_id TEXT NOT NULL DEFAULT ''"},
+			{"threads", "device_id", "ALTER TABLE threads ADD COLUMN device_id TEXT NOT NULL DEFAULT ''"},
+			{"threads", "root_id", "ALTER TABLE threads ADD COLUMN root_id TEXT NOT NULL DEFAULT ''"},
 			{"threads", "auto_title_pending", "ALTER TABLE threads ADD COLUMN auto_title_pending INTEGER NOT NULL DEFAULT 0"},
 			{"threads", "thread_status", "ALTER TABLE threads ADD COLUMN thread_status TEXT"},
 			{"threads", "thread_revision", "ALTER TABLE threads ADD COLUMN thread_revision INTEGER NOT NULL DEFAULT 0"},
@@ -201,33 +220,79 @@ func changed(res sql.Result, err error) error {
 }
 
 type Thread struct {
-	Status    contract.TurnStatus `json:"status,omitempty"`
-	Revision  int64               `json:"revision,omitempty"`
-	ID        string              `json:"id"`
-	Title     string              `json:"title"`
-	UpdatedAt time.Time           `json:"updated_at"`
+	Workspace *contract.WorkspaceRef `json:"workspace,omitempty"`
+	Status    contract.TurnStatus    `json:"status,omitempty"`
+	Revision  int64                  `json:"revision,omitempty"`
+	ID        string                 `json:"id"`
+	Title     string                 `json:"title"`
+	UpdatedAt time.Time              `json:"updated_at"`
 }
 
-func (s *Store) CreateThread(ctx context.Context, userID, title string) (Thread, error) {
+func (s *Store) CreateThread(ctx context.Context, userID, title string, workspace ...*contract.WorkspaceRef) (Thread, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = "New thread"
 	}
-	t := Thread{ID: uuid.NewString(), Title: title, UpdatedAt: time.Now().UTC()}
-	_, err := s.db.ExecContext(ctx, "INSERT INTO threads(id,user_id,title,created_at,updated_at,auto_title_pending) VALUES(?,?,?,?,?,?)", t.ID, userID, title, t.UpdatedAt, t.UpdatedAt, title == "New thread")
+	var ref contract.WorkspaceRef
+	if len(workspace) > 1 {
+		return Thread{}, ErrInvalidWorkspace
+	}
+	if len(workspace) == 1 && workspace[0] != nil {
+		ref = *workspace[0]
+		if !validWorkspace(ref) {
+			return Thread{}, ErrInvalidWorkspace
+		}
+	}
+	id, now := uuid.NewString(), time.Now().UTC()
+	var thread Thread
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		if err := checkWorkspace(ctx, tx, userID, ref); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO threads(id,user_id,title,created_at,updated_at,auto_title_pending,
+ workspace_kind,workspace_id,device_id,root_id) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, userID, title, now, now, title == "New thread", ref.Kind, ref.ID, ref.DeviceID, ref.RootID)
+		if err != nil {
+			return err
+		}
+		thread, err = scanThread(tx.QueryRowContext(ctx, threadSQL+" AND t.id=?", userID, id))
+		return err
+	})
+	return thread, err
+}
+
+// Keep dangling bindings visible after deletion or revocation. A missing
+// resource must never turn an existing thread into a legacy workspace.
+const threadSQL = `SELECT t.id,t.title,t.updated_at,COALESCE(t.thread_status,''),t.thread_revision,
+ t.workspace_kind,t.workspace_id,t.device_id,t.root_id,COALESCE(w.name,''),COALESCE(d.name,'')
+ FROM threads t LEFT JOIN cloud_workspaces w ON t.user_id=w.user_id AND t.workspace_id=w.id
+ LEFT JOIN local_devices d ON t.user_id=d.user_id AND t.device_id=d.id AND d.revoked_at=0 WHERE t.user_id=?`
+
+type rowScanner interface{ Scan(...any) error }
+
+func scanThread(row rowScanner) (Thread, error) {
+	var t Thread
+	var ref contract.WorkspaceRef
+	err := row.Scan(&t.ID, &t.Title, &t.UpdatedAt, &t.Status, &t.Revision, &ref.Kind, &ref.ID, &ref.DeviceID, &ref.RootID, &ref.Name, &ref.DeviceName)
+	if ref.Kind != "" {
+		t.Workspace = &ref
+	}
 	return t, err
 }
 
 func (s *Store) Threads(ctx context.Context, userID string) ([]Thread, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,title,updated_at,COALESCE(thread_status,''),thread_revision FROM threads WHERE user_id=? ORDER BY updated_at DESC,rowid DESC", userID)
+	return s.ListThreads(ctx, userID)
+}
+
+func (s *Store) ListThreads(ctx context.Context, userID string) ([]Thread, error) {
+	rows, err := s.db.QueryContext(ctx, threadSQL+" ORDER BY t.updated_at DESC,t.rowid DESC", userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	threads := []Thread{}
 	for rows.Next() {
-		var t Thread
-		if err = rows.Scan(&t.ID, &t.Title, &t.UpdatedAt, &t.Status, &t.Revision); err != nil {
+		t, err := scanThread(rows)
+		if err != nil {
 			return nil, err
 		}
 		threads = append(threads, t)
@@ -236,9 +301,12 @@ func (s *Store) Threads(ctx context.Context, userID string) ([]Thread, error) {
 }
 
 func (s *Store) Thread(ctx context.Context, userID, id string) (Thread, error) {
-	var t Thread
-	err := s.db.QueryRowContext(ctx, "SELECT id,title,updated_at,COALESCE(thread_status,''),thread_revision FROM threads WHERE user_id=? AND id=?", userID, id).Scan(&t.ID, &t.Title, &t.UpdatedAt, &t.Status, &t.Revision)
-	return t, err
+	return scanThread(s.db.QueryRowContext(ctx, threadSQL+" AND t.id=?", userID, id))
+}
+
+func (s *Store) ThreadWorkspace(ctx context.Context, userID, threadID string) (*contract.WorkspaceRef, error) {
+	t, err := s.Thread(ctx, userID, threadID)
+	return t.Workspace, err
 }
 
 func (s *Store) RenameThread(ctx context.Context, userID, id, title string) error {
