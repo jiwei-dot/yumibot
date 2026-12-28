@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react"
-import { Copy, RefreshCw } from "lucide-react"
+import { useContext, useEffect, useState, useSyncExternalStore } from "react"
+import { Copy, FolderOpen, RefreshCw } from "lucide-react"
 import { api } from "@/api/client"
 import type { CloudWorkspace, LocalDevice, PairingTokenResponse } from "@/api/types"
 import { useWorkspaceBridge } from "@/components/layout/WorkspaceBridge"
@@ -7,9 +7,10 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Confirm } from "@/components/ui/confirm"
 import { Input } from "@/components/ui/input"
+import { browserLocalBridge } from "@/lib/browserLocalBridge"
 import { localTime } from "@/lib/usage"
 import { reportError } from "@/lib/utils"
-import { SettingsGroup, SettingsRow, SettingsSection } from "./SettingsLayout"
+import { SearchDestination, SettingsGroup, SettingsRow, SettingsSection } from "./SettingsLayout"
 import { useSettings } from "./useSettings"
 
 function PairComputer() {
@@ -137,17 +138,49 @@ function CloudRow({ workspace, changed }: { workspace?: CloudWorkspace; changed:
 export function LocalDevices() {
   const { data, refresh, refreshing, fallback, setData } = useSettings(api.workspaces)
   const { reconcileActivity } = useWorkspaceBridge()
+  const { target } = useContext(SearchDestination)
+  const browser = useSyncExternalStore(browserLocalBridge.subscribe, browserLocalBridge.getDevice)
+  const [opening, setOpening] = useState(false)
   if (!data) return fallback
-  const devices = data.devices ?? []
+  const devices = data.devices?.filter(device => device.id !== browser?.id) ?? []
 
   function changed() {
     refresh()
     reconcileActivity()
   }
 
+  async function openFolder() {
+    setOpening(true)
+    try {
+      if (await browserLocalBridge.pickFolder()) changed()
+    } catch (error) {
+      reportError(error)
+    } finally {
+      setOpening(false)
+    }
+  }
+
   return (
     <>
-      <PairComputer key={JSON.stringify(devices.map(device => device.id).sort())} />
+      {browserLocalBridge.isSupported() && (
+        <SettingsSection title="This browser" description="Keep this tab open to share the folders you choose.">
+          <SettingsGroup>
+            <SettingsRow title={browser ? (browser.online ? "Online" : "Reconnecting…") : "Choose a folder on this computer"}
+              description={browser?.roots?.map(root => <div key={root.id}>
+                {root.name} · {root.access_mode === "read_write" ? "Read/Write" : "Read-only"}
+              </div>)} control={<div className="flex flex-wrap gap-2">
+                <Button size="sm" disabled={opening} onClick={openFolder}><FolderOpen />Open local folder in this browser</Button>
+                {browser && <Button size="sm" variant="outline" onClick={() => { browserLocalBridge.disconnect(); changed() }}>
+                  Disconnect
+                </Button>}
+              </div>} />
+          </SettingsGroup>
+        </SettingsSection>
+      )}
+      <details open={target === "pair"}>
+        <summary className="cursor-pointer px-3 py-2 text-sm font-medium">Advanced: background CLI connection</summary>
+        <PairComputer key={JSON.stringify(devices.map(device => device.id).sort())} />
+      </details>
       <SettingsSection title="Connected computers" target="computers"
         action={<Button size="sm" variant="outline" disabled={refreshing} onClick={changed}><RefreshCw />Refresh</Button>}>
         <SettingsGroup>
