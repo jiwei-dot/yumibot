@@ -119,7 +119,7 @@ test("chat and Theater share one conversation", async t => {
     history.mock.mockImplementation(async () => ({ turns: [turn] }))
     await act(async () => post.resolve({ turn }))
     await frame({ ...root, status: "running" })
-    await tick(t, 169)
+    await tick(t, 229)
     assert.equal(phase(host), "launching")
     await tick(t, 1)
     assert.equal(phase(host), "working")
@@ -135,6 +135,23 @@ test("chat and Theater share one conversation", async t => {
     assert.equal(phase(host), "ready")
     await frame(root)
     assert.equal(phase(host), "ready")
+  })
+
+  await t.test("Done uses only the completed turn's first answer line and skips code fences", async t => {
+    const { host, frame } = await mount(t, [root], { theater: true })
+    const label = host.querySelector('[role="status"]')
+    const complete = async (turn_id, ...parts) => {
+      await frame({ ...root, turn_id, status: "running" })
+      await frame({ ...root, turn_id, events: parts.map((text, sequence) => ({ kind: "answer", turn_id, sequence, text })) })
+      assert.equal(phase(host), "completing")
+    }
+    await complete("summary", "\n## **Report", " ready**\r\nDetails here.")
+    assert.equal(label.textContent, "Done · Report ready")
+    assert.ok(label.classList.contains("truncate"))
+    await frame({ ...root, turn_id: "unrelated", events: [{ kind: "answer", text: "Ignore me" }] })
+    assert.equal(label.textContent, "Done · Report ready")
+    await complete("code", "```js\nalert(1)\n```")
+    assert.equal(label.textContent, "Done")
   })
 
   await t.test("a socket success before POST completion is acknowledged once and typing interrupts Done", async t => {
@@ -198,7 +215,7 @@ test("chat and Theater share one conversation", async t => {
     assert.equal(phase(host), "ready")
   })
 
-  await t.test("a fast reply lets the wave finish, and reduced motion cancels every animation", async t => {
+  await t.test("the Pill and both viewport layers circle, fast replies finish the wave and reduced motion stops everything", async t => {
     const { IridescentViewport } = await server.ssrLoadModule("/src/components/ui/iridescent-viewport.tsx")
     const { IridescentFrame } = await server.ssrLoadModule("/src/components/ui/iridescent-frame.tsx")
     const preference = new window.EventTarget()
@@ -206,7 +223,7 @@ test("chat and Theater share one conversation", async t => {
     t.mock.method(globalThis, "matchMedia", () => preference)
     const animations = []
     Element.prototype.animate = (frames, timing) => {
-      const animation = { frames, timing, cancel: t.mock.fn() }
+      const animation = { frames, timing, effect: { getComputedTiming: () => ({ progress: 0.25 }) }, cancel: t.mock.fn() }
       animations.push(animation)
       return animation
     }
@@ -219,12 +236,29 @@ test("chat and Theater share one conversation", async t => {
       createElement(IridescentViewport, { phase }), createElement(IridescentFrame, { phase }, "Ready"))))
     await render("ready")
     assert.equal(animations.length, 0)
+    const spins = duration => animations.filter(a => a.timing.duration === duration && a.frames[0]?.transform?.startsWith("rotate"))
+    await render("typing")
+    assert.equal(spins(6000).length, 1)
+    await render("composing")
+    assert.equal(spins(14000)[0].frames[0].transform, "rotate(90deg)")
+    await render("working")
+    assert.equal(spins(4200).length, 3)
+    for (const spin of spins(4200)) {
+      assert.equal(spin.timing.iterations, Infinity)
+      assert.equal(spin.timing.easing, "linear")
+      const [start, end] = spin.frames.map(frame => parseFloat(frame.transform.slice(7)))
+      assert.equal(end - start, 360)
+    }
+    await render("ready")
     await render("launching")
-    const waves = animations.filter(a => a.timing.duration === 520 && a.frames[0].opacity === 0)
-    assert.deepEqual(waves.map(a => a.frames[1].offset), [0, 0.28, 0.3, 0.68])
+    assert.equal(spins(1800).length, 3)
+    const wave = animations.find(a => a.timing.duration === 580 && a.frames[0].transform === "scale(.15)")
+    assert.equal(wave.frames.at(-1).transform, "scale(1.65)")
+    assert.deepEqual(wave.frames.map(f => f.opacity), [0, 0.42, 0])
     await render("completing")
-    assert.equal(animations.filter(a => a.timing.delay > 0).length, 4)
-    assert.ok(waves.every(a => a.cancel.mock.callCount() === 0))
+    const fade = animations.find(a => a.timing.delay > 0)
+    assert.equal(fade.frames.at(-1).opacity, 0)
+    assert.equal(wave.cancel.mock.callCount(), 0)
     preference.matches = true
     preference.dispatchEvent(new window.Event("change"))
     assert.ok(animations.every(a => a.cancel.mock.callCount() > 0))
@@ -232,6 +266,9 @@ test("chat and Theater share one conversation", async t => {
     await render("launching")
     await render("working")
     await render("completing")
+    await render("typing")
+    await render("composing")
+    await render("waiting")
     assert.equal(animations.length, count)
   })
 
@@ -255,7 +292,9 @@ test("chat and Theater share one conversation", async t => {
     pill.dataset.phase = "launching"
     await act(async () => { host.append(pill) })
     assert.equal(glow().dataset.phase, "launching")
-    assert.deepEqual([...glow().children].map(child => child.dataset.edge).sort(), ["bottom", "left", "right", "top"])
+    assert.ok(glow().classList.contains("z-10"))
+    assert.equal(glow().querySelectorAll('[style*="conic-gradient"]').length, 2)
+    assert.ok(glow().querySelector('[style*="mask-composite: exclude"]'))
     await act(async () => { pill.dataset.phase = "working" })
     assert.equal(glow().dataset.phase, "working")
     await render(true)

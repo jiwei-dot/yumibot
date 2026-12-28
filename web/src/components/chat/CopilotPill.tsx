@@ -20,7 +20,16 @@ interface Props {
 }
 
 type Interaction = "idle" | "focused" | "typing"
-type Motion = keyof typeof phaseDuration
+type Motion = { phase: "launching" } | { phase: "completing"; turnId: string }
+
+function completionLabel(turn?: Turn) {
+  if (!turn) return "Done"
+  const line = deriveTurnView(turn, false).answer.trim().split(/\r?\n/, 1)[0]
+  if (/^(```|~~~|<|\||!\[)/.test(line)) return "Done"
+  const snippet = line.replace(/^(?:#{1,6}|>|[-*+])\s+/, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\*\*|__|`/g, "").trim()
+  return /[\p{L}\p{N}]/u.test(snippet) ? `Done · ${snippet}` : "Done"
+}
 
 function usePillPhase({ draft, roots, threadId }: Props, running: Turn | undefined, waiting: boolean) {
   const working = Boolean(running || draft.running)
@@ -33,13 +42,13 @@ function usePillPhase({ draft, roots, threadId }: Props, running: Turn | undefin
   function interact(state: Interaction) {
     clearTimeout(settle.current)
     setInteraction(state)
-    if (state !== "idle" && motion === "completing") setMotion(undefined)
+    if (state !== "idle" && motion?.phase === "completing") setMotion(undefined)
     if (state === "typing") settle.current = setTimeout(() => setInteraction("focused"), 650)
   }
   useEffect(() => () => clearTimeout(settle.current), [])
   useEffect(() => {
     if (!motion) return
-    const timer = setTimeout(() => setMotion(undefined), phaseDuration[motion])
+    const timer = setTimeout(() => setMotion(undefined), phaseDuration[motion.phase])
     return () => clearTimeout(timer)
   }, [motion])
 
@@ -51,7 +60,7 @@ function usePillPhase({ draft, roots, threadId }: Props, running: Turn | undefin
     if (reset || draft.deviceOffline || (waiting && !working)) {
       setMotion(undefined)
     } else if (!prior.working && working) {
-      setMotion("launching")
+      setMotion({ phase: "launching" })
     } else if (prior.working && !working) {
       const last = prior.running
       // A fast POST can replace the optimistic root directly with its terminal response.
@@ -61,7 +70,7 @@ function usePillPhase({ draft, roots, threadId }: Props, running: Turn | undefin
         : roots.find(turn => turn.turn_id === last?.turn_id)
       const done = result?.status === "succeeded" && !consumed.current.has(result.turn_id) &&
         (!result.thread_id || result.thread_id === threadId)
-      setMotion(done ? "completing" : undefined)
+      setMotion(done ? { phase: "completing", turnId: result.turn_id } : undefined)
     }
     if (reset || prior.working !== working) {
       clearTimeout(settle.current)
@@ -75,10 +84,11 @@ function usePillPhase({ draft, roots, threadId }: Props, running: Turn | undefin
 
   const hasDraft = Boolean(draft.prompt || draft.files.length)
   const phase: VisualPhase = draft.deviceOffline ? "offline" :
-    working ? motion === "launching" ? "launching" : "working" :
-    waiting ? "waiting" : motion === "completing" ? motion :
+    working ? motion?.phase === "launching" ? "launching" : "working" :
+    waiting ? "waiting" : motion?.phase === "completing" ? "completing" :
     interaction === "idle" ? "ready" : interaction === "typing" ? "typing" : hasDraft ? "composing" : "focused"
-  return { phase, interact, dismiss: () => setMotion(undefined) }
+  const completed = motion?.phase === "completing" ? roots.find(turn => turn.turn_id === motion.turnId) : undefined
+  return { phase, completed, interact, dismiss: () => setMotion(undefined) }
 }
 
 export function CopilotPill(props: Props) {
@@ -86,13 +96,13 @@ export function CopilotPill(props: Props) {
   const running = roots.findLast(turn => active(turn.status))
   const activity = details && running && deriveTurnView(running, details).currentActivity
   const waiting = roots.some(turn => turn.status === "waiting_for_user" && !resumed.has(turn.turn_id))
-  const { phase, interact, dismiss } = usePillPhase(props, running, waiting)
+  const { phase, completed, interact, dismiss } = usePillPhase(props, running, waiting)
   const working = phase === "launching" || phase === "working"
   const done = phase === "completing"
   const Icon = done ? Check : Orbit
   const status = phase === "offline" ? "Local folder disconnected — open it again to continue" :
     working ? activity ? describe(activity).label : "Working…" :
-    done ? "Done" : waiting ? "Waiting for you" : "Ready"
+    done ? completionLabel(completed) : waiting ? "Waiting for you" : "Ready"
   return (
     <IridescentFrame phase={phase} className="pointer-events-auto w-full" innerClassName="p-2">
       <Collapsible aria-label="Copilot" onClickCapture={done ? dismiss : undefined}>
