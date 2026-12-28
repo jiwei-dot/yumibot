@@ -272,14 +272,15 @@ test("chat and Theater share one conversation", async t => {
     assert.equal(animations.length, count)
   })
 
-  await t.test("Theater mirrors the portal, hiding all edges during control, Snip and disconnect", async t => {
+  await t.test("Theater keeps the glow during control without a focus ring and hides it during Snip and disconnect", async t => {
     const { DesktopTheater } = await server.ssrLoadModule("/src/components/sandbox/DesktopTheater.tsx")
     const app = createRoot(find("#root"))
     t.after(() => act(async () => app.unmount()))
-    let host
+    let host, vncHost
+    const setHost = node => { vncHost = node }
     const render = (interactive = false, snipping = false, connection = "connected") => act(async () => {
       app.render(createElement(DesktopTheater, {
-        stage: { running: true, vnc: { interactive, connection, getCanvas: () => null } },
+        stage: { running: true, vnc: { interactive, connection, setHost, getCanvas: () => null } },
         state: "running", snipping, setCopilotHost: node => { host = node },
       }))
     })
@@ -297,8 +298,15 @@ test("chat and Theater share one conversation", async t => {
     assert.ok(glow().querySelector('[style*="mask-composite: exclude"]'))
     await act(async () => { pill.dataset.phase = "working" })
     assert.equal(glow().dataset.phase, "working")
+    const lighting = glow().firstElementChild
     await render(true)
-    assert.equal(glow(), null)
+    assert.equal(glow().dataset.phase, "working")
+    assert.equal(glow().firstElementChild, lighting)
+    const dialog = find('[role="dialog"]')
+    assert.equal(dialog.querySelector('.inset-0[class*="ring-primary"]'), null)
+    assert.ok(dialog.classList.contains("focus:outline-none"))
+    assert.ok(vncHost.classList.contains("[&_canvas]:outline-none"))
+    assert.ok(vncHost.classList.contains("[&_div]:outline-none"))
     await render(false, true)
     assert.equal(glow(), null)
     assert.ok(host.parentElement.hidden)

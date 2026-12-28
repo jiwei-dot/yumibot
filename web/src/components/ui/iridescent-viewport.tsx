@@ -52,10 +52,13 @@ function Lighting({ phase }: { phase: VisualPhase }) {
         <div ref={halo} className="absolute inset-0 opacity-65" style={{ WebkitMaskImage: bloom, maskImage: bloom }}>
           <Spectrum phase={phase} offset={-12} />
         </div>
-        <div className="absolute inset-0 p-[5px]" style={{
-          WebkitMask: ribbon, mask: ribbon, WebkitMaskComposite: "xor", maskComposite: "exclude",
-        }}>
-          <Spectrum phase={phase} />
+        {/* Blur the masked ribbon from outside so the mask doesn't clip the feathering. */}
+        <div className="absolute inset-0 blur-[2px]">
+          <div className="absolute inset-0 p-[3px]" style={{
+            WebkitMask: ribbon, mask: ribbon, WebkitMaskComposite: "xor", maskComposite: "exclude",
+          }}>
+            <Spectrum phase={phase} />
+          </div>
         </div>
       </div>
       {phase !== "working" && <div className="absolute inset-0" style={{ WebkitMaskImage: waveMask, maskImage: waveMask }}>

@@ -30,7 +30,7 @@ export function VncCanvas(stage: StageProps) {
   const { vnc, running, busy } = stage
   return (
     <div data-slot="desktop-stage" className="absolute inset-0 overflow-hidden bg-muted">
-      <div ref={vnc.setHost} className="absolute inset-0" inert={!vnc.interactive} />
+      <div ref={vnc.setHost} className="absolute inset-0 [&_canvas]:outline-none [&_div]:outline-none" inert={!vnc.interactive} />
       {(busy || !running || vnc.connection !== "connected") && (
         <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-muted text-sm text-muted-foreground">
           <StageStatus {...stage} />

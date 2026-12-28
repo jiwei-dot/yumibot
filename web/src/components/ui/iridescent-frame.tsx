@@ -33,6 +33,7 @@ const spectrum = `conic-gradient(from -30deg,
   #A855F7 40%, #f5baff 46%, #F472B6 54%, #e934865e 64%,
   #FB923C 74%, #ffe0ad 78%, #fb8198 83%, #5464dc96 92%, #38BDF8)`
 const pearl = "linear-gradient(110deg, transparent 18%, #bfb3ff66 38%, white 50%, #b5deff70 62%, transparent 82%)"
+const mist = "linear-gradient(110deg, #a1e8ee99, #c6b4ffb3 45%, #ffc0da99 75%, #ffdaae80)"
 
 // Size the rotating square to its own container's diagonal, including an expanded Pill.
 export function Spectrum({ phase, offset = 0 }: { phase: VisualPhase; offset?: number }) {
@@ -95,7 +96,7 @@ function Halo({ phase }: Pick<Props, "phase">) {
       className={cn("pointer-events-none absolute -inset-1 -z-10 rounded-[inherit] blur-[14px] motion-safe:transition-opacity motion-safe:duration-300",
         focused ? "translate-y-1 opacity-25" : waiting ? "opacity-40" : phase === "typing" ? "opacity-55" :
           phase === "composing" || phase === "completing" ? "opacity-25" : "opacity-65")}
-      style={{ background: focused ? "#81caff" : waiting ? "linear-gradient(115deg, #ffbd59, #ffa783)" : undefined }}>
+      style={{ background: focused ? mist : waiting ? "linear-gradient(115deg, #ffbd59, #ffa783)" : undefined }}>
       {!focused && !waiting && <Spectrum key={phase === "typing" || phase === "composing" ? "draft" : "turn"} phase={phase} />}
     </div>
   )
