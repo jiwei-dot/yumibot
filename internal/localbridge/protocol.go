@@ -1,3 +1,4 @@
+// Package localbridge connects browser-authorized directories to the control plane.
 package localbridge
 
 import (
@@ -17,14 +18,25 @@ const (
 	maxMessage      = 6 << 20
 	chunkSize       = 64 << 10
 	maxCalls        = 8
+	maxWrite        = 4 << 20
+	maxDownload     = 16 << 20
+	maxMounts       = 128
 	callTimeout     = 45 * time.Second
 	writeTimeout    = 10 * time.Second
 )
 
 var (
-	errBusy      = errors.New("too many local bridge requests")
-	errProtocol  = errors.New("invalid local bridge message")
-	errOperation = errors.New("local file operation failed")
+	ErrDeviceOffline = errors.New("local device offline")
+	ErrRootNotFound  = errors.New("local root not found")
+	ErrReadOnly      = errors.New("local root is read-only")
+	ErrConflict      = errors.New("local file SHA-256 conflict")
+	ErrInvalidPath   = errors.New("invalid local path")
+	ErrTooLarge      = errors.New("local file or message too large")
+	errBinary        = errors.New("not UTF-8 text")
+	errMatch         = errors.New("old text must match exactly once")
+	errBusy          = errors.New("too many local bridge requests")
+	errProtocol      = errors.New("invalid local bridge message")
+	errOperation     = errors.New("local file operation failed")
 )
 
 // V1 starts with hello. Each request has one terminal result, optionally
@@ -56,7 +68,7 @@ type frame struct {
 	Data    []byte                      `json:"data,omitempty"`
 }
 
-// Never return platform errors (which may contain absolute host paths).
+// Only expose known device errors. Unknown messages may contain host paths.
 var codes = map[string]error{
 	"offline": ErrDeviceOffline, "root_not_found": ErrRootNotFound, "read_only": ErrReadOnly,
 	"conflict": ErrConflict, "invalid_path": ErrInvalidPath, "too_large": ErrTooLarge,
@@ -65,13 +77,11 @@ var codes = map[string]error{
 	"timeout": context.DeadlineExceeded, "canceled": context.Canceled,
 }
 
-func errorCode(err error) string {
-	for code, sentinel := range codes {
-		if errors.Is(err, sentinel) {
-			return code
-		}
+func bounded(n, limit int64) int64 {
+	if n <= 0 || n > limit {
+		return limit
 	}
-	return "operation_failed"
+	return n
 }
 
 func resultError(code string) error {

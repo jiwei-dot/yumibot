@@ -49,66 +49,34 @@ func (b *deviceBridge) ReadFile(_ context.Context, user, device, root, path stri
 	return []byte("<script>alert(1)</script>"), "untrusted\r\nname.html", nil
 }
 
-func TestDevicePairingAndScopedLocalFiles(t *testing.T) {
+func TestScopedBrowserFiles(t *testing.T) {
 	f := setup(t)
 	admin, u := f.register(t, "admin"), f.register(t, "owner")
-	b := &deviceBridge{user: u.ID}
+	b := &deviceBridge{user: u.ID, device: "tab-1"}
 	f.SetLocalBridge(b)
-	f.call(t, browser{}, "POST", "/api/local/pair", "{}", 401)
-	var pair struct {
-		Token, Command string
-		Expires        time.Time `json:"expires_at"`
-	}
-	check(t, json.Unmarshal([]byte(f.call(t, u, "POST", "/api/local/pair", `{"name":"laptop"}`, 201)), &pair))
-	if pair.Token == "" || time.Until(pair.Expires) < 9*time.Minute || time.Until(pair.Expires) > 10*time.Minute || pair.Command != "yumibot-local connect --server http://example.com --token "+pair.Token+" --mount project=." {
-		t.Fatal("bad pairing command or expiry")
-	}
-	body := fmt.Sprintf(`{"token":%q,"platform":"linux"}`, pair.Token)
-	var exchange struct {
-		ID     string `json:"device_id"`
-		Secret string `json:"device_token"`
-		Name   string
-	}
-	check(t, json.Unmarshal([]byte(f.call(t, browser{}, "POST", "/api/local/exchange", body, 200)), &exchange))
-	if exchange.ID == "" || exchange.Secret == "" || exchange.Name != "laptop" {
-		t.Fatal("missing device details")
-	}
-	f.call(t, u, "POST", "/api/local/exchange", body, 401)
-	b.device = exchange.ID
-	connect := func(secret string, want int) {
-		t.Helper()
-		r := httptest.NewRequest("GET", "/api/local/connect", nil)
-		if secret != "" {
-			r.Header.Set("Authorization", "Bearer "+secret)
-		}
-		r.AddCookie(admin.cookie)
-		w := httptest.NewRecorder()
-		f.public.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatal(w.Code, w.Body)
-		}
-	}
-	connect("", 401)
-	connect(pair.Token, 401)
-	check(t, f.db.SetUserStatus(t.Context(), u.ID, contract.UserDisabled))
-	connect(exchange.Secret, 401)
-	check(t, f.db.SetUserStatus(t.Context(), u.ID, contract.UserActive))
-	connect(exchange.Secret, 204)
-	if !b.connected {
-		t.Fatal("wrong WS identity")
+	r := httptest.NewRequest("GET", "/api/local/browser-connect?device_id="+b.device+"&name=Laptop", nil)
+	r.AddCookie(u.cookie)
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("Origin", "https://"+r.Host)
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	w := httptest.NewRecorder()
+	f.public.ServeHTTP(w, r)
+	if w.Code != 204 || !b.connected {
+		t.Fatal("browser connection failed", w.Code, w.Body)
 	}
 	out := f.call(t, u, "GET", "/api/workspaces", "", 200)
-	contains(t, out, true, "laptop", "Project", `"online":true`, `"cloud":[]`)
-	contains(t, out, false, "user_id", pair.Token, exchange.Secret)
-	contains(t, f.call(t, admin, "GET", "/api/workspaces", "", 200), false, exchange.ID)
-	selection := fmt.Sprintf(`{"workspace":{"kind":"local","device_id":%q,"root_id":"root"}}`, exchange.ID)
+	contains(t, out, true, "Laptop", "Project", `"online":true`, `"cloud":[]`)
+	contains(t, out, false, "user_id", "token_hash")
+	contains(t, f.call(t, admin, "GET", "/api/workspaces", "", 200), false, b.device)
+	selection := fmt.Sprintf(`{"workspace":{"kind":"local","device_id":%q,"root_id":"root"}}`, b.device)
 	f.call(t, admin, "POST", "/api/threads", selection, 404)
 	var created struct{ Thread store.Thread }
 	check(t, json.Unmarshal([]byte(f.call(t, u, "POST", "/api/threads", selection, 201)), &created))
 	if !created.Thread.Workspace.Online || created.Thread.Workspace.Name != "Project" {
 		t.Fatal(created)
 	}
-	q := "?workspace_kind=local&root_id=root&device_id=" + exchange.ID
+	q := "?workspace_kind=local&root_id=root&device_id=" + b.device
 	contains(t, f.call(t, u, "GET", "/api/sandbox/files"+q, "", 200), true, "page.html")
 	f.call(t, admin, "GET", "/api/sandbox/files"+q, "", 404)
 	for _, route := range []string{"download", "preview", "media", "source"} {
@@ -130,13 +98,12 @@ func TestDevicePairingAndScopedLocalFiles(t *testing.T) {
 		t.Fatal(run)
 	}
 	check(t, f.turns.CancelTurn(u.ID, run.TurnID))
-	revoke := "/api/local/devices/" + exchange.ID
+	revoke := "/api/local/devices/" + b.device
 	f.call(t, admin, "DELETE", revoke, "", 404)
 	f.call(t, u, "DELETE", revoke, "", 204)
 	if !b.disconnected {
 		t.Fatal("not disconnected")
 	}
-	connect(exchange.Secret, 401)
 	contains(t, f.call(t, u, "GET", "/api/threads/"+created.Thread.ID, "", 200), false, `"online":true`)
 	f.call(t, u, "GET", "/api/sandbox/files"+q, "", 404)
 	f.call(t, u, "POST", endpoint, `{"prompt":"hi"}`, 404)
@@ -153,6 +120,10 @@ func TestScopedCloudFilesAndDeliverables(t *testing.T) {
 	f.call(t, admin, "PUT", uri, `{"name":"other"}`, 404)
 	f.call(t, admin, "DELETE", uri, "", 404)
 	contains(t, f.call(t, u, "PUT", uri, `{"name":"Renamed"}`, 200), true, id, "Renamed")
+	list := f.call(t, u, "GET", "/api/workspaces", "", 200)
+	contains(t, list, true, id, "Renamed", `"devices":[]`)
+	contains(t, list, false, "user_id", "dir_name")
+	contains(t, f.call(t, admin, "GET", "/api/workspaces", "", 200), false, id)
 	selection := fmt.Sprintf(`{"workspace":{"kind":"cloud","id":%q}}`, id)
 	f.call(t, admin, "POST", "/api/threads", selection, 404)
 	var th struct{ Thread store.Thread }
@@ -338,16 +309,11 @@ func TestBrowserBridge(t *testing.T) {
 		t.Fatal(written)
 	}
 
-	token, err := f.db.CreatePairingToken(t.Context(), u.ID, "Laptop", time.Minute)
-	check(t, err)
-	// Even a paired client that reports "browser" must remain visible.
-	cli, _, err := f.db.ConsumePairingToken(t.Context(), token, "", "browser")
-	check(t, err)
 	check(t, ws.Close())
 	expect(false)
 	offline := list()
 	contains(t, offline, false, "tab-1", "This browser")
-	contains(t, offline, true, cli.ID, "Laptop", `"online":false`)
+	contains(t, offline, true, `"devices":[]`)
 	ws = dial(u, path+"&name="+url.QueryEscape(strings.Repeat("名", 80)), origin, 101)
 	send(`{"type":"hello","version":1,"platform":"browser","roots":[]}`)
 	expect(true)

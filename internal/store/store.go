@@ -52,10 +52,6 @@ CREATE TABLE IF NOT EXISTS cloud_workspaces (
  name TEXT NOT NULL, dir_name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS cloud_owner ON cloud_workspaces(user_id,updated_at);
-CREATE TABLE IF NOT EXISTS pairing_tokens (
- token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
- device_name TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, consumed_at INTEGER NOT NULL DEFAULT 0
-);
 CREATE TABLE IF NOT EXISTS threads (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
  title TEXT NOT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
@@ -105,7 +101,7 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT N
 `
 
 // Browser devices share the empty hash. SQLite requires rebuilding the old
-// table to replace its inline UNIQUE constraint with a partial index.
+// table to remove its inline UNIQUE constraint.
 func migrateLocalDevices(tx *sql.Tx) error {
 	const table = `CREATE TABLE IF NOT EXISTS local_devices (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
@@ -124,8 +120,7 @@ func migrateLocalDevices(tx *sql.Tx) error {
  DROP TABLE old_local_devices;`
 	}
 	_, err := tx.Exec(ddl + `
- CREATE INDEX IF NOT EXISTS device_owner ON local_devices(user_id,revoked_at);
- CREATE UNIQUE INDEX IF NOT EXISTS device_token ON local_devices(token_hash) WHERE token_hash<>'';`)
+ CREATE INDEX IF NOT EXISTS device_owner ON local_devices(user_id,revoked_at);`)
 	return err
 }
 

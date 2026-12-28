@@ -7,8 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +36,7 @@ func newLoopback(t *testing.T) *loopback {
 		l.events <- event{u, d, online, roots}
 	}))
 	l.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		user := strings.TrimPrefix(r.URL.Path, "/")
 		l.ServeDeviceWS(w, r, user, "shared")
 	}))
 	t.Cleanup(l.server.Close)
@@ -47,7 +46,7 @@ func newLoopback(t *testing.T) *loopback {
 func (l *loopback) dial(t *testing.T, user string) *websocket.Conn {
 	t.Helper()
 	dialer := websocket.Dialer{TLSClientConfig: l.server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()}
-	ws, _, err := dialer.Dial("wss"+strings.TrimPrefix(l.server.URL, "https"), http.Header{"Authorization": {"Bearer " + user}})
+	ws, _, err := dialer.Dial("wss"+strings.TrimPrefix(l.server.URL, "https")+"/"+user, nil)
 	checkErr(t, err, nil)
 	t.Cleanup(func() { ws.Close() })
 	return ws
@@ -67,29 +66,67 @@ func (l *loopback) expect(t *testing.T, user string, online bool) []contract.Loc
 	return nil
 }
 
-func (l *loopback) agent(t *testing.T, user string, f *FS) <-chan struct{} {
+func checkErr(t *testing.T, got, want error) {
+	t.Helper()
+	if !errors.Is(got, want) {
+		t.Fatalf("got error %v, want %v", got, want)
+	}
+}
+
+func (l *loopback) browser(t *testing.T, user, root string) *websocket.Conn {
 	t.Helper()
 	ws := l.dial(t, user)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() { defer close(done); f.ServeAgent(ctx, ws) }()
-	t.Cleanup(func() { cancel(); <-done })
+	checkErr(t, ws.SetReadDeadline(time.Now().Add(5*time.Second)), nil)
+	checkErr(t, ws.WriteJSON(frame{Type: "hello", Version: 1, Platform: "browser", Roots: []contract.LocalRoot{{ID: root, Name: "Project"}}}), nil)
 	l.expect(t, user, true)
-	return done
+	return ws
+}
+
+type exchange struct {
+	request, result frame
+}
+
+// Script only the wire messages. No filesystem is needed on either side.
+func serveReplies(t *testing.T, ws *websocket.Conn, steps ...exchange) {
+	t.Helper()
+	done := make(chan struct{})
+	t.Cleanup(func() { ws.Close(); <-done })
+	go func() {
+		defer close(done)
+		for _, step := range steps {
+			var req frame
+			if err := ws.ReadJSON(&req); err != nil {
+				t.Error(err)
+				ws.Close()
+				return
+			}
+			want := step.request
+			want.Type, want.ID = "request", req.ID
+			if req.ID == 0 || !reflect.DeepEqual(req, want) {
+				t.Errorf("unexpected request for %s %q: got %s %q on root %q", want.Op, want.Path, req.Op, req.Path, req.Root)
+				ws.Close()
+				return
+			}
+			res := step.result
+			res.Type, res.ID = "result", req.ID
+			if err := ws.WriteJSON(res); err != nil {
+				t.Error(err)
+				ws.Close()
+				return
+			}
+		}
+	}()
 }
 
 func TestBridgeOperations(t *testing.T) {
 	l := newLoopback(t)
-	dir := t.TempDir()
-	files := mountFS(t, Mount{Name: "project", Path: dir}, Mount{Name: "readonly", Path: t.TempDir(), AccessMode: contract.WorkspaceReadOnly})
-	done := l.agent(t, "alice", files)
+	const u, d, id = "alice", "shared", "r"
+	ws := l.browser(t, u, id)
 	ctx := t.Context()
-	const u, d = "alice", "shared"
 	online, roots := l.DeviceOnline(u, d)
-	if !online || len(roots) != 2 {
+	if !online || len(roots) != 1 || roots[0].ID != id {
 		t.Fatal(online, roots)
 	}
-	id, ro := roots[0].ID, roots[1].ID
 	roots[0].ID = "changed"
 	if ok, _ := l.DeviceOnline("bob", d); ok {
 		t.Fatal("cross-user online disclosure")
@@ -99,21 +136,38 @@ func TestBridgeOperations(t *testing.T) {
 	l.DisconnectDevice("bob", d)
 	_, err = l.ListDir(ctx, u, d, "other", "")
 	checkErr(t, err, ErrRootNotFound)
-	checkErr(t, l.Mkdir(ctx, u, d, ro, "no"), ErrReadOnly)
+
+	const path = "sub/note"
+	serveReplies(t, ws,
+		exchange{frame{Op: "mkdir", Root: id, Path: "sub"}, frame{}},
+		exchange{frame{Op: "write", Root: id, Path: path, Content: []byte("before"), CreateDirs: true},
+			frame{Write: &contract.LocalWriteResult{Created: true, SHA256: "v1"}}},
+		exchange{frame{Op: "patch", Root: id, Path: path, OldText: "before", NewText: "after", Expected: "wrong"},
+			frame{Error: "conflict"}},
+		exchange{frame{Op: "patch", Root: id, Path: path, OldText: "before", NewText: "after", Expected: "v1"},
+			frame{Write: &contract.LocalWriteResult{SizeBytes: 5, SHA256: "v2"}}},
+		exchange{frame{Op: "text", Root: id, Path: path, MaxBytes: 3},
+			frame{Read: &contract.LocalReadResult{Content: "aft", Truncated: true, SHA256: "v2"}}},
+		exchange{frame{Op: "list", Root: id, Path: "sub"},
+			frame{Entries: []contract.LocalEntry{{Name: "note", SizeBytes: 5}}}},
+		exchange{frame{Op: "search", Root: id, Path: "sub", Query: "after", MaxResults: 1},
+			frame{Matches: []contract.LocalSearchMatch{{Path: path, Line: 1}}}},
+		exchange{frame{Op: "text", Root: id, Path: "../outside"}, frame{Error: "invalid_path"}},
+	)
 	checkErr(t, l.Mkdir(ctx, u, d, id, "sub"), nil)
-	wrote, err := l.WriteFile(ctx, u, d, id, "sub/note", "before", "", false)
+	wrote, err := l.WriteFile(ctx, u, d, id, path, "before", "", true)
 	checkErr(t, err, nil)
-	if !wrote.Created || wrote.SHA256 != digest("before") {
+	if !wrote.Created || wrote.SHA256 != "v1" {
 		t.Fatal(wrote)
 	}
-	_, err = l.PatchFile(ctx, u, d, id, "sub/note", "before", "after", "wrong")
+	_, err = l.PatchFile(ctx, u, d, id, path, "before", "after", "wrong")
 	checkErr(t, err, ErrConflict)
-	patch, err := l.PatchFile(ctx, u, d, id, "sub/note", "before", "after", wrote.SHA256)
+	patch, err := l.PatchFile(ctx, u, d, id, path, "before", "after", wrote.SHA256)
 	checkErr(t, err, nil)
-	if patch.Created || patch.SizeBytes != 5 || patch.SHA256 != digest("after") {
+	if patch.Created || patch.SizeBytes != 5 || patch.SHA256 != "v2" {
 		t.Fatal(patch)
 	}
-	text, err := l.ReadText(ctx, u, d, id, "sub/note", 3)
+	text, err := l.ReadText(ctx, u, d, id, path, 3)
 	checkErr(t, err, nil)
 	if !text.Truncated || text.Content != "aft" || text.SHA256 != patch.SHA256 {
 		t.Fatal(text)
@@ -123,80 +177,88 @@ func TestBridgeOperations(t *testing.T) {
 	if len(entries) != 1 || entries[0].Name != "note" || entries[0].SizeBytes != 5 {
 		t.Fatal(entries)
 	}
-	found, err := l.Search(ctx, u, d, id, "after", "", 1)
+	found, err := l.Search(ctx, u, d, id, "after", "sub", 1)
 	checkErr(t, err, nil)
-	if len(found) != 1 || found[0].Path != "sub/note" || found[0].Line != 1 {
+	if len(found) != 1 || found[0].Path != path || found[0].Line != 1 {
 		t.Fatal(found)
 	}
 	_, err = l.ReadText(ctx, u, d, id, "../outside", 0)
 	checkErr(t, err, ErrInvalidPath)
+	l.DisconnectDevice(u, d)
+	l.expect(t, u, false)
+	_, err = l.ListDir(ctx, u, d, id, "")
+	checkErr(t, err, ErrDeviceOffline)
+}
 
-	// Multiple interleaved multi-chunk responses must stay with their caller.
+func TestInterleavedDownloads(t *testing.T) {
+	l := newLoopback(t)
+	ws := l.browser(t, "alice", "r")
+	chunk := func(name string) []byte {
+		data := bytes.Repeat([]byte{0xff}, chunkSize)
+		copy(data, name)
+		return data
+	}
 	var wg sync.WaitGroup
 	for i := range maxCalls {
 		name := fmt.Sprintf("blob%d", i)
-		want := bytes.Repeat([]byte{0, byte(i), 0xff}, chunkSize+1)
-		put(t, dir, name, string(want))
 		wg.Go(func() {
-			got, base, err := l.ReadFile(ctx, u, d, id, name, 0)
+			got, base, err := l.ReadFile(t.Context(), "alice", "shared", "r", name, int64(chunkSize+len(name)))
+			want := append(chunk(name), name...)
 			if err != nil || base != name || !bytes.Equal(got, want) {
 				t.Errorf("download %q: %d bytes, name=%s, err=%v", name, len(got), base, err)
 			}
 		})
 	}
-	wg.Wait()
-	_, _, err = l.ReadFile(ctx, u, d, id, "blob1", 123)
-	checkErr(t, err, ErrTooLarge)
-	l.DisconnectDevice(u, d)
-	l.expect(t, u, false)
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("agent still connected")
+	// Send every first chunk before completing any download.
+	var requests [maxCalls]frame
+	for i := range requests {
+		req := &requests[i]
+		checkErr(t, ws.ReadJSON(req), nil)
+		if req.Type != "request" || req.Op != "file" || req.Root != "r" || req.MaxBytes != int64(chunkSize+len(req.Path)) {
+			t.Fatal(req)
+		}
+		checkErr(t, ws.WriteJSON(frame{Type: "chunk", ID: req.ID, Data: chunk(req.Path)}), nil)
 	}
-	_, err = l.ListDir(ctx, u, d, id, "")
-	checkErr(t, err, ErrDeviceOffline)
+	for _, req := range requests {
+		checkErr(t, ws.WriteJSON(frame{Type: "chunk", ID: req.ID, Data: []byte(req.Path)}), nil)
+		checkErr(t, ws.WriteJSON(frame{Type: "result", ID: req.ID, Name: req.Path}), nil)
+	}
+	wg.Wait()
 }
 
 func TestReconnectAndUserIsolation(t *testing.T) {
 	l := newLoopback(t)
-	first, id, _ := fixture(t)
-	second, other, _ := fixture(t)
-	old := l.agent(t, "alice", first)
-	l.agent(t, "bob", first)
-	l.agent(t, "alice", second)
-	select {
-	case <-old:
-	case <-time.After(3 * time.Second):
-		t.Fatal("stale agent still connected")
+	old := l.browser(t, "alice", "first")
+	bob := l.browser(t, "bob", "first")
+	ctx := t.Context()
+	pending := make(chan error, 1)
+	go func() { pending <- l.Mkdir(ctx, "alice", "shared", "first", "pending") }()
+	var req frame
+	checkErr(t, old.ReadJSON(&req), nil)
+	current := l.browser(t, "alice", "second")
+	checkErr(t, <-pending, ErrDeviceOffline)
+	_, _, err := old.ReadMessage()
+	var closed *websocket.CloseError
+	if !errors.As(err, &closed) {
+		t.Fatalf("stale connection still open: %v", err)
 	}
-	_, err := l.ListDir(t.Context(), "alice", "shared", id, "")
+	serveReplies(t, current, exchange{frame{Op: "list", Root: "second"}, frame{}})
+	serveReplies(t, bob, exchange{frame{Op: "list", Root: "first"}, frame{}})
+	_, err = l.ListDir(ctx, "alice", "shared", "first", "")
 	checkErr(t, err, ErrRootNotFound)
-	_, err = l.ListDir(t.Context(), "alice", "shared", other, "")
-	checkErr(t, err, nil)
-	_, err = l.ListDir(t.Context(), "bob", "shared", id, "")
+	_, err = l.ListDir(ctx, "alice", "shared", "second", "")
 	checkErr(t, err, nil)
 	l.DisconnectDevice("alice", "shared")
 	l.expect(t, "alice", false)
-	if ok, _ := l.DeviceOnline("bob", "shared"); !ok {
-		t.Fatal("wrong user disconnected")
-	}
+	_, err = l.ListDir(ctx, "bob", "shared", "first", "")
+	checkErr(t, err, nil)
 	l.DisconnectDevice("bob", "shared")
 	l.expect(t, "bob", false)
 }
 
-func (l *loopback) manual(t *testing.T) *websocket.Conn {
-	t.Helper()
-	ws := l.dial(t, "alice")
-	checkErr(t, ws.SetReadDeadline(time.Now().Add(5*time.Second)), nil)
-	checkErr(t, ws.WriteJSON(frame{Type: "hello", Version: 1, Platform: "test", Roots: []contract.LocalRoot{{ID: "r", Name: "root"}}}), nil)
-	l.expect(t, "alice", true)
-	return ws
-}
-
 func TestCancellationAndLateResponse(t *testing.T) {
 	l := newLoopback(t)
-	ws := l.manual(t)
+	ws := l.browser(t, "alice", "r")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	out := make(chan error, 1)
@@ -225,29 +287,6 @@ func TestCancellationAndLateResponse(t *testing.T) {
 	checkErr(t, <-out, ErrDeviceOffline)
 }
 
-func TestAgentCancelsQueuedWrite(t *testing.T) {
-	l := newLoopback(t)
-	f, id, dir := fixture(t)
-	done := l.agent(t, "alice", f)
-	checkErr(t, f.lock(), nil)
-	defer f.unlock()
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	_, err := l.WriteFile(ctx, "alice", "shared", id, "late", "no", "", false)
-	checkErr(t, err, context.DeadlineExceeded)
-	// A concurrent request still completes while the write is blocked.
-	_, err = l.ListDir(t.Context(), "alice", "shared", id, "")
-	checkErr(t, err, nil)
-	l.DisconnectDevice("alice", "shared")
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("agent did not cancel blocked operation")
-	}
-	_, err = os.Stat(filepath.Join(dir, "late"))
-	checkErr(t, err, os.ErrNotExist)
-}
-
 func TestDisconnectDuringHello(t *testing.T) {
 	l := newLoopback(t)
 	ws := l.dial(t, "alice")
@@ -266,7 +305,7 @@ func TestDisconnectDuringHello(t *testing.T) {
 
 func TestPendingLimitAndOversizeChunk(t *testing.T) {
 	l := newLoopback(t)
-	ws := l.manual(t)
+	ws := l.browser(t, "alice", "r")
 	results := make(chan error, maxCalls)
 	for range maxCalls {
 		go func() { _, _, err := l.ReadFile(t.Context(), "alice", "shared", "r", "x", 1); results <- err }()
@@ -303,60 +342,33 @@ func TestInvalidHello(t *testing.T) {
 	}
 }
 
-func TestBridgeWriteLimitAndMalformedFrame(t *testing.T) {
+func TestBridgeWriteLimit(t *testing.T) {
 	l := newLoopback(t)
-	f, id, _ := fixture(t)
-	l.agent(t, "alice", f)
+	ws := l.browser(t, "alice", "r")
 	// JSON escaping of markup must not prevent a full 4 MiB write.
 	content := strings.Repeat("<", maxWrite)
-	wrote, err := l.WriteFile(t.Context(), "alice", "shared", id, "large", content, "", false)
+	serveReplies(t, ws, exchange{frame{Op: "write", Root: "r", Path: "large", Content: []byte(content)},
+		frame{Write: &contract.LocalWriteResult{SizeBytes: maxWrite}}})
+	wrote, err := l.WriteFile(t.Context(), "alice", "shared", "r", "large", content, "", false)
 	checkErr(t, err, nil)
-	if wrote.SizeBytes != maxWrite || wrote.SHA256 != digest(content) {
+	if wrote.SizeBytes != maxWrite {
 		t.Fatal(wrote)
 	}
-	_, err = l.WriteFile(t.Context(), "alice", "shared", id, "large", content+"x", "", false)
+	_, err = l.WriteFile(t.Context(), "alice", "shared", "r", "large", content+"x", "", false)
 	checkErr(t, err, ErrTooLarge)
-	ws := l.manual(t)
+}
+
+func TestOversizeMessage(t *testing.T) {
+	l := newLoopback(t)
+	ws := l.browser(t, "alice", "r")
 	// The reader must close the connection before accepting a frame over 6 MiB.
 	_ = ws.WriteJSON(frame{Type: "result", ID: 1, Query: strings.Repeat("x", maxMessage)})
 	l.expect(t, "alice", false)
 }
 
-func TestAgentReceivesCancel(t *testing.T) {
-	f, id, _ := fixture(t)
-	checkErr(t, f.lock(), nil)
-	defer f.unlock()
-	accepted := make(chan *websocket.Conn, 1)
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upgrader := websocket.Upgrader{}
-		ws, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		accepted <- ws
-	}))
-	defer server.Close()
-	l := loopback{server: server}
-	ws := l.dial(t, "alice")
-	done := make(chan struct{})
-	go func() { defer close(done); f.ServeAgent(t.Context(), ws) }()
-	remote := <-accepted
-	defer func() { remote.Close(); <-done }()
-	checkErr(t, remote.SetReadDeadline(time.Now().Add(3*time.Second)), nil)
-	var hello, reply frame
-	checkErr(t, remote.ReadJSON(&hello), nil)
-	checkErr(t, remote.WriteJSON(frame{Type: "request", ID: 1, Op: "mkdir", Root: id, Path: "never"}), nil)
-	checkErr(t, remote.WriteJSON(frame{Type: "cancel", ID: 1}), nil)
-	checkErr(t, remote.ReadJSON(&reply), nil)
-	if reply.ID != 1 || reply.Type != "result" || reply.Error != "canceled" {
-		t.Fatal(reply)
-	}
-}
-
 func TestDynamicRoots(t *testing.T) {
 	l := newLoopback(t)
-	ws := l.manual(t)
+	ws := l.browser(t, "alice", "r")
 	ctx := t.Context()
 	const u, d = "alice", "shared"
 	// An update must not consume the result of an in-flight request.
@@ -399,7 +411,7 @@ func TestDynamicRoots(t *testing.T) {
 
 func TestConcurrentRootsLookup(t *testing.T) {
 	l := newLoopback(t)
-	ws := l.manual(t)
+	ws := l.browser(t, "alice", "r")
 	const u, d = "alice", "shared"
 	stop := make(chan struct{})
 	var readers sync.WaitGroup

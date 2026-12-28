@@ -1,17 +1,11 @@
 package server
 
 import (
-	"database/sql"
-	"errors"
 	"net/http"
-	"regexp"
-	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
-	"github.com/jiwei-dot/yumibot/internal/auth"
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/control"
 	"github.com/jiwei-dot/yumibot/internal/store"
@@ -46,20 +40,17 @@ func (s *Server) workspaces(w http.ResponseWriter, r *http.Request, u store.User
 	if err != nil {
 		return err
 	}
-	for i := range devices {
-		d := &devices[i]
-		d.UserID = ""
-		if s.localBridge != nil {
+	online := devices[:0]
+	if s.localBridge != nil {
+		for _, d := range devices {
 			d.Online, d.Roots = s.localBridge.DeviceOnline(u.ID, d.ID)
-			if !d.Online {
-				d.Roots = nil
+			if d.Online {
+				d.UserID = ""
+				online = append(online, d)
 			}
 		}
 	}
-	devices = slices.DeleteFunc(devices, func(d contract.LocalDevice) bool {
-		return d.Platform == "browser" && !d.Online
-	})
-	reply(w, 200, object{"cloud": cloud, "devices": devices})
+	reply(w, 200, object{"cloud": cloud, "devices": online})
 	return nil
 }
 
@@ -93,54 +84,6 @@ func (s *Server) cloudWorkspace(w http.ResponseWriter, r *http.Request, u store.
 	return nil
 }
 
-// The origin goes into a copyable shell command. Only accept host, IP and port characters.
-var commandHost = regexp.MustCompile(`^[[:alnum:].:\[\]-]+$`)
-
-func requestOrigin(r *http.Request) string {
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-		return "https://" + r.Host
-	}
-	return "http://" + r.Host
-}
-
-func (s *Server) pair(w http.ResponseWriter, r *http.Request, u store.User) error {
-	var in struct{ Name string }
-	if r.ContentLength != 0 {
-		if err := decode(w, r, &in); err != nil {
-			return err
-		}
-	}
-	if !commandHost.MatchString(r.Host) {
-		return control.ErrInvalidRequest
-	}
-	const ttl = 10 * time.Minute
-	expires := time.Now().UTC().Add(ttl)
-	token, err := s.db.CreatePairingToken(r.Context(), u.ID, in.Name, ttl)
-	if err != nil {
-		return err
-	}
-	cmd := "yumibot-local connect --server " + requestOrigin(r) + " --token " + token + " --mount project=."
-	reply(w, 201, object{"token": token, "command": cmd, "expires_at": expires})
-	return nil
-}
-
-func (s *Server) exchange(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Token, Name, Platform string }
-	if err := decode(w, r, &in); err != nil {
-		s.failure(w, err)
-		return
-	}
-	d, secret, err := s.db.ConsumePairingToken(r.Context(), in.Token, in.Name, in.Platform)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			err = auth.ErrUnauthorized
-		}
-		s.failure(w, err)
-		return
-	}
-	reply(w, 200, object{"device_id": d.ID, "device_token": secret, "name": d.Name})
-}
-
 func (s *Server) browserConnect(w http.ResponseWriter, r *http.Request, u store.User) error {
 	if s.localBridge == nil {
 		http.Error(w, "local bridge unavailable", http.StatusServiceUnavailable)
@@ -148,7 +91,11 @@ func (s *Server) browserConnect(w http.ResponseWriter, r *http.Request, u store.
 	}
 	// CrossOriginProtection allows GET. Check browser headers before the
 	// upsert, since the WebSocket upgrader's origin check happens later.
-	if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, requestOrigin(r)) {
+	scheme := "http"
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "https"
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, scheme+"://"+r.Host) {
 		return control.ErrForbidden
 	}
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
@@ -171,24 +118,6 @@ func (s *Server) browserConnect(w http.ResponseWriter, r *http.Request, u store.
 	}
 	s.localBridge.ServeDeviceWS(w, r, u.ID, device.ID)
 	return nil
-}
-
-func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || token == "" {
-		s.failure(w, auth.ErrUnauthorized)
-		return
-	}
-	d, user, err := s.db.AuthenticateDevice(r.Context(), token)
-	if err != nil {
-		s.failure(w, auth.ErrUnauthorized)
-		return
-	}
-	if s.localBridge == nil {
-		http.Error(w, "local bridge unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	s.localBridge.ServeDeviceWS(w, r, user.ID, d.ID)
 }
 
 func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request, u store.User) error {

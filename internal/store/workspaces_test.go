@@ -5,9 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jiwei-dot/yumibot/internal/contract"
@@ -83,73 +81,6 @@ func TestWorkspaceBindingsAndReopen(t *testing.T) {
 	}
 }
 
-func TestOneTimePairingAndDeviceAuthentication(t *testing.T) {
-	ctx, s := t.Context(), database(t)
-	admin, u := user(t, s, "admin"), user(t, s, "owner")
-	expired, err := s.CreatePairingToken(ctx, u.ID, "", -time.Second)
-	must(t, err)
-	if _, _, err = s.ConsumePairingToken(ctx, expired, "", ""); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal(err)
-	}
-	raw, err := s.CreatePairingToken(ctx, u.ID, "laptop", time.Minute)
-	must(t, err)
-	var stored string
-	must(t, s.db.QueryRow("SELECT token_hash FROM pairing_tokens WHERE device_name='laptop'").Scan(&stored))
-	if len(raw) < 40 || stored != tokenHash(raw) {
-		t.Fatal("pairing secret storage")
-	}
-	var wg sync.WaitGroup
-	tokens := make(chan string, 8)
-	for range 8 {
-		wg.Go(func() {
-			d, secret, err := s.ConsumePairingToken(ctx, raw, "", "linux")
-			if err == nil {
-				if d.UserID != u.ID || d.Name != "laptop" {
-					t.Error(d)
-				}
-				tokens <- secret
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				t.Error(err)
-			}
-		})
-	}
-	wg.Wait()
-	if len(tokens) != 1 {
-		t.Fatal(len(tokens))
-	}
-	secret := <-tokens
-	must(t, s.db.QueryRow("SELECT token_hash FROM local_devices").Scan(&stored))
-	if len(secret) < 40 || secret == raw || stored != tokenHash(secret) {
-		t.Fatal("device secret storage")
-	}
-	if _, _, err = s.AuthenticateDevice(ctx, raw); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal(err)
-	}
-	d, owner, err := s.AuthenticateDevice(ctx, secret)
-	must(t, err)
-	if owner.ID != u.ID || d.UserID != u.ID || d.LastSeenAt.IsZero() {
-		t.Fatal(d, owner)
-	}
-	if err = s.RevokeLocalDevice(ctx, admin.ID, d.ID); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal(err)
-	}
-	must(t, s.TouchLocalDevice(ctx, u.ID, d.ID))
-	must(t, s.SetUserStatus(ctx, u.ID, contract.UserDisabled))
-	if _, _, err = s.AuthenticateDevice(ctx, secret); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal(err)
-	}
-	must(t, s.SetUserStatus(ctx, u.ID, contract.UserActive))
-	must(t, s.RevokeLocalDevice(ctx, u.ID, d.ID))
-	if _, _, err = s.AuthenticateDevice(ctx, secret); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal(err)
-	}
-	devices, err := s.ListLocalDevices(ctx, u.ID)
-	must(t, err)
-	if len(devices) != 0 {
-		t.Fatal(devices)
-	}
-}
-
 func TestEnsureBrowserDevice(t *testing.T) {
 	ctx, s := t.Context(), database(t)
 	a, b := user(t, s, "alice"), user(t, s, "bob")
@@ -163,16 +94,6 @@ func TestEnsureBrowserDevice(t *testing.T) {
 	if d.ID != "Tab_1-a" || d.UserID != a.ID || d.Platform != "browser" || d.Name != "Chrome" || d.LastSeenAt.IsZero() {
 		t.Fatal(d)
 	}
-	var hash string
-	must(t, s.db.QueryRow("SELECT token_hash FROM local_devices WHERE id=?", d.ID).Scan(&hash))
-	if hash != "" {
-		t.Fatal("browser received a bearer credential")
-	}
-	for _, raw := range []string{"", d.ID, newToken()} {
-		if _, _, err := s.AuthenticateDevice(ctx, raw); !errors.Is(err, sql.ErrNoRows) {
-			t.Fatalf("browser bearer authentication: %v", err)
-		}
-	}
 	_, err = s.db.Exec("UPDATE local_devices SET last_seen_at=1 WHERE id=?", d.ID)
 	must(t, err)
 	again, err := s.EnsureBrowserDevice(ctx, a.ID, d.ID, "Edge")
@@ -183,12 +104,38 @@ func TestEnsureBrowserDevice(t *testing.T) {
 	if _, err := s.EnsureBrowserDevice(ctx, b.ID, d.ID, "Other"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
+	if _, err := s.GetLocalDevice(ctx, b.ID, d.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	if err := s.TouchLocalDevice(ctx, b.ID, d.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	if err := s.RevokeLocalDevice(ctx, b.ID, d.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	must(t, s.TouchLocalDevice(ctx, a.ID, d.ID))
 	owned, err := s.GetLocalDevice(ctx, a.ID, d.ID)
 	must(t, err)
-	if owned.Name != "Edge" {
+	if owned.Name != "Edge" || owned.LastSeenAt.Before(again.LastSeenAt) {
 		t.Fatal(owned)
 	}
+	ref := &contract.WorkspaceRef{Kind: contract.WorkspaceLocal, DeviceID: d.ID, RootID: "project"}
+	if _, err := s.CreateThread(ctx, b.ID, "other", ref); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	thread, err := s.CreateThread(ctx, a.ID, "local", ref)
+	must(t, err)
 	must(t, s.RevokeLocalDevice(ctx, a.ID, d.ID))
+	devices, err := s.ListLocalDevices(ctx, a.ID)
+	must(t, err)
+	if len(devices) != 0 {
+		t.Fatal(devices)
+	}
+	stale, err := s.Thread(ctx, a.ID, thread.ID)
+	must(t, err)
+	if w := stale.Workspace; w == nil || w.DeviceID != d.ID || w.RootID != ref.RootID || w.DeviceName != "" {
+		t.Fatal(stale)
+	}
 	if _, err := s.EnsureBrowserDevice(ctx, a.ID, d.ID, "Reopen"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
@@ -200,7 +147,7 @@ func TestBrowserDeviceMigration(t *testing.T) {
 	s, err := Open(file)
 	must(t, err)
 	u := user(t, s, "owner")
-	// Recreate the pre-browser schema with a paired device.
+	// Older databases enforced uniqueness even for the empty browser hash.
 	_, err = s.db.Exec(`DROP TABLE local_devices;
  CREATE TABLE local_devices (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
@@ -208,7 +155,7 @@ func TestBrowserDeviceMigration(t *testing.T) {
  last_seen_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, revoked_at INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX device_owner ON local_devices(user_id,revoked_at);`)
 	must(t, err)
-	_, err = s.db.Exec("INSERT INTO local_devices VALUES('cli',?,'Laptop','linux',?,1,2,0)", u.ID, tokenHash("secret"))
+	_, err = s.db.Exec("INSERT INTO local_devices VALUES('old',?,'Laptop','browser','legacy',1,2,0)", u.ID)
 	must(t, err)
 	must(t, s.Close())
 
@@ -219,16 +166,13 @@ func TestBrowserDeviceMigration(t *testing.T) {
 		_, err = s.EnsureBrowserDevice(ctx, u.ID, id, "Tab")
 		must(t, err)
 	}
-	if _, err := s.EnsureBrowserDevice(ctx, u.ID, "cli", "Imposter"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.EnsureBrowserDevice(ctx, u.ID, "old", "Imposter"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
-	d, _, err := s.AuthenticateDevice(ctx, "secret")
+	d, err := s.GetLocalDevice(ctx, u.ID, "old")
 	must(t, err)
-	if d.ID != "cli" || d.Name != "Laptop" || d.CreatedAt.UnixMilli() != 2 {
+	if d.Name != "Laptop" || d.CreatedAt.UnixMilli() != 2 {
 		t.Fatal(d)
-	}
-	if _, err := s.db.Exec("INSERT INTO local_devices VALUES('dup',?,'Other','linux',?,1,2,0)", u.ID, tokenHash("secret")); err == nil {
-		t.Fatal("accepted duplicate CLI token")
 	}
 	devices, err := s.ListLocalDevices(ctx, u.ID)
 	must(t, err)
