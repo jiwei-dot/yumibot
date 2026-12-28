@@ -66,12 +66,16 @@ test("region snip", async t => {
     assert.equal(client.resizeSession, true)
 
     await t.test("Snip releases control, Escape and pointercancel abort without leaving Theater", async () => {
+      const host = () => find('[data-slot="copilot-host"]')
+      assert.equal(host().parentElement.hidden, false)
       await press(byName("Snip"))
+      assert.equal(host().parentElement.hidden, true)
       assert.equal(client.viewOnly, true)
       assert.equal(client.resizeSession, false)
       await pointer("pointerdown", 120, 150)
       await key(document.activeElement, "Escape")
       assert.equal(overlay(), null)
+      assert.equal(host().parentElement.hidden, false)
       assert.equal(bridge.desktopMode, "theater")
       await press(byName("Snip"))
       await pointer("pointerdown", 100, 200)

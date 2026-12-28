@@ -34,8 +34,8 @@ export function DesktopTheater({ stage, setCopilotHost, snipping, setSnipping, d
         {vnc.interactive && <div className="pointer-events-none absolute inset-0 ring-2 ring-inset ring-primary/70" />}
         <div hidden={snipping}>
           <DesktopDock {...actions} vnc={vnc} busy={!!stage.busy} snip={snip} />
-          <div data-slot="copilot-host" ref={setCopilotHost}
-            className="absolute inset-x-3 bottom-4 mx-auto w-auto max-w-2xl empty:hidden" />
+          <div data-slot="copilot-host" data-connection={vnc.connection} ref={setCopilotHost}
+            className="pointer-events-none absolute inset-x-3 bottom-[calc(env(safe-area-inset-bottom,0px)+clamp(3rem,6dvh,3.75rem))] z-10 mx-auto max-w-lg empty:hidden" />
         </div>
         {snipping && <RegionSnip getCanvas={vnc.getCanvas} cancel={() => setSnipping(false)} deliver={deliver} />}
       </DialogContent>

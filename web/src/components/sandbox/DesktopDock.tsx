@@ -21,7 +21,7 @@ export function DesktopDock({ state, vnc, busy, snip, reset, minimize, exit }: P
   const connected = vnc.connection === "connected"
   const label = vnc.interactive ? "View Only" : "Take Control"
   return (
-    <header className="absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-2xl border bg-card/85 p-1 shadow-lg backdrop-blur-xl sm:gap-1">
+    <header className="absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-2xl border border-border/90 bg-card/95 p-1 shadow-lg sm:gap-1">
       <span className="hidden px-2 text-xs text-muted-foreground capitalize sm:inline">{state}</span>
       <Button variant={vnc.interactive ? "default" : "ghost"} size="sm" aria-label={label}
         disabled={!connected} aria-pressed={vnc.interactive} onClick={() => vnc.control(!vnc.interactive)}>

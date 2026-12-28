@@ -50,10 +50,12 @@ export function DraftForm({ draft, compact, children }: FormProps) {
       onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDragging(false) }}
       onDrop={e => { e.preventDefault(); setDragging(false); draft.attachFiles(e.dataTransfer.files) }}
       className={cn(
-        compact ? "rounded-2xl" : [
-          "rounded-3xl border border-border/80 bg-card/60 px-3.5 py-2.5 backdrop-blur-2xl backdrop-saturate-200 dark:bg-card/55",
-          "shadow-xl shadow-foreground/8 ring-1 ring-inset ring-background/85 transition focus-within:border-ring/70 dark:shadow-foreground/15 dark:ring-foreground/12",
-        ],
+        compact
+          ? "mt-1 rounded-2xl bg-muted/55 px-1.5 py-1 ring-1 ring-inset ring-border/60 transition focus-within:bg-muted/75 focus-within:ring-ring/60"
+          : [
+              "rounded-3xl border border-border/80 bg-card/60 px-3.5 py-2.5 backdrop-blur-2xl backdrop-saturate-200 dark:bg-card/55",
+              "shadow-xl shadow-foreground/8 ring-1 ring-inset ring-background/85 transition focus-within:border-ring/70 dark:shadow-foreground/15 dark:ring-foreground/12",
+            ],
         dragging && "ring-2 ring-brand dark:ring-brand",
       )}>
       <AttachmentChips draft={draft} />

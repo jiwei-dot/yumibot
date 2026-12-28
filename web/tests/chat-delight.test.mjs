@@ -180,17 +180,21 @@ test("chat and Theater share one conversation", async t => {
 
   await t.test("a stale post-send snapshot cannot reopen an accepted handoff, and Stop cancels the resumed root", async t => {
     const { send, host, history } = await mount(t, [waiting], { theater: true })
+    const frame = () => host.querySelector('[data-slot="iridescent-frame"]')
+    assert.equal(frame().dataset.tone, "waiting")
     const resumed = { turn_id: "resumed", status: "running", resume_of_turn_id: "root" }
     send.mock.mockImplementationOnce(async () => ({ turn: resumed }))
     await press(action("I'm done, continue"))
     assert.equal(history.mock.callCount(), 2)
     assert.ok(!action("I'm done, continue"))
     assert.match(find("article").textContent, /Continued/)
+    assert.equal(frame().dataset.tone, "working")
     const cancel = t.mock.method(api, "cancel", async () => {})
     history.mock.mockImplementationOnce(async () => ({ turns: [waiting, { ...resumed, status: "canceled" }] }))
     await press(host.querySelector('[aria-label="Stop"]'))
     assert.deepEqual(cancel.mock.calls[0].arguments, ["resumed"])
     assert.match(host.textContent, /Ready/)
+    assert.equal(frame().dataset.tone, "ready")
   })
 
   await t.test("desktop opt-out and failed resume leave the handoff retryable", async t => {
