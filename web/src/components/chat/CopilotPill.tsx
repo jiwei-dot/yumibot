@@ -1,8 +1,9 @@
-import { ChevronUp, Orbit } from "lucide-react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { Check, ChevronUp, Orbit } from "lucide-react"
 import { active } from "@/api/events"
 import type { Turn } from "@/api/types"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { IridescentFrame, type IridescentTone } from "@/components/ui/iridescent-frame"
+import { IridescentFrame, phaseDuration, type VisualPhase } from "@/components/ui/iridescent-frame"
 import { cn } from "@/lib/utils"
 import { DraftForm } from "./Composer"
 import { deriveTurnView } from "./deriveTurnView"
@@ -18,35 +19,94 @@ interface Props {
   details: boolean
 }
 
-export function CopilotPill({ draft, roots, resumed, threadId, details }: Props) {
+type Interaction = "idle" | "focused" | "typing"
+type Motion = keyof typeof phaseDuration
+
+function usePillPhase({ draft, roots, threadId }: Props, running: Turn | undefined, waiting: boolean) {
+  const working = Boolean(running || draft.running)
+  const previous = useRef<{ threadId?: string; working: boolean; running?: Turn }>(undefined)
+  const consumed = useRef(new Set<string>())
+  const [motion, setMotion] = useState<Motion>()
+  const [interaction, setInteraction] = useState<Interaction>("idle")
+  const settle = useRef<ReturnType<typeof setTimeout>>(undefined)
+
+  function interact(state: Interaction) {
+    clearTimeout(settle.current)
+    setInteraction(state)
+    if (state !== "idle" && motion === "completing") setMotion(undefined)
+    if (state === "typing") settle.current = setTimeout(() => setInteraction("focused"), 650)
+  }
+  useEffect(() => () => clearTimeout(settle.current), [])
+  useEffect(() => {
+    if (!motion) return
+    const timer = setTimeout(() => setMotion(undefined), phaseDuration[motion])
+    return () => clearTimeout(timer)
+  }, [motion])
+
+  useLayoutEffect(() => {
+    const prior = previous.current
+    previous.current = { threadId, working, running }
+    const reset = !prior || prior.threadId !== threadId
+    if (reset) consumed.current.clear()
+    if (reset || draft.deviceOffline || (waiting && !working)) {
+      setMotion(undefined)
+    } else if (!prior.working && working) {
+      setMotion("launching")
+    } else if (prior.working && !working) {
+      const last = prior.running
+      // A fast POST can replace the optimistic root directly with its terminal response.
+      const result = last?.turn_id.startsWith("pending-")
+        ? roots.findLast(turn => !consumed.current.has(turn.turn_id) && turn.prompt === last.prompt &&
+            turn.resume_of_turn_id === last.resume_of_turn_id && turn.review_of_turn_id === last.review_of_turn_id)
+        : roots.find(turn => turn.turn_id === last?.turn_id)
+      const done = result?.status === "succeeded" && !consumed.current.has(result.turn_id) &&
+        (!result.thread_id || result.thread_id === threadId)
+      setMotion(done ? "completing" : undefined)
+    }
+    if (reset || prior.working !== working) {
+      clearTimeout(settle.current)
+      setInteraction("idle")
+    }
+    // A socket reply may already be present while the temporary root still exists.
+    if (reset || !working) {
+      for (const turn of roots) if (!active(turn.status)) consumed.current.add(turn.turn_id)
+    }
+  }, [threadId, roots, running, working, waiting, draft.deviceOffline])
+
+  const hasDraft = Boolean(draft.prompt || draft.files.length)
+  const phase: VisualPhase = draft.deviceOffline ? "offline" :
+    working ? motion === "launching" ? "launching" : "working" :
+    waiting ? "waiting" : motion === "completing" ? motion :
+    interaction === "idle" ? "ready" : interaction === "typing" ? "typing" : hasDraft ? "composing" : "focused"
+  return { phase, interact, dismiss: () => setMotion(undefined) }
+}
+
+export function CopilotPill(props: Props) {
+  const { draft, roots, resumed, threadId, details } = props
   const running = roots.findLast(turn => active(turn.status))
   const activity = details && running && deriveTurnView(running, details).currentActivity
   const waiting = roots.some(turn => turn.status === "waiting_for_user" && !resumed.has(turn.turn_id))
-  const working = Boolean(running || draft.running)
-  const tone: IridescentTone = draft.deviceOffline ? "offline" : working ? "working" : waiting ? "waiting" : "ready"
-  const status = draft.deviceOffline ? "Local folder disconnected — open it again to continue" : activity ? describe(activity).label :
-    working ? "Working…" : waiting ? "Waiting for you" : "Ready"
+  const { phase, interact, dismiss } = usePillPhase(props, running, waiting)
+  const working = phase === "launching" || phase === "working"
+  const done = phase === "completing"
+  const Icon = done ? Check : Orbit
+  const status = phase === "offline" ? "Local folder disconnected — open it again to continue" :
+    working ? activity ? describe(activity).label : "Working…" :
+    done ? "Done" : waiting ? "Waiting for you" : "Ready"
   return (
-    <IridescentFrame tone={tone} className="pointer-events-auto w-full" innerClassName="p-2">
-      <Collapsible aria-label="Copilot">
+    <IridescentFrame phase={phase} className="pointer-events-auto w-full" innerClassName="p-2">
+      <Collapsible aria-label="Copilot" onClickCapture={done ? dismiss : undefined}>
         <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-xl px-2 py-1 text-[13px] font-medium text-card-foreground hover:bg-muted/65">
-          <span className="relative flex size-4 shrink-0 items-center justify-center">
-            {tone === "working" && (
-              <span aria-hidden="true"
-                className="absolute inset-0 rounded-full bg-primary/35 blur-[3px] motion-safe:animate-[breathe_2.4s_ease-in-out_infinite] motion-reduce:hidden" />
-            )}
-            <Orbit className={cn("relative size-3.5",
-              tone === "offline" ? "text-destructive" : "text-brand",
-              tone === "working" && "motion-safe:animate-spin [animation-duration:3.6s]")} />
-          </span>
-          <span role="status" className={cn("min-w-0 flex-1 truncate text-left", tone === "working" && "shimmer")}>{status}</span>
-          <ChevronUp className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
+          <Icon className={cn("size-3.5 shrink-0", phase === "offline" ? "text-destructive" : "text-brand",
+            working && "motion-safe:animate-[pulse_2.8s_ease-in-out_infinite]")} />
+          <span role="status" className={cn("min-w-0 flex-1 truncate text-left", working && "shimmer")}>{status}</span>
+          <ChevronUp className="size-4 shrink-0 text-muted-foreground motion-safe:transition-transform group-data-[state=open]:rotate-180" />
         </CollapsibleTrigger>
         <CollapsibleContent className="overflow-hidden motion-safe:data-[state=open]:animate-collapsible-down motion-safe:data-[state=closed]:animate-collapsible-up">
           <MiniConversation roots={roots} resumed={resumed} threadId={threadId}
             disabled={draft.busy || draft.running || draft.deviceOffline} onSend={draft.sendAction} />
         </CollapsibleContent>
-        <DraftForm draft={draft} compact />
+        <DraftForm draft={draft} compact onInteraction={interact} />
       </Collapsible>
     </IridescentFrame>
   )

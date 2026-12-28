@@ -72,6 +72,207 @@ test("chat and Theater share one conversation", async t => {
     return { render, host, sockets, frame, history, send, upload, quota, bridge, snip: f => act(async () => snip(f)) }
   }
 
+  const phase = host => host.querySelector('[data-slot="iridescent-frame"]').dataset.phase
+  const tick = (t, ms) => act(async () => t.mock.timers.tick(ms))
+
+  await t.test("completed history stays quiet, focus listens, continued input postpones settling and blur clears it", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const { host } = await mount(t, [root], { theater: true })
+    const text = host.querySelector("textarea")
+    assert.equal(phase(host), "ready")
+    assert.equal(host.querySelector('[role="status"]').textContent, "Ready")
+    assert.equal(host.querySelector(".shimmer"), null)
+    await act(async () => text.focus())
+    assert.equal(phase(host), "focused")
+    await input(text, "a")
+    assert.equal(phase(host), "typing")
+    await tick(t, 500)
+    await input(text, "ab")
+    await tick(t, 649)
+    assert.equal(phase(host), "typing")
+    await tick(t, 1)
+    assert.equal(phase(host), "composing")
+    await input(text, "")
+    await tick(t, 650)
+    assert.equal(phase(host), "focused")
+    await paste(text, { files: [file("note.txt", "text/plain")] })
+    assert.equal(phase(host), "typing")
+    await tick(t, 650)
+    assert.equal(phase(host), "composing")
+    await input(text, "unsent")
+    await act(async () => text.blur())
+    await tick(t, 650)
+    assert.equal(phase(host), "ready")
+  })
+
+  await t.test("Enter launches once across optimistic replacement, and Done expires once despite replay", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const { host, frame, send, history } = await mount(t, [], { theater: true })
+    const text = host.querySelector("textarea")
+    const post = Promise.withResolvers()
+    send.mock.mockImplementationOnce(() => post.promise)
+    await input(text, root.prompt)
+    await key(text, "Enter")
+    assert.equal(phase(host), "launching")
+    await tick(t, 350)
+    const turn = { ...root, status: "pending" }
+    history.mock.mockImplementation(async () => ({ turns: [turn] }))
+    await act(async () => post.resolve({ turn }))
+    await frame({ ...root, status: "running" })
+    await tick(t, 169)
+    assert.equal(phase(host), "launching")
+    await tick(t, 1)
+    assert.equal(phase(host), "working")
+    assert.equal(host.querySelector(".shimmer").textContent, "Working…")
+    await frame(root)
+    assert.equal(phase(host), "completing")
+    assert.equal(host.querySelector('[role="status"]').textContent, "Done")
+    await tick(t, 1200)
+    await frame(root)
+    await tick(t, 999)
+    assert.equal(phase(host), "completing")
+    await tick(t, 1)
+    assert.equal(phase(host), "ready")
+    await frame(root)
+    assert.equal(phase(host), "ready")
+  })
+
+  await t.test("a socket success before POST completion is acknowledged once and typing interrupts Done", async t => {
+    const { host, frame, send, history } = await mount(t, [], { theater: true })
+    const post = Promise.withResolvers()
+    send.mock.mockImplementationOnce(() => post.promise)
+    const text = host.querySelector("textarea")
+    await input(text, root.prompt)
+    await press(host.querySelector('[aria-label="Send"]'))
+    await frame(root)
+    assert.equal(phase(host), "launching")
+    history.mock.mockImplementation(async () => ({ turns: [root] }))
+    await act(async () => post.resolve({ turn: root }))
+    assert.equal(phase(host), "completing")
+    await input(text, "next")
+    assert.equal(phase(host), "typing")
+    await frame(root)
+    assert.equal(phase(host), "typing")
+  })
+
+  await t.test("canceled, failed and waiting roots never congratulate the user", async t => {
+    const { host, frame } = await mount(t, [], { theater: true })
+    for (const status of ["canceled", "failed", "waiting_for_user"]) {
+      await frame({ ...root, turn_id: status, status: "running" })
+      assert.equal(phase(host), "launching")
+      await frame({ ...root, turn_id: status, status })
+      assert.equal(phase(host), status === "waiting_for_user" ? "waiting" : "ready")
+    }
+    assert.match(host.textContent, /Waiting for you/)
+  })
+
+  await t.test("a disconnected local folder takes priority over turn activity", async t => {
+    const { host, render, bridge } = await mount(t, [{ ...root, status: "running" }], { theater: true })
+    bridge.activeWorkspace = { kind: "local", online: false }
+    await render(true)
+    assert.equal(phase(host), "offline")
+    assert.match(host.textContent, /Local folder disconnected — open it again to continue/)
+  })
+
+  await t.test("thread changes and replayed turn IDs cannot trigger Done, and a new turn cuts it short", async t => {
+    const { CopilotPill } = await server.ssrLoadModule("/src/components/chat/CopilotPill.tsx")
+    const host = find("#root")
+    const app = createRoot(host)
+    t.after(() => act(async () => app.unmount()))
+    const show = (threadId, turn_id, status) => act(async () => app.render(createElement(CopilotPill, {
+      threadId, roots: [{ thread_id: threadId, turn_id, status }], resumed: new Set(), draft: { files: [], prompt: "" },
+    })))
+    await show("a", "one", "running")
+    assert.equal(phase(host), "working")
+    await show("b", "one", "succeeded")
+    assert.equal(phase(host), "ready")
+    await show("b", "one", "running")
+    await show("b", "one", "succeeded")
+    assert.equal(phase(host), "ready")
+    await show("b", "two", "pending")
+    await show("b", "two", "succeeded")
+    assert.equal(phase(host), "completing")
+    await show("b", "three", "pending")
+    assert.equal(phase(host), "launching")
+    await show("b", "unrelated", "succeeded")
+    assert.equal(phase(host), "ready")
+  })
+
+  await t.test("a fast reply lets the wave finish, and reduced motion cancels every animation", async t => {
+    const { IridescentViewport } = await server.ssrLoadModule("/src/components/ui/iridescent-viewport.tsx")
+    const { IridescentFrame } = await server.ssrLoadModule("/src/components/ui/iridescent-frame.tsx")
+    const preference = new window.EventTarget()
+    preference.matches = false
+    t.mock.method(globalThis, "matchMedia", () => preference)
+    const animations = []
+    Element.prototype.animate = (frames, timing) => {
+      const animation = { frames, timing, cancel: t.mock.fn() }
+      animations.push(animation)
+      return animation
+    }
+    const app = createRoot(find("#root"))
+    t.after(async () => {
+      await act(async () => app.unmount())
+      delete Element.prototype.animate
+    })
+    const render = phase => act(async () => app.render(createElement("div", null,
+      createElement(IridescentViewport, { phase }), createElement(IridescentFrame, { phase }, "Ready"))))
+    await render("ready")
+    assert.equal(animations.length, 0)
+    await render("launching")
+    const waves = animations.filter(a => a.timing.duration === 520 && a.frames[0].opacity === 0)
+    assert.deepEqual(waves.map(a => a.frames[1].offset), [0, 0.28, 0.3, 0.68])
+    await render("completing")
+    assert.equal(animations.filter(a => a.timing.delay > 0).length, 4)
+    assert.ok(waves.every(a => a.cancel.mock.callCount() === 0))
+    preference.matches = true
+    preference.dispatchEvent(new window.Event("change"))
+    assert.ok(animations.every(a => a.cancel.mock.callCount() > 0))
+    const count = animations.length
+    await render("launching")
+    await render("working")
+    await render("completing")
+    assert.equal(animations.length, count)
+  })
+
+  await t.test("Theater mirrors the portal, hiding all edges during control, Snip and disconnect", async t => {
+    const { DesktopTheater } = await server.ssrLoadModule("/src/components/sandbox/DesktopTheater.tsx")
+    const app = createRoot(find("#root"))
+    t.after(() => act(async () => app.unmount()))
+    let host
+    const render = (interactive = false, snipping = false, connection = "connected") => act(async () => {
+      app.render(createElement(DesktopTheater, {
+        stage: { running: true, vnc: { interactive, connection, getCanvas: () => null } },
+        state: "running", snipping, setCopilotHost: node => { host = node },
+      }))
+    })
+    const glow = () => find('[data-slot="iridescent-viewport"]')
+    await render()
+    assert.equal(glow().getAttribute("aria-hidden"), "true")
+    assert.ok(glow().classList.contains("pointer-events-none"))
+    assert.equal(glow().children.length, 0)
+    const pill = document.createElement("div")
+    pill.dataset.phase = "launching"
+    await act(async () => { host.append(pill) })
+    assert.equal(glow().dataset.phase, "launching")
+    assert.deepEqual([...glow().children].map(child => child.dataset.edge).sort(), ["bottom", "left", "right", "top"])
+    await act(async () => { pill.dataset.phase = "working" })
+    assert.equal(glow().dataset.phase, "working")
+    await render(true)
+    assert.equal(glow(), null)
+    await render(false, true)
+    assert.equal(glow(), null)
+    assert.ok(host.parentElement.hidden)
+    await render(false, false, "disconnected")
+    assert.equal(glow(), null)
+    await render()
+    assert.equal(glow().dataset.phase, "working")
+    await act(async () => { pill.dataset.phase = "completing" })
+    assert.equal(glow().dataset.phase, "completing")
+    await act(async () => { pill.remove() })
+    assert.equal(glow().children.length, 0)
+  })
+
   await t.test("Ctrl+V, file fallback and snips preserve draft and model across portal mounts, release every thumbnail", async t => {
     const urls = []
     const revoked = []
@@ -267,8 +468,10 @@ test("chat and Theater share one conversation", async t => {
     assert.ok(host.querySelector('[aria-label="Stop"]'))
     assert.ok(!action("Cross-check"))
     await frame({ ...root, events: [{ kind: "answer", sequence: 2, turn_id: "root", text: "Finished" }] })
-    assert.match(host.textContent, /Ready/)
+    assert.equal(phase(host), "completing")
+    assert.match(host.textContent, /Done/)
     await press(host.querySelector("[aria-expanded]"))
+    assert.equal(phase(host), "ready")
     assert.match(host.textContent, /Do it.*Finished/)
     await render(true, { ...config, policy: { ...config.policy, show_execution_details: false } })
     assert.equal(sockets[0].onmessage, null)
