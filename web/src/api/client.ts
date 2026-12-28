@@ -1,6 +1,6 @@
 import type {
   Account, AccountTest, Attachment, AuthStatus, Bootstrap, CloudWorkspace, ConnectedAccount, CreatedInvite, CreateInvite,
-  Directory, Engine, Invite, NetworkSettings, PairingTokenResponse, ProviderCatalog,
+  Directory, Engine, Invite, NetworkSettings, ProviderCatalog,
   OAuthComplete, OAuthStartResult, OAuthStart, Pool, QuotaSnapshot, RuntimeSettings, Sandbox, Thread,
   Turn, TurnInput, TurnUsageSummary, UsageSummary, User, UserQuota, UserStatus,
   WorkspaceRef, WorkspaceSelection, WorkspacesResponse,
@@ -78,8 +78,6 @@ export const api = {
   renameCloudWorkspace: (id: string, name: string) =>
     request<{ workspace: CloudWorkspace }>("/workspaces/cloud/" + encode(id), "PUT", { name }),
   deleteCloudWorkspace: (id: string) => request("/workspaces/cloud/" + encode(id), "DELETE"),
-  createPairingToken: (name?: string) => request<PairingTokenResponse>("/local/pair", "POST", name ? { name } : {}),
-  revokeLocalDevice: (id: string) => request("/local/devices/" + encode(id), "DELETE"),
   threads: () => request<{ threads: Thread[] }>("/threads"),
   create: (title?: string, workspace?: WorkspaceSelection) =>
     request<{ thread: Thread }>("/threads", "POST", workspace ? { title, workspace } : { title }),

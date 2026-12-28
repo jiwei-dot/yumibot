@@ -106,12 +106,6 @@ export interface LocalDevice {
   created_at?: string
 }
 
-export interface PairingTokenResponse {
-  token: string
-  expires_at: string
-  command: string
-}
-
 export interface WorkspacesResponse {
   cloud: CloudWorkspace[]
   devices: LocalDevice[]

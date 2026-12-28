@@ -1,6 +1,5 @@
 import type { User } from "@/api/types"
 import { MyUsage } from "@/components/settings/MyUsage"
-import { LocalDevices } from "@/components/settings/LocalDevices"
 import type { Tab } from "@/components/settings/settingsRegistry"
 import type { ModelSettings } from "./ProviderModelsSection"
 import { GeneralSettings } from "@/components/settings/GeneralSettings"
@@ -24,7 +23,6 @@ export default function AdminSettings({ user, close, reload, allowSelection, ini
       switch (tab) {
         case "General": return <GeneralSettings />
         case "Usage & limits": return <MyUsage />
-        case "Local devices": return <LocalDevices />
         case "Providers": return <ProviderHub allowSelection={allowSelection} reload={reload} />
         case "Access": return <PolicySwitches reload={reload} />
         case "Users & quotas": return <UserQuotas currentUserId={user.id} />

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { setTimeout as delay } from "node:timers/promises"
 import { act, createElement } from "react"
 import { mounted } from "./mounted.mjs"
 
@@ -14,11 +13,11 @@ const config = {
   ],
 }
 const cloud = { kind: "cloud", id: "c", name: "Report" }
-const device = { id: "mac", name: "MacBook", platform: "macOS", online: true, roots: [
+const device = { id: "mac", name: "This browser", platform: "browser", online: true, roots: [
   { id: "src", name: "app", access_mode: "read_write" },
   { id: "ref", name: "notes", access_mode: "read_only" },
 ] }
-const local = { kind: "local", device_id: "mac", device_name: "MacBook", root_id: "src",
+const local = { kind: "local", device_id: "mac", device_name: "This browser", root_id: "src",
   name: "app", access_mode: "read_write", online: true }
 
 test("unified workspaces", async t => {
@@ -31,6 +30,12 @@ test("unified workspaces", async t => {
   const picker = () => byName("Workspace")
   const model = () => byName("Model")
   const content = () => document.body.textContent
+  function assertSelected(name) {
+    const menu = byName("Choose workspace")
+    assert.equal(menu.querySelectorAll(".lucide-check").length, 1)
+    assert.equal(menu.querySelector('[aria-pressed="true"] .lucide-check').closest("button").textContent, name)
+  }
+
   function mount(t, component = AppShell) {
     const app = createRoot(find("#root"))
     t.after(async () => { await act(async () => app.unmount()) })
@@ -38,6 +43,8 @@ test("unified workspaces", async t => {
   }
 
   async function chat(t, threads = []) {
+    window.showDirectoryPicker = async () => { throw new Error("Expected a mounted folder") }
+    t.after(() => { delete window.showDirectoryPicker })
     const list = t.mock.method(api, "threads", async () => ({ threads }))
     t.mock.method(api, "history", async () => ({ turns: [] }))
     t.mock.method(api, "myUsage", async () => ({}))
@@ -57,13 +64,16 @@ test("unified workspaces", async t => {
     await press(byName("Gemini"))
     assert.equal(model().textContent, "Gemini")
     await press(picker())
-    assert.ok(byName("PC · app").disabled)
-    assert.match(byName("MacBook · notes").textContent, /RO/)
-    await press(action("New cloud workspace"))
-    await input(byName("Cloud workspace name"), "  Draft  ")
+    assert.equal(byName("Choose workspace").textContent, "No workspaceCloudNew folderReportLocalOpen folder…appnotes")
+    assertSelected("No workspace")
+    assert.ok(action("Report").querySelector(".lucide-folder"))
+    assert.ok(action("notes").querySelector(".lucide-laptop"))
+    await press(action("New folder"))
+    await input(byName("Cloud folder name"), "  Draft  ")
     await press(action("Create"))
     assert.deepEqual(create.mock.calls[0].arguments, ["Draft"])
-    assert.equal(picker().textContent, "Cloud · Draft")
+    assert.equal(picker().textContent, "Draft")
+    assert.ok(picker().querySelector(".lucide-cloud"))
     async function checkCompatibility() {
       assert.equal(model().textContent, "Auto")
       await press(model())
@@ -78,10 +88,12 @@ test("unified workspaces", async t => {
     }
     await checkCompatibility()
     await press(picker())
-    await press(byName("MacBook · app"))
-    assert.equal(picker().textContent, "MacBook · app")
+    await press(action("app"))
+    assert.equal(picker().textContent, "app")
+    assert.ok(picker().querySelector(".lucide-laptop"))
     await checkCompatibility()
     await press(picker())
+    assertSelected("app")
     await press(action("No workspace"))
     await press(model())
     assert.equal(byName("Gemini").disabled, false)
@@ -95,7 +107,7 @@ test("unified workspaces", async t => {
     const create = t.mock.method(api, "create", () => pending.promise)
     const upload = t.mock.method(api, "upload", async (_, file) => ({ name: file.name, attachment_id: file.name }))
     await press(picker())
-    await press(byName("MacBook · app"))
+    await press(action("app"))
     await input(byName("Message"), "Review")
     const files = ["a.txt", "b.txt"].map(name => new window.File(["test"], name))
     const drop = new window.Event("drop", { bubbles: true, cancelable: true })
@@ -107,7 +119,7 @@ test("unified workspaces", async t => {
     await act(async () => pending.resolve({ thread: { id: "chat", workspace: local } }))
     assert.deepEqual(upload.mock.calls.map(c => c.arguments[0]), ["chat", "chat"])
     assert.equal(picker(), null)
-    assert.match(find("form").textContent, /MacBook · app/)
+    assert.equal(find('form [title="app"]').textContent, "app")
     await press(byName("Send"))
     assert.deepEqual(post.mock.calls[0].arguments, ["chat", { prompt: "Review", attachment_ids: ["a.txt", "b.txt"] }])
     assert.equal(create.mock.callCount(), 1)
@@ -153,7 +165,7 @@ test("unified workspaces", async t => {
     assert.equal(picker(), null)
     assert.deepEqual(create.mock.calls[0].arguments, ["Hello", { kind: "cloud", id: "c" }])
     await act(async () => { pending.reject(new Error("Try again")) })
-    assert.equal(picker().textContent, "Cloud · Report")
+    assert.equal(picker().textContent, "Report")
     assert.equal(byName("Message").value, "Hello")
     await press(picker())
     await press(action("No workspace"))
@@ -165,23 +177,29 @@ test("unified workspaces", async t => {
     assert.match(find("form").textContent, /No workspace/)
   })
 
+  await t.test("a legacy chat keeps its default workspace distinct from an explicit No workspace", async t => {
+    await chat(t, [{ id: "legacy", title: "Legacy" }])
+    assert.equal(picker(), null)
+    assert.match(find("form").textContent, /Default workspace/)
+  })
+
   await t.test("offline local chat blocks keyboard and button sends and recovers after refresh", async t => {
     const thread = { id: "old", title: "Project", workspace: { ...local, online: false } }
     const { list, post } = await chat(t, [thread])
     assert.equal(picker(), null)
-    assert.ok(action("Project").querySelector('[title="MacBook · app (Offline)"]'))
+    assert.ok(action("Project").querySelector('[title="This browser · app (Offline)"]'))
     await input(byName("Message"), "Check")
-    assert.match(content(), /Device offline — reconnect yumibot-local to continue/)
+    assert.match(content(), /Local folder disconnected — open it again to continue/)
     assert.ok(byName("Send").disabled)
     await key(byName("Message"), "Enter")
     assert.equal(post.mock.callCount(), 0)
     await press(byName("Files"))
-    assert.match(content(), /Local device is offline/)
+    assert.match(content(), /Local folder is disconnected/)
     await escape()
     list.mock.mockImplementation(async () => ({ threads: [{ ...thread, workspace: local }] }))
     await press(action("Refresh"))
     assert.equal(byName("Send").disabled, false)
-    assert.doesNotMatch(content(), /Device offline/)
+    assert.doesNotMatch(content(), /Local folder disconnected/)
   })
 
   await t.test("file requests and nested previews retain scope, reset to root and skip unavailable workspaces", async t => {
@@ -197,13 +215,13 @@ test("unified workspaces", async t => {
     await show({ kind: "none" })
     assert.match(content(), /This chat has no workspace\. Start a chat with a Cloud or Local workspace to browse files\./)
     await show({ ...local, online: undefined })
-    assert.match(content(), /Local device is offline\. Reconnect yumibot-local to browse files\./)
+    assert.match(content(), /Local folder is disconnected\. Open it again to browse files\./)
     assert.equal(calls.length, 0)
     for (const [workspace, query] of [[cloud, "workspace_kind=cloud&workspace_id=c"],
       [local, "workspace_kind=local&device_id=mac&root_id=src"]]) {
       await show(workspace)
       assert.equal(calls.at(-1), "/api/sandbox/files?path=.&" + query)
-      if (workspace === local) assert.match(content(), /MacBook · appRW/)
+      if (workspace === local) assert.match(content(), /This browser · appRW/)
       await press(action("docs"))
       assert.equal(calls.at(-1), "/api/sandbox/files?path=docs&" + query)
       for (const [name, tag, endpoint] of [["pic.png", "img", "preview"], ["movie.mp4", "video", "media"], ["read.txt", null, "source"]]) {
@@ -218,75 +236,46 @@ test("unified workspaces", async t => {
     }
     await show({ ...local, root_id: "ref", name: "notes", access_mode: "read_only" })
     assert.equal(calls.at(-1), "/api/sandbox/files?path=.&workspace_kind=local&device_id=mac&root_id=ref")
-    assert.match(content(), /MacBook · notesRO/)
+    assert.match(content(), /This browser · notesRO/)
     await show(undefined)
     assert.equal(calls.at(-1), "/api/sandbox/files?path=.")
   })
 
-  await t.test("member opens Local devices directly, pairs, refreshes, revokes and manages cloud projects", async t => {
+  await t.test("unsupported browsers still create and reselect cloud folders without showing device actions", async t => {
+    const projects = []
     const calls = []
-    let devices = [device]
-    let projects = []
-    const command = "yumibot-local pair one-time"
-    let expires = Date.now() + 60_000
     t.mock.method(globalThis, "fetch", async (url, { method, body }) => {
-      const data = body && JSON.parse(body)
-      calls.push([method, url, data])
       if (url === "/api/threads") return Response.json({ threads: [] })
-      if (url === "/api/workspaces") return Response.json({ devices, cloud: projects })
-      if (url === "/api/local/pair") return Response.json({ command, token: "omit", expires_at: new Date(expires).toISOString() })
-      if (url === "/api/local/devices/mac" && method === "DELETE") devices = []
-      if (url.startsWith("/api/workspaces/cloud")) projects = method === "DELETE" ? [] : [{ id: "c", name: data.name }]
+      if (url === "/api/workspaces") return Response.json({ devices: [device], cloud: projects })
+      if (url === "/api/workspaces/cloud") {
+        calls.push([method, JSON.parse(body)])
+        projects.push({ id: "new", name: "Project" })
+        return Response.json({ workspace: projects[0] })
+      }
       return Response.json({})
     })
-    const copy = t.mock.fn(async () => {})
-    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copy } })
-    t.after(() => { delete navigator.clipboard })
-    await server.ssrLoadModule("/src/components/admin/AdminSettings.tsx")
     await mount(t)()
     await press(picker())
-    assert.equal(byName("Open local folder…"), null)
-    await press(action("Background CLI devices…"))
-    for (let i = 0; !byName("Local devices") && i < 50; i++) await act(async () => { await delay(20) })
-    assert.equal(byName("Local devices").getAttribute("aria-current"), "page")
-    assert.equal(byName("Providers"), null)
-    assert.match(content(), /MacBookOnline.*macOS.*app · Read\/Write.*notes · Read-only/)
-    const advanced = find("details")
-    assert.equal(advanced.open, false)
-    assert.equal(advanced.querySelector("summary").textContent, "Advanced: background CLI connection")
-    await press(advanced.querySelector("summary"))
-    assert.equal(advanced.open, true)
-    await input(byName("Device name"), "Work")
-    await press(action("Generate pairing command"))
-    assert.deepEqual(calls.at(-1), ["POST", "/api/local/pair", { name: "Work" }])
-    assert.equal(find("code").textContent, command)
-    assert.match(content(), /Expires/)
-    await press(action("Copy"))
-    assert.deepEqual(copy.mock.calls[0].arguments, [command])
-    await press(action("Refresh"))
-    await press(action("Revoke"))
-    assert.equal(calls.some(c => c[0] === "DELETE"), false)
-    const confirm = () => find('[data-variant="destructive"]')
-    await press(confirm())
-    assert.ok(calls.some(([method, url]) => method === "DELETE" && url === "/api/local/devices/mac"))
-    assert.doesNotMatch(content(), /MacBook|yumibot-local pair/)
-    assert.equal(find("code"), null)
-    expires = Date.now() - 1000
-    await press(action("Generate pairing command"))
-    assert.equal(find("code"), null)
-    await input(byName("Cloud workspace name"), "Project")
-    await press(action("Create"))
-    assert.match(content(), /Project/)
-    await press(action("Rename"))
-    await input(byName("Rename workspace"), "Renamed")
-    await press(action("Save"))
-    assert.match(content(), /Renamed/)
-    await press(action("Delete"))
-    await press(confirm())
-    assert.doesNotMatch(content(), /Renamed/)
-    assert.deepEqual(calls.filter(c => c[1].includes("/cloud")).map(c => c.slice(0, 2)), [
-      ["POST", "/api/workspaces/cloud"], ["PUT", "/api/workspaces/cloud/c"], ["DELETE", "/api/workspaces/cloud/c"],
-    ])
-    assert.equal(calls.some(c => c[1].startsWith("/api/admin/")), false)
+    assert.equal(byName("Choose workspace").textContent,
+      "No workspaceCloudNew folderLocalLocal folders require Chrome or Edge")
+    await press(action("New folder"))
+    const field = byName("Cloud folder name")
+    await input(field, "  ")
+    assert.ok(action("Create").disabled)
+    await key(field, "Enter")
+    assert.deepEqual(calls, [])
+    await input(field, "  Project  ")
+    await key(field, "Enter")
+    assert.deepEqual(calls, [["POST", { name: "Project" }]])
+    assert.equal(picker().textContent, "Project")
+    await press(picker())
+    assertSelected("Project")
+    await press(action("No workspace"))
+    assert.equal(picker().textContent, "No workspace")
+    await press(picker())
+    assertSelected("No workspace")
+    await press(action("Project"))
+    assert.equal(picker().textContent, "Project")
+    assert.equal(calls.length, 1)
   })
 })

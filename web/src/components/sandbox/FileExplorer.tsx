@@ -47,7 +47,7 @@ export function FileExplorer({ workspace }: Props) {
   const notice = workspace?.kind === "none"
     ? "This chat has no workspace. Start a chat with a Cloud or Local workspace to browse files."
     : workspace?.kind === "local" && !workspace.online
-      ? "Local device is offline. Reconnect yumibot-local to browse files." : null
+      ? "Local folder is disconnected. Open it again to browse files." : null
   if (notice) return <p role="status" className="p-5 text-sm text-muted-foreground">{notice}</p>
 
   // Remount before fetching so even the first request in the next workspace starts at its root.

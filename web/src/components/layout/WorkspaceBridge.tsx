@@ -9,7 +9,6 @@ export interface WorkspaceBridgeValue {
   activeWorkspace?: WorkspaceRef
   openDesktop: (options?: { interactive?: boolean }) => void
   openFiles: () => void
-  openDevices?: (trigger?: HTMLElement) => void
   takeOver: (turnId: string) => void
   releaseControl: () => void
   registerSnip: (receive: (file: File) => void) => () => void
@@ -25,7 +24,6 @@ export const defaultWorkspaceBridge: WorkspaceBridgeValue = {
   activeWorkspace: undefined,
   openDesktop: noop,
   openFiles: noop,
-  openDevices: noop,
   takeOver: noop,
   releaseControl: noop,
   registerSnip: () => noop,

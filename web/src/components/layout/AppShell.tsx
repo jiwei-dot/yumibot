@@ -112,8 +112,7 @@ export function AppShell({ config, reload, logout }: Props) {
 
   const context = useMemo(() => ({
     ...bridge, activeWorkspace, reportActivity, reconcileActivity,
-    openDevices: (trigger?: HTMLElement) => openSettings("Local devices", trigger),
-  }), [bridge, activeWorkspace, reportActivity, reconcileActivity, openSettings])
+  }), [bridge, activeWorkspace, reportActivity, reconcileActivity])
 
   const nav = <Sidebar user={config.user} threads={threads ?? []} current={current}
     select={select} remove={remove} openSearch={openSearch} logout={logout} openSettings={() => openSettings()} />

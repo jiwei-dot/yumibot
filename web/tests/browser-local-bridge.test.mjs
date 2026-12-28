@@ -281,6 +281,14 @@ test("browser file RPCs", async t => {
   })
 
   await t.test("rejects unsafe paths and maps filesystem failures without leaking host errors", async () => {
+    const protectedPaths = [".ssh", ".aws", ".gnupg", ".kube", ".codex", ".claude", ".grok", ".dsh", ".config/gcloud"]
+    for (const dir of protectedPaths) {
+      assert.equal((await request("list", dir)).error, "invalid_path", dir)
+      assert.equal((await request("text", "nested/" + dir.toUpperCase() + "/key")).error, "invalid_path", dir)
+    }
+    for (const path of ["yumibot-local/device.json", "yumibot-local/.device-temp"]) {
+      assert.equal((await request("text", path)).error, "invalid_path", path)
+    }
     for (const path of ["..", "../x", "dir/../x", "/abs", "a\\b", "a\0b", "a//b", "a/", "./x", ".", "", ".ssh/key", "C:/x"]) {
       assert.equal((await request("write", path, { create_dirs: true })).error, "invalid_path", path)
     }
@@ -296,65 +304,76 @@ test("browser file RPCs", async t => {
 test("browser folder UI", async t => {
   const { bridge, folders, sockets, server, createRoot, find, byName, action, input, press } = await setup(t)
   const { AppShell } = await server.ssrLoadModule("/src/components/layout/AppShell.tsx")
-  const { LocalDevices } = await server.ssrLoadModule("/src/components/settings/LocalDevices.tsx")
   const { api } = await server.ssrLoadModule("/src/api/client.ts")
   const config = {
     user: { id: "ann", username: "Ann", role: "user" }, sandbox: { state: "paused" },
     policy: { allow_model_selection: false }, model_catalog: [],
   }
-  const cli = { id: "cli", name: "Laptop", online: true, roots: [{ id: "x", name: "app", access_mode: "read_only" }] }
-  t.mock.method(api, "workspaces", async () => ({ cloud: [], devices: [cli] }))
-  async function mount(t, component) {
+  const other = { id: "other", name: "Laptop", platform: "linux", online: true,
+    roots: [{ id: "x", name: "app", access_mode: "read_only" }] }
+  t.mock.method(api, "workspaces", async () => ({ cloud: [], devices: [other, bridge.getDevice()].filter(Boolean) }))
+  t.mock.method(api, "threads", async () => ({ threads: [] }))
+  t.mock.method(api, "history", async () => ({ turns: [] }))
+  t.mock.method(api, "myUsage", async () => ({}))
+  const create = t.mock.method(api, "create", async (_, workspace) => ({
+    thread: { id: "local-chat", workspace: { ...workspace, online: true, device_name: "This browser", name: "Notes" } },
+  }))
+  const send = t.mock.method(api, "send", async () => ({ turn: { turn_id: "t", status: "succeeded" } }))
+  const picker = () => byName("Workspace")
+  const menu = () => byName("Choose workspace")
+  const open = () => action("Open folder…")
+
+  async function mount(t) {
     const root = createRoot(find("#root"))
     t.after(() => act(async () => root.unmount()))
-    await act(async () => root.render(createElement(component, { config })))
+    t.after(() => bridge.disconnect())
+    await act(async () => root.render(createElement(AppShell, { config })))
+    await press(picker())
   }
 
-  await t.test("picker cancellation leaves the popover open, success binds the first send immediately", async t => {
-    t.mock.method(api, "threads", async () => ({ threads: [] }))
-    t.mock.method(api, "history", async () => ({ turns: [] }))
-    t.mock.method(api, "myUsage", async () => ({}))
-    const create = t.mock.method(api, "create", async (_, workspace) => ({
-      thread: { id: "local-chat", workspace: { ...workspace, online: true, device_name: "This browser", name: "Notes" } },
-    }))
-    const send = t.mock.method(api, "send", async () => ({ turn: { turn_id: "t", status: "succeeded" } }))
-    await mount(t, AppShell)
-    const picker = () => byName("Workspace")
-    await press(picker())
-    const open = () => byName("Open local folder…")
-    assert.match(open().textContent, /Pick a folder on this computer/)
-    assert.match(byName("Choose workspace").textContent, /Local workspacesOpen local folder….*Laptop.*Background CLI devices…$/)
+  async function sendWithFolder(socket, root_id) {
+    const device_id = new URL(socket.url).searchParams.get("device_id")
+    await input(byName("Message"), "Review")
+    assert.equal(byName("Send").disabled, false)
+    await press(byName("Send"))
+    assert.deepEqual(create.mock.calls.at(-1).arguments, ["Review", { kind: "local", device_id, root_id }])
+    assert.deepEqual(send.mock.calls.at(-1).arguments, ["local-chat", { prompt: "Review" }])
+    assert.equal(picker(), null)
+  }
+
+  await t.test("cancellation leaves the picker open, success immediately binds the first send", async t => {
+    await mount(t)
+    assert.equal(menu().textContent, "No workspaceCloudNew folderLocalOpen folder…")
+    assert.ok(open().querySelector(".lucide-folder-open"))
     await press(open())
     assert.equal(sockets.length, 0)
     assert.equal(picker().textContent, "No workspace")
     folders.push(new Folder("Notes"))
     await press(open())
-    assert.equal(picker().textContent, "This browser · Notes")
-    assert.equal(byName("Choose workspace"), null)
+    assert.equal(picker().textContent, "Notes")
+    assert.equal(menu(), null)
     const [socket] = sockets
-    const device_id = new URL(socket.url).searchParams.get("device_id")
-    const root_id = socket.frames[0].roots[0].id
     assert.deepEqual(bridge.mountedRoots(), socket.frames[0].roots)
-    await input(byName("Message"), "Review")
-    assert.equal(byName("Send").disabled, false)
-    await press(byName("Send"))
-    assert.deepEqual(create.mock.calls[0].arguments, ["Review", { kind: "local", device_id, root_id }])
-    assert.deepEqual(send.mock.calls[0].arguments, ["local-chat", { prompt: "Review" }])
+    await sendWithFolder(socket, socket.frames[0].roots[0].id)
   })
 
-  await t.test("settings adds another folder, shows both mounts, and disconnects this tab", async t => {
-    await mount(t, LocalDevices)
-    assert.equal(find("details").open, false)
-    assert.match(find("section").textContent, /Notes · Read\/Write/)
-    folders.push(new Folder("Reports"))
-    await press(action("Open local folder in this browser"))
-    assert.match(find("section").textContent, /Notes · Read\/Write.*Reports · Read\/Write/)
-    assert.equal(sockets.length, 1)
-    assert.equal(sockets[0].frames[1].type, "roots")
-    await press(action("Disconnect"))
-    assert.equal(sockets[0].closed, true)
-    assert.deepEqual(bridge.mountedRoots(), [])
-    assert.equal(action("Disconnect"), undefined)
-    assert.equal(find("details").open, false)
+  await t.test("a flat list shows each open browser folder once and lets the user reselect one", async t => {
+    await mount(t)
+    folders.push(new Folder("Notes"), new Folder("Reports"))
+    await press(open())
+    const socket = sockets.at(-1)
+    await press(picker())
+    assert.equal(menu().querySelector('[aria-pressed="true"]').textContent, "Notes")
+    await press(open())
+    assert.equal(picker().textContent, "Reports")
+    assert.equal(socket.frames[1].type, "roots")
+    await press(picker())
+    assert.equal(menu().textContent, "No workspaceCloudNew folderLocalOpen folder…NotesReports")
+    assert.equal(menu().querySelectorAll(".lucide-check").length, 1)
+    assert.equal(menu().querySelector(".lucide-check").closest("button").textContent, "Reports")
+    await press(action("Notes"))
+    assert.equal(picker().textContent, "Notes")
+    assert.equal(menu(), null)
+    await sendWithFolder(socket, socket.frames[0].roots[0].id)
   })
 })
