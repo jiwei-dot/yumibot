@@ -4,9 +4,10 @@ export const noWorkspace: WorkspaceRef = { kind: "none" }
 
 export function workspaceLabel(workspace?: WorkspaceRef) {
   if (workspace?.kind === "none") return "No workspace"
-  if (workspace?.kind === "cloud") return `Cloud · ${workspace.name || workspace.id}`
+  if (workspace?.kind === "cloud") return workspace.name || "Cloud folder"
   if (workspace?.kind === "local") {
-    return `${workspace.device_name || "Local"} · ${workspace.name || workspace.root_id}${workspace.online ? "" : " (Offline)"}`
+    const name = workspace.name || "Local folder"
+    return workspace.online ? name : `${name} (Disconnected)`
   }
   return "Default workspace"
 }

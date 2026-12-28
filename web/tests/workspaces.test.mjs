@@ -187,7 +187,7 @@ test("unified workspaces", async t => {
     const thread = { id: "old", title: "Project", workspace: { ...local, online: false } }
     const { list, post } = await chat(t, [thread])
     assert.equal(picker(), null)
-    assert.ok(action("Project").querySelector('[title="This browser · app (Offline)"]'))
+    assert.ok(action("Project").querySelector('[title="app (Disconnected)"]'))
     await input(byName("Message"), "Check")
     assert.match(content(), /Local folder disconnected — open it again to continue/)
     assert.ok(byName("Send").disabled)
@@ -221,7 +221,7 @@ test("unified workspaces", async t => {
       [local, "workspace_kind=local&device_id=mac&root_id=src"]]) {
       await show(workspace)
       assert.equal(calls.at(-1), "/api/sandbox/files?path=.&" + query)
-      if (workspace === local) assert.match(content(), /This browser · appRW/)
+      if (workspace === local) assert.match(content(), /appRW/)
       await press(action("docs"))
       assert.equal(calls.at(-1), "/api/sandbox/files?path=docs&" + query)
       for (const [name, tag, endpoint] of [["pic.png", "img", "preview"], ["movie.mp4", "video", "media"], ["read.txt", null, "source"]]) {
@@ -236,7 +236,7 @@ test("unified workspaces", async t => {
     }
     await show({ ...local, root_id: "ref", name: "notes", access_mode: "read_only" })
     assert.equal(calls.at(-1), "/api/sandbox/files?path=.&workspace_kind=local&device_id=mac&root_id=ref")
-    assert.match(content(), /This browser · notesRO/)
+    assert.match(content(), /notesRO/)
     await show(undefined)
     assert.equal(calls.at(-1), "/api/sandbox/files?path=.")
   })

@@ -10,6 +10,7 @@ const deviceName = "This browser"
 
 type Directory = FileSystemDirectoryHandle & {
   queryPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState>
+  requestPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState>
 }
 type PickerWindow = Window & {
   showDirectoryPicker?: (options: { mode: "readwrite" }) => Promise<Directory>
@@ -408,7 +409,73 @@ function disconnect() {
   else if (device) publish(false)
 }
 
-async function pickFolder() {
+const idbName = "yumibot-local-folders"
+const idbStore = "state"
+type StoredState = { deviceId: string; mounts: { id: string; name: string; handle: Directory }[] }
+
+function openStateDB(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null)
+  return new Promise(resolve => {
+    try {
+      const req = indexedDB.open(idbName, 1)
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(idbStore)) req.result.createObjectStore(idbStore)
+      }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(null)
+    } catch { resolve(null) }
+  })
+}
+
+async function readStoredState(): Promise<StoredState | null> {
+  const db = await openStateDB()
+  if (!db) return null
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(idbStore, "readonly")
+      const req = tx.objectStore(idbStore).get("browser")
+      req.onsuccess = () => { db.close(); resolve((req.result as StoredState) ?? null) }
+      req.onerror = () => { db.close(); resolve(null) }
+    } catch { db.close(); resolve(null) }
+  })
+}
+
+async function writeStoredState() {
+  const db = await openStateDB()
+  if (!db) return
+  const value: StoredState = {
+    deviceId,
+    mounts: [...mounts.values()].map(({ root, handle }) => ({ id: root.id, name: root.name, handle })),
+  }
+  await new Promise<void>(resolve => {
+    try {
+      const tx = db.transaction(idbStore, "readwrite")
+      tx.objectStore(idbStore).put(value, "browser")
+      tx.oncomplete = tx.onerror = tx.onabort = () => { db.close(); resolve() }
+    } catch { db.close(); resolve() }
+  })
+}
+
+let hydrated: Promise<void> | undefined
+function hydrate() {
+  if (hydrated) return hydrated
+  hydrated = (async () => {
+    const saved = await readStoredState()
+    if (!saved?.deviceId) return
+    deviceId ||= saved.deviceId
+    for (const item of saved.mounts ?? []) {
+      if (mounts.has(item.id) || !item.handle) continue
+      const perm = await item.handle.queryPermission?.({ mode: "readwrite" }).catch(() => "prompt" as PermissionState)
+      if (perm === "granted") {
+        mounts.set(item.id, { handle: item.handle, root: { id: item.id, name: item.name, access_mode: "read_write" } })
+      }
+    }
+    if (mounts.size) void connect().catch(() => {})
+  })()
+  return hydrated
+}
+
+async function pickFolder(target?: { deviceId?: string; rootId?: string }) {
   const current = generation
   const browser = window as PickerWindow
   if (!browser.showDirectoryPicker) throw new Error("Folder access isn’t available in this browser.")
@@ -419,6 +486,7 @@ async function pickFolder() {
     if ((error as DOMException)?.name === "AbortError") return null
     throw error
   }
+  if (typeof indexedDB !== "undefined") await hydrate()
   const { name } = handle
   if (!name.trim() || encoder.encode(name).length > 128 || !validPath(name, name)) {
     throw new Error("Choose a project folder with a shorter, non-reserved name.")
@@ -427,8 +495,9 @@ async function pickFolder() {
   const access_mode: WorkspaceAccessMode = permission && permission !== "granted" ? "read_only" : "read_write"
   if (generation !== current) return null
   if (mounts.size >= 128) throw new Error("Disconnect some folders before opening more.")
-  deviceId ||= crypto.randomUUID?.() ?? hex(crypto.getRandomValues(new Uint8Array(16)))
-  const id = hex(crypto.getRandomValues(new Uint8Array(16)))
+  if (!deviceId) deviceId = target?.deviceId || crypto.randomUUID?.() || hex(crypto.getRandomValues(new Uint8Array(16)))
+  const id = target?.rootId && (!target.deviceId || target.deviceId === deviceId)
+    ? target.rootId : hex(crypto.getRandomValues(new Uint8Array(16)))
   mounts.set(id, { handle, root: { id, name, access_mode } })
   try {
     await connect()
@@ -440,7 +509,27 @@ async function pickFolder() {
     throw error
   }
   if (generation !== current) return null
+  void writeStoredState()
   return { device_id: deviceId, device_name: deviceName, root_id: id, name, access_mode }
+}
+
+async function reconnectFolder(targetDeviceId?: string, targetRootId?: string) {
+  await hydrate()
+  if (targetRootId && mounts.has(targetRootId) && socket) return true
+  const saved = await readStoredState()
+  const match = saved?.mounts?.find(item => item.id === targetRootId)
+  if (match?.handle && (!targetDeviceId || saved?.deviceId === targetDeviceId)) {
+    const granted = await match.handle.requestPermission?.({ mode: "readwrite" }).catch(() => "denied" as PermissionState)
+    if (granted === "granted") {
+      deviceId = saved!.deviceId
+      mounts.set(match.id, { handle: match.handle, root: { id: match.id, name: match.name, access_mode: "read_write" } })
+      await connect()
+      void writeStoredState()
+      return true
+    }
+  }
+  const picked = await pickFolder({ deviceId: targetDeviceId, rootId: targetRootId })
+  return !!picked
 }
 
 function endSession() {
@@ -449,6 +538,7 @@ function endSession() {
 }
 
 if (typeof window !== "undefined" && window.addEventListener) {
+  if (typeof (window as PickerWindow).showDirectoryPicker === "function") void hydrate()
   window.addEventListener("session-expired", endSession)
   window.addEventListener("pagehide", disconnect)
   // Explicit sign-out bypasses the API client's session-expired event.
@@ -459,7 +549,8 @@ if (typeof window !== "undefined" && window.addEventListener) {
 
 export const browserLocalBridge = {
   isSupported: () => typeof window !== "undefined" && typeof (window as PickerWindow).showDirectoryPicker === "function",
-  pickFolder,
+  pickFolder: () => pickFolder(),
+  reconnectFolder,
   disconnect,
   mountedRoots,
   getDevice: () => device,

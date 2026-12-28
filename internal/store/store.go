@@ -173,6 +173,7 @@ func Open(filename string) (*Store, error) {
 			{"threads", "workspace_id", "ALTER TABLE threads ADD COLUMN workspace_id TEXT NOT NULL DEFAULT ''"},
 			{"threads", "device_id", "ALTER TABLE threads ADD COLUMN device_id TEXT NOT NULL DEFAULT ''"},
 			{"threads", "root_id", "ALTER TABLE threads ADD COLUMN root_id TEXT NOT NULL DEFAULT ''"},
+			{"threads", "workspace_name", "ALTER TABLE threads ADD COLUMN workspace_name TEXT NOT NULL DEFAULT ''"},
 			{"threads", "auto_title_pending", "ALTER TABLE threads ADD COLUMN auto_title_pending INTEGER NOT NULL DEFAULT 0"},
 			{"threads", "thread_status", "ALTER TABLE threads ADD COLUMN thread_status TEXT"},
 			{"threads", "thread_revision", "ALTER TABLE threads ADD COLUMN thread_revision INTEGER NOT NULL DEFAULT 0"},
@@ -267,7 +268,7 @@ func (s *Store) CreateThread(ctx context.Context, userID, title string, workspac
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO threads(id,user_id,title,created_at,updated_at,auto_title_pending,
- workspace_kind,workspace_id,device_id,root_id) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, userID, title, now, now, title == "New thread", ref.Kind, ref.ID, ref.DeviceID, ref.RootID)
+ workspace_kind,workspace_id,device_id,root_id,workspace_name) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, userID, title, now, now, title == "New thread", ref.Kind, ref.ID, ref.DeviceID, ref.RootID, strings.TrimSpace(ref.Name))
 		if err != nil {
 			return err
 		}
@@ -280,7 +281,7 @@ func (s *Store) CreateThread(ctx context.Context, userID, title string, workspac
 // Keep dangling bindings visible after deletion or revocation. A missing
 // resource must never turn an existing thread into a legacy workspace.
 const threadSQL = `SELECT t.id,t.title,t.updated_at,COALESCE(t.thread_status,''),t.thread_revision,
- t.workspace_kind,t.workspace_id,t.device_id,t.root_id,COALESCE(w.name,''),COALESCE(d.name,'')
+ t.workspace_kind,t.workspace_id,t.device_id,t.root_id,COALESCE(NULLIF(w.name,''),t.workspace_name,''),COALESCE(d.name,'')
  FROM threads t LEFT JOIN cloud_workspaces w ON t.user_id=w.user_id AND t.workspace_id=w.id
  LEFT JOIN local_devices d ON t.user_id=d.user_id AND t.device_id=d.id AND d.revoked_at=0 WHERE t.user_id=?`
 

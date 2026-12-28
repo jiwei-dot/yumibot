@@ -5,7 +5,8 @@ import { groupTurns } from "@/api/events"
 import type { Attachment, Bootstrap, Thread, TurnInput, WorkspaceRef } from "@/api/types"
 import { useWorkspaceBridge } from "@/components/layout/WorkspaceBridge"
 import { Button } from "@/components/ui/button"
-import { cn } from "@/lib/utils"
+import { browserLocalBridge } from "@/lib/browserLocalBridge"
+import { cn, reportError } from "@/lib/utils"
 import { AssistantTurn } from "./AssistantTurn"
 import { Composer } from "./Composer"
 import { CopilotPill } from "./CopilotPill"
@@ -114,6 +115,12 @@ export function ChatThread({ config, id, onCreated, onWorkspaceChange, openProvi
           {chat.offline && <p role="status" className="mb-2 text-center text-xs text-muted-foreground">Reconnecting…</p>}
           {draft.deviceOffline && <div role="status" className="mb-2 text-center text-xs text-muted-foreground">
             Local folder disconnected — open it again to continue
+            {browserLocalBridge.isSupported() && (
+              <Button variant="link" size="xs" onClick={() => {
+                void browserLocalBridge.reconnectFolder(chat.workspace?.device_id, chat.workspace?.root_id)
+                  .then(ok => { if (ok) bridge.reconcileActivity() }).catch(reportError)
+              }}>Reconnect folder</Button>
+            )}
             <Button variant="link" size="xs" onClick={bridge.reconcileActivity}>Refresh</Button>
           </div>}
           {!chat.loading && <Composer config={config} chooseWorkspace={chat.chooseWorkspace}

@@ -47,6 +47,11 @@ func (s *Server) createThread(w http.ResponseWriter, r *http.Request, u store.Us
 	var ref *contract.WorkspaceRef
 	if w := in.Workspace; w != nil {
 		ref = &contract.WorkspaceRef{Kind: w.Kind, ID: w.ID, DeviceID: w.DeviceID, RootID: w.RootID}
+		if w.Kind == contract.WorkspaceLocal {
+			if root, err := control.MountedRoot(s.localBridge, u.ID, w.DeviceID, w.RootID); err == nil {
+				ref.Name = root.Name
+			}
+		}
 	}
 	th, err := s.db.CreateThread(r.Context(), u.ID, in.Title, ref)
 	if err != nil {
