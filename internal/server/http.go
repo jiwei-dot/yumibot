@@ -140,6 +140,7 @@ func (s *Server) Handler() http.Handler {
 	api("PUT /api/workspaces/cloud/{id}", s.cloudWorkspace)
 	api("DELETE /api/workspaces/cloud/{id}", s.cloudWorkspace)
 	api("POST /api/local/pair", s.pair)
+	api("GET /api/local/browser-connect", s.browserConnect)
 	api("DELETE /api/local/devices/{id}", s.revokeDevice)
 	m.HandleFunc("POST /api/local/exchange", s.exchange)
 	m.HandleFunc("GET /api/local/connect", s.connect)

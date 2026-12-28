@@ -54,18 +54,22 @@ type call struct {
 }
 
 func validHello(msg frame) bool {
-	if msg.Type != "hello" || msg.Version != ProtocolVersion || msg.Platform == "" || len(msg.Platform) > 128 || len(msg.Roots) > maxMounts {
+	return msg.Type == "hello" && msg.Version == ProtocolVersion && msg.Platform != "" && len(msg.Platform) <= 128 && validRoots(msg.Roots)
+}
+
+func validRoots(roots []contract.LocalRoot) bool {
+	if len(roots) > maxMounts {
 		return false
 	}
 	seen := make(map[string]bool)
-	for i, r := range msg.Roots {
+	for i, r := range roots {
 		if strings.TrimSpace(r.ID) == "" || len(r.ID) > 128 || seen[r.ID] || strings.TrimSpace(r.Name) == "" || len(r.Name) > 128 {
 			return false
 		}
 		seen[r.ID] = true
 		switch r.AccessMode {
 		case "":
-			msg.Roots[i].AccessMode = contract.WorkspaceReadWrite
+			roots[i].AccessMode = contract.WorkspaceReadWrite
 		case contract.WorkspaceReadOnly, contract.WorkspaceReadWrite:
 		default:
 			return false
@@ -102,7 +106,7 @@ func (h *Hub) ServeDeviceWS(w http.ResponseWriter, r *http.Request, userID, devi
 	if ws.ReadJSON(&hello) != nil || !validHello(hello) {
 		return
 	}
-	s.roots = hello.Roots
+	s.setRoots(hello.Roots)
 	s.keepalive()
 	h.mu.Lock()
 	if h.joining[key] != generation {
@@ -117,14 +121,39 @@ func (h *Hub) ServeDeviceWS(w http.ResponseWriter, r *http.Request, userID, devi
 		old.close()
 	}
 	if h.onEvent != nil {
-		h.onEvent(userID, deviceID, true, slices.Clone(s.roots))
+		h.onEvent(userID, deviceID, true, slices.Clone(hello.Roots))
 	}
 	for {
 		var msg frame
-		if ws.ReadJSON(&msg) != nil || !s.receive(msg) {
+		if ws.ReadJSON(&msg) != nil {
+			return
+		}
+		if msg.Type == "roots" {
+			if !validRoots(msg.Roots) || h.lookup(key) != s {
+				return
+			}
+			s.setRoots(msg.Roots)
+			if h.onEvent != nil {
+				h.onEvent(userID, deviceID, true, slices.Clone(msg.Roots))
+			}
+			continue
+		}
+		if !s.receive(msg) {
 			return
 		}
 	}
+}
+
+func (s *session) setRoots(roots []contract.LocalRoot) {
+	s.mu.Lock()
+	s.roots = roots
+	s.mu.Unlock()
+}
+
+func (s *session) snapshotRoots() []contract.LocalRoot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.roots)
 }
 
 // A zero generation explicitly disconnects both active and joining sessions.
@@ -142,7 +171,7 @@ func (h *Hub) remove(key deviceKey, generation uint64) {
 	h.mu.Unlock()
 	s.close()
 	if h.onEvent != nil {
-		h.onEvent(key.user, key.device, false, slices.Clone(s.roots))
+		h.onEvent(key.user, key.device, false, s.snapshotRoots())
 	}
 }
 
@@ -157,7 +186,7 @@ func (h *Hub) DeviceOnline(userID, deviceID string) (bool, []contract.LocalRoot)
 	if s == nil {
 		return false, nil
 	}
-	return true, slices.Clone(s.roots)
+	return true, s.snapshotRoots()
 }
 
 func (h *Hub) DisconnectDevice(userID, deviceID string) {
@@ -204,18 +233,20 @@ func (h *Hub) request(ctx context.Context, user, device string, req frame) (fram
 	if s == nil {
 		return frame{}, ErrDeviceOffline
 	}
-	i := slices.IndexFunc(s.roots, func(r contract.LocalRoot) bool { return r.ID == req.Root })
-	if i < 0 {
-		return frame{}, ErrRootNotFound
-	}
-	if (req.Op == "write" || req.Op == "patch" || req.Op == "mkdir") && s.roots[i].AccessMode != contract.WorkspaceReadWrite {
-		return frame{}, ErrReadOnly
-	}
 	c := &call{result: make(chan frame, 1)}
 	if req.Op == "file" {
 		c.limit = bounded(req.MaxBytes, maxDownload)
 	}
 	s.mu.Lock()
+	i := slices.IndexFunc(s.roots, func(r contract.LocalRoot) bool { return r.ID == req.Root })
+	if i < 0 {
+		s.mu.Unlock()
+		return frame{}, ErrRootNotFound
+	}
+	if (req.Op == "write" || req.Op == "patch" || req.Op == "mkdir") && s.roots[i].AccessMode != contract.WorkspaceReadWrite {
+		s.mu.Unlock()
+		return frame{}, ErrReadOnly
+	}
 	if len(s.pending) >= maxCalls {
 		s.mu.Unlock()
 		return frame{}, errBusy

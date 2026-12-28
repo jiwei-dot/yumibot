@@ -52,12 +52,6 @@ CREATE TABLE IF NOT EXISTS cloud_workspaces (
  name TEXT NOT NULL, dir_name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS cloud_owner ON cloud_workspaces(user_id,updated_at);
-CREATE TABLE IF NOT EXISTS local_devices (
- id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
- name TEXT NOT NULL, platform TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL UNIQUE,
- last_seen_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, revoked_at INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS device_owner ON local_devices(user_id,revoked_at);
 CREATE TABLE IF NOT EXISTS pairing_tokens (
  token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
  device_name TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, consumed_at INTEGER NOT NULL DEFAULT 0
@@ -110,6 +104,31 @@ CREATE TABLE IF NOT EXISTS thread_engine_sessions (
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
 `
 
+// Browser devices share the empty hash. SQLite requires rebuilding the old
+// table to replace its inline UNIQUE constraint with a partial index.
+func migrateLocalDevices(tx *sql.Tx) error {
+	const table = `CREATE TABLE IF NOT EXISTS local_devices (
+ id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+ name TEXT NOT NULL, platform TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL,
+ last_seen_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, revoked_at INTEGER NOT NULL DEFAULT 0
+);`
+	var legacy bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_index_list('local_devices') AS i
+ JOIN pragma_index_info(i.name) AS c WHERE i.origin='u' AND c.name='token_hash')`).Scan(&legacy); err != nil {
+		return err
+	}
+	ddl := table
+	if legacy {
+		ddl = `ALTER TABLE local_devices RENAME TO old_local_devices;` + table + `
+ INSERT INTO local_devices SELECT * FROM old_local_devices;
+ DROP TABLE old_local_devices;`
+	}
+	_, err := tx.Exec(ddl + `
+ CREATE INDEX IF NOT EXISTS device_owner ON local_devices(user_id,revoked_at);
+ CREATE UNIQUE INDEX IF NOT EXISTS device_token ON local_devices(token_hash) WHERE token_hash<>'';`)
+	return err
+}
+
 func Open(filename string) (*Store, error) {
 	if filename != ":memory:" {
 		abs, err := filepath.Abs(filename)
@@ -139,6 +158,9 @@ func Open(filename string) (*Store, error) {
 	s := &Store{db}
 	// Serialize schema checks and upgrades with other writers.
 	if err := s.write(context.Background(), func(tx *sql.Tx) error {
+		if err := migrateLocalDevices(tx); err != nil {
+			return err
+		}
 		for _, migration := range []struct{ table, column, sql string }{
 			{"users", "status", "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"},
 			{"user_quotas", "policy_json", "ALTER TABLE user_quotas ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''"},

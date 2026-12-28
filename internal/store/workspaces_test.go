@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -145,6 +146,93 @@ func TestOneTimePairingAndDeviceAuthentication(t *testing.T) {
 	devices, err := s.ListLocalDevices(ctx, u.ID)
 	must(t, err)
 	if len(devices) != 0 {
+		t.Fatal(devices)
+	}
+}
+
+func TestEnsureBrowserDevice(t *testing.T) {
+	ctx, s := t.Context(), database(t)
+	a, b := user(t, s, "alice"), user(t, s, "bob")
+	for _, id := range []string{"", ".", "a b", "a/b", "中文", strings.Repeat("a", 65)} {
+		if _, err := s.EnsureBrowserDevice(ctx, a.ID, id, "Tab"); !errors.Is(err, ErrInvalidWorkspace) {
+			t.Fatalf("device ID %q: %v", id, err)
+		}
+	}
+	d, err := s.EnsureBrowserDevice(ctx, a.ID, "Tab_1-a", "Chrome")
+	must(t, err)
+	if d.ID != "Tab_1-a" || d.UserID != a.ID || d.Platform != "browser" || d.Name != "Chrome" || d.LastSeenAt.IsZero() {
+		t.Fatal(d)
+	}
+	var hash string
+	must(t, s.db.QueryRow("SELECT token_hash FROM local_devices WHERE id=?", d.ID).Scan(&hash))
+	if hash != "" {
+		t.Fatal("browser received a bearer credential")
+	}
+	for _, raw := range []string{"", d.ID, newToken()} {
+		if _, _, err := s.AuthenticateDevice(ctx, raw); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("browser bearer authentication: %v", err)
+		}
+	}
+	_, err = s.db.Exec("UPDATE local_devices SET last_seen_at=1 WHERE id=?", d.ID)
+	must(t, err)
+	again, err := s.EnsureBrowserDevice(ctx, a.ID, d.ID, "Edge")
+	must(t, err)
+	if again.Name != "Edge" || again.CreatedAt != d.CreatedAt || again.LastSeenAt.Before(d.LastSeenAt) {
+		t.Fatal(again)
+	}
+	if _, err := s.EnsureBrowserDevice(ctx, b.ID, d.ID, "Other"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	owned, err := s.GetLocalDevice(ctx, a.ID, d.ID)
+	must(t, err)
+	if owned.Name != "Edge" {
+		t.Fatal(owned)
+	}
+	must(t, s.RevokeLocalDevice(ctx, a.ID, d.ID))
+	if _, err := s.EnsureBrowserDevice(ctx, a.ID, d.ID, "Reopen"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+}
+
+func TestBrowserDeviceMigration(t *testing.T) {
+	ctx := t.Context()
+	file := filepath.Join(t.TempDir(), "legacy.db")
+	s, err := Open(file)
+	must(t, err)
+	u := user(t, s, "owner")
+	// Recreate the pre-browser schema with a paired device.
+	_, err = s.db.Exec(`DROP TABLE local_devices;
+ CREATE TABLE local_devices (
+ id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+ name TEXT NOT NULL, platform TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL UNIQUE,
+ last_seen_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, revoked_at INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX device_owner ON local_devices(user_id,revoked_at);`)
+	must(t, err)
+	_, err = s.db.Exec("INSERT INTO local_devices VALUES('cli',?,'Laptop','linux',?,1,2,0)", u.ID, tokenHash("secret"))
+	must(t, err)
+	must(t, s.Close())
+
+	s, err = Open(file)
+	must(t, err)
+	defer s.Close()
+	for _, id := range []string{"a", strings.Repeat("b", 64)} {
+		_, err = s.EnsureBrowserDevice(ctx, u.ID, id, "Tab")
+		must(t, err)
+	}
+	if _, err := s.EnsureBrowserDevice(ctx, u.ID, "cli", "Imposter"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	d, _, err := s.AuthenticateDevice(ctx, "secret")
+	must(t, err)
+	if d.ID != "cli" || d.Name != "Laptop" || d.CreatedAt.UnixMilli() != 2 {
+		t.Fatal(d)
+	}
+	if _, err := s.db.Exec("INSERT INTO local_devices VALUES('dup',?,'Other','linux',?,1,2,0)", u.ID, tokenHash("secret")); err == nil {
+		t.Fatal("accepted duplicate CLI token")
+	}
+	devices, err := s.ListLocalDevices(ctx, u.ID)
+	must(t, err)
+	if len(devices) != 3 {
 		t.Fatal(devices)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 
@@ -150,7 +151,11 @@ func (s *Store) ConsumePairingToken(ctx context.Context, raw, name, platform str
 	return d, secret, nil
 }
 
-const deviceColumns = "id,user_id,name,platform,created_at,last_seen_at"
+// Paired clients supply their own platform. Reserve the browser label for
+// tokenless devices so a paired device stays visible when offline.
+const deviceColumns = `id,user_id,name,
+ CASE WHEN platform='browser' AND token_hash<>'' THEN 'cli' ELSE platform END,
+ created_at,last_seen_at`
 
 func scanDevice(row rowScanner) (contract.LocalDevice, error) {
 	var d contract.LocalDevice
@@ -166,6 +171,22 @@ func scanDevice(row rowScanner) (contract.LocalDevice, error) {
 	return d, nil
 }
 
+var browserDeviceID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// EnsureBrowserDevice only permits reconnecting an active, tokenless browser
+// owned by this user. A conflicting ID returns sql.ErrNoRows.
+func (s *Store) EnsureBrowserDevice(ctx context.Context, userID, deviceID, name string) (contract.LocalDevice, error) {
+	if !browserDeviceID.MatchString(deviceID) {
+		return contract.LocalDevice{}, ErrInvalidWorkspace
+	}
+	now := time.Now().UnixMilli()
+	return scanDevice(s.db.QueryRowContext(ctx, `INSERT INTO local_devices(id,user_id,name,platform,token_hash,created_at,last_seen_at)
+ VALUES(?,?,?,'browser','',?,?)
+ ON CONFLICT(id) DO UPDATE SET name=excluded.name,last_seen_at=excluded.last_seen_at
+ WHERE user_id=excluded.user_id AND revoked_at=0 AND platform='browser' AND token_hash=''
+ RETURNING `+deviceColumns, deviceID, userID, name, now, now))
+}
+
 func (s *Store) AuthenticateDevice(ctx context.Context, raw string) (contract.LocalDevice, User, error) {
 	var d contract.LocalDevice
 	var u User
@@ -173,7 +194,7 @@ func (s *Store) AuthenticateDevice(ctx context.Context, raw string) (contract.Lo
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		var stored string
 		err := tx.QueryRowContext(ctx, "SELECT "+userColumns+",d.token_hash"+usersWithQuota+`
- JOIN local_devices d ON d.user_id=u.id WHERE d.token_hash=? AND d.revoked_at=0 AND u.status='active'`, hash).
+ JOIN local_devices d ON d.user_id=u.id WHERE d.token_hash<>'' AND d.token_hash=? AND d.revoked_at=0 AND u.status='active'`, hash).
 			Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &u.Status, &u.HasQuotaOverride, &stored)
 		if err != nil {
 			return err
@@ -181,7 +202,7 @@ func (s *Store) AuthenticateDevice(ctx context.Context, raw string) (contract.Lo
 		if subtle.ConstantTimeCompare([]byte(hash), []byte(stored)) != 1 {
 			return sql.ErrNoRows
 		}
-		d, err = scanDevice(tx.QueryRowContext(ctx, "UPDATE local_devices SET last_seen_at=? WHERE token_hash=? RETURNING "+deviceColumns, time.Now().UnixMilli(), hash))
+		d, err = scanDevice(tx.QueryRowContext(ctx, "UPDATE local_devices SET last_seen_at=? WHERE token_hash<>'' AND token_hash=? RETURNING "+deviceColumns, time.Now().UnixMilli(), hash))
 		return err
 	})
 	if err != nil {

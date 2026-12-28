@@ -353,3 +353,83 @@ func TestAgentReceivesCancel(t *testing.T) {
 		t.Fatal(reply)
 	}
 }
+
+func TestDynamicRoots(t *testing.T) {
+	l := newLoopback(t)
+	ws := l.manual(t)
+	ctx := t.Context()
+	const u, d = "alice", "shared"
+	// An update must not consume the result of an in-flight request.
+	done := make(chan error, 1)
+	go func() { done <- l.Mkdir(ctx, u, d, "r", "before") }()
+	var req frame
+	checkErr(t, ws.ReadJSON(&req), nil)
+	roots := []contract.LocalRoot{
+		{ID: "r", Name: "original", AccessMode: contract.WorkspaceReadOnly},
+		{ID: "new", Name: "picked"},
+	}
+	checkErr(t, ws.WriteJSON(frame{Type: "roots", Roots: roots}), nil)
+	got := l.expect(t, u, true)
+	if len(got) != 2 || got[1].AccessMode != contract.WorkspaceReadWrite {
+		t.Fatal(got)
+	}
+	got[1].ID = "mutated"
+	checkErr(t, ws.WriteJSON(frame{Type: "result", ID: req.ID}), nil)
+	checkErr(t, <-done, nil)
+	checkErr(t, l.Mkdir(ctx, u, d, "r", "after"), ErrReadOnly)
+	go func() { done <- l.Mkdir(ctx, u, d, "new", "after") }()
+	checkErr(t, ws.ReadJSON(&req), nil)
+	if req.Root != "new" || req.Path != "after" {
+		t.Fatal(req)
+	}
+	checkErr(t, ws.WriteJSON(frame{Type: "result", ID: req.ID}), nil)
+	checkErr(t, <-done, nil)
+	checkErr(t, ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"roots","roots":[]}`)), nil)
+	if got := l.expect(t, u, true); len(got) != 0 {
+		t.Fatal(got)
+	}
+	checkErr(t, l.Mkdir(ctx, u, d, "new", "gone"), ErrRootNotFound)
+
+	// Duplicate IDs are just as invalid as in hello.
+	checkErr(t, ws.WriteJSON(frame{Type: "roots", Roots: []contract.LocalRoot{roots[0], roots[0]}}), nil)
+	if got := l.expect(t, u, false); len(got) != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestConcurrentRootsLookup(t *testing.T) {
+	l := newLoopback(t)
+	ws := l.manual(t)
+	const u, d = "alice", "shared"
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	defer func() { close(stop); readers.Wait() }()
+	for range 3 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				online, roots := l.DeviceOnline(u, d)
+				if !online || len(roots) != 1 || roots[0].ID != "r" {
+					t.Errorf("incomplete snapshot: %v %v", online, roots)
+					return
+				}
+				roots[0].ID = "mutated"
+				if _, err := l.ListDir(t.Context(), u, d, "missing", "."); !errors.Is(err, ErrRootNotFound) {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	for i := range 32 {
+		root := contract.LocalRoot{ID: "r", Name: fmt.Sprintf("folder%d", i)}
+		checkErr(t, ws.WriteJSON(frame{Type: "roots", Roots: []contract.LocalRoot{root}}), nil)
+		if got := l.expect(t, u, true); len(got) != 1 || got[0].Name != root.Name {
+			t.Fatal(got)
+		}
+	}
+}

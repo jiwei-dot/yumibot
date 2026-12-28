@@ -5,9 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/gorilla/websocket"
 	"github.com/jiwei-dot/yumibot/internal/auth"
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/control"
@@ -53,6 +56,9 @@ func (s *Server) workspaces(w http.ResponseWriter, r *http.Request, u store.User
 			}
 		}
 	}
+	devices = slices.DeleteFunc(devices, func(d contract.LocalDevice) bool {
+		return d.Platform == "browser" && !d.Online
+	})
 	reply(w, 200, object{"cloud": cloud, "devices": devices})
 	return nil
 }
@@ -90,6 +96,13 @@ func (s *Server) cloudWorkspace(w http.ResponseWriter, r *http.Request, u store.
 // The origin goes into a copyable shell command. Only accept host, IP and port characters.
 var commandHost = regexp.MustCompile(`^[[:alnum:].:\[\]-]+$`)
 
+func requestOrigin(r *http.Request) string {
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		return "https://" + r.Host
+	}
+	return "http://" + r.Host
+}
+
 func (s *Server) pair(w http.ResponseWriter, r *http.Request, u store.User) error {
 	var in struct{ Name string }
 	if r.ContentLength != 0 {
@@ -100,17 +113,13 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request, u store.User) erro
 	if !commandHost.MatchString(r.Host) {
 		return control.ErrInvalidRequest
 	}
-	scheme := "http"
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-		scheme = "https"
-	}
 	const ttl = 10 * time.Minute
 	expires := time.Now().UTC().Add(ttl)
 	token, err := s.db.CreatePairingToken(r.Context(), u.ID, in.Name, ttl)
 	if err != nil {
 		return err
 	}
-	cmd := "yumibot-local connect --server " + scheme + "://" + r.Host + " --token " + token + " --mount project=/path/to/folder"
+	cmd := "yumibot-local connect --server " + requestOrigin(r) + " --token " + token + " --mount project=."
 	reply(w, 201, object{"token": token, "command": cmd, "expires_at": expires})
 	return nil
 }
@@ -130,6 +139,38 @@ func (s *Server) exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, 200, object{"device_id": d.ID, "device_token": secret, "name": d.Name})
+}
+
+func (s *Server) browserConnect(w http.ResponseWriter, r *http.Request, u store.User) error {
+	if s.localBridge == nil {
+		http.Error(w, "local bridge unavailable", http.StatusServiceUnavailable)
+		return nil
+	}
+	// CrossOriginProtection allows GET. Check browser headers before the
+	// upsert, since the WebSocket upgrader's origin check happens later.
+	if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, requestOrigin(r)) {
+		return control.ErrForbidden
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		return control.ErrForbidden
+	}
+	if r.Method != http.MethodGet || !websocket.IsWebSocketUpgrade(r) {
+		return control.ErrInvalidRequest
+	}
+	q := r.URL.Query()
+	name := strings.TrimSpace(q.Get("name"))
+	if name == "" {
+		name = "This browser"
+	}
+	if !utf8.ValidString(name) || utf8.RuneCountInString(name) > 80 {
+		return control.ErrInvalidRequest
+	}
+	device, err := s.db.EnsureBrowserDevice(r.Context(), u.ID, q.Get("device_id"), name)
+	if err != nil {
+		return err
+	}
+	s.localBridge.ServeDeviceWS(w, r, u.ID, device.ID)
+	return nil
 }
 
 func (s *Server) connect(w http.ResponseWriter, r *http.Request) {

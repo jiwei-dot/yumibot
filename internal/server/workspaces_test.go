@@ -6,14 +6,17 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	runners "github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/localbridge"
 	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
@@ -57,7 +60,7 @@ func TestDevicePairingAndScopedLocalFiles(t *testing.T) {
 		Expires        time.Time `json:"expires_at"`
 	}
 	check(t, json.Unmarshal([]byte(f.call(t, u, "POST", "/api/local/pair", `{"name":"laptop"}`, 201)), &pair))
-	if pair.Token == "" || time.Until(pair.Expires) < 9*time.Minute || time.Until(pair.Expires) > 10*time.Minute || pair.Command != "yumibot-local connect --server http://example.com --token "+pair.Token+" --mount project=/path/to/folder" {
+	if pair.Token == "" || time.Until(pair.Expires) < 9*time.Minute || time.Until(pair.Expires) > 10*time.Minute || pair.Command != "yumibot-local connect --server http://example.com --token "+pair.Token+" --mount project=." {
 		t.Fatal("bad pairing command or expiry")
 	}
 	body := fmt.Sprintf(`{"token":%q,"platform":"linux"}`, pair.Token)
@@ -219,4 +222,137 @@ func TestWorkspaceCapabilityRouting(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestBrowserBridge(t *testing.T) {
+	f := setup(t)
+	other, u := f.register(t, "admin"), f.register(t, "owner")
+	const endpoint = "/api/local/browser-connect"
+	const path = endpoint + "?device_id=tab-1"
+	origin := "http" + strings.TrimPrefix(f.url, "ws")
+	dial := func(b browser, path, origin string, want int) *websocket.Conn {
+		t.Helper()
+		header := http.Header{"Origin": {origin}}
+		if b.cookie != nil {
+			header.Set("Cookie", b.cookie.String())
+		}
+		ws, resp, err := websocket.DefaultDialer.Dial(f.url+path, header)
+		if ws != nil {
+			t.Cleanup(func() { ws.Close() })
+		}
+		if resp == nil || resp.StatusCode != want || (want == 101) != (err == nil) {
+			t.Fatalf("dial %s: want %d, got %v, %v", path, want, resp, err)
+		}
+		return ws
+	}
+	dial(browser{}, path, origin, 401)
+	dial(u, path, origin, 503)
+
+	events := make(chan bool, 8)
+	f.SetLocalBridge(localbridge.NewHub(localbridge.OnDeviceEvent(func(user, id string, online bool, _ []contract.LocalRoot) {
+		if user == u.ID && id == "tab-1" {
+			events <- online
+		}
+	})))
+	expect := func(online bool) {
+		t.Helper()
+		select {
+		case got := <-events:
+			if got != online {
+				t.Fatalf("online = %v, want %v", got, online)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing browser device event")
+		}
+	}
+	dial(u, endpoint, origin, 400)
+	dial(u, endpoint+"?device_id=a%2Fb", origin, 400)
+	dial(u, path+"&name="+url.QueryEscape(strings.Repeat("名", 81)), origin, 400)
+	dial(u, path, "https://other.example", 403)
+	dial(u, path, "https"+strings.TrimPrefix(origin, "http"), 403)
+	f.call(t, u, "GET", path, "", 400)
+	devices, err := f.db.ListLocalDevices(t.Context(), u.ID)
+	check(t, err)
+	if len(devices) != 0 {
+		t.Fatal("failed request registered a device", devices)
+	}
+
+	ws := dial(u, path, origin, 101)
+	send := func(msg string) {
+		t.Helper()
+		check(t, ws.WriteMessage(websocket.TextMessage, []byte(msg)))
+	}
+	send(`{"type":"hello","version":1,"platform":"browser","roots":[{"id":"one","name":"Project"}]}`)
+	expect(true)
+	dial(other, path, origin, 404)
+	list := func() string { return f.call(t, u, "GET", "/api/workspaces", "", 200) }
+	contains(t, list(), true, "This browser", `"platform":"browser"`, "tab-1", "Project", `"online":true`)
+	contains(t, f.call(t, other, "GET", "/api/workspaces", "", 200), false, "tab-1")
+
+	const files = "/api/sandbox/files?workspace_kind=local&device_id=tab-1&root_id=one"
+	f.call(t, other, "GET", files, "", 404)
+	req := httptest.NewRequest("GET", files, nil)
+	req.AddCookie(u.cookie)
+	out := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.public.ServeHTTP(out, req)
+	}()
+	var call struct {
+		ID             uint64
+		Type, Op, Path string
+		Root           string `json:"root_id"`
+		Content        []byte
+	}
+	check(t, json.Unmarshal([]byte(readEvent(t, ws)), &call))
+	if call.Type != "request" || call.Op != "list" || call.Root != "one" || call.Path != "." {
+		t.Fatal(call)
+	}
+	send(fmt.Sprintf(`{"type":"result","id":%d,"entries":[{"name":"note.txt"}]}`, call.ID))
+	<-done
+	if out.Code != 200 {
+		t.Fatal(out.Code, out.Body)
+	}
+	contains(t, out.Body.String(), true, "note.txt")
+
+	send(`{"type":"roots","roots":[{"id":"one","name":"Project"},{"id":"two","name":"Second"}]}`)
+	expect(true)
+	contains(t, list(), true, "Project", "Second")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var written contract.LocalWriteResult
+	writeErr := make(chan error, 1)
+	go func() {
+		var err error
+		written, err = f.localBridge.WriteFile(ctx, u.ID, "tab-1", "two", "new.txt", "contents", "", false)
+		writeErr <- err
+	}()
+	check(t, json.Unmarshal([]byte(readEvent(t, ws)), &call))
+	if call.Op != "write" || call.Root != "two" || call.Path != "new.txt" || string(call.Content) != "contents" {
+		t.Fatal(call)
+	}
+	send(fmt.Sprintf(`{"type":"result","id":%d,"write":{"path":"new.txt","created":true}}`, call.ID))
+	check(t, <-writeErr)
+	if !written.Created || written.Path != "new.txt" {
+		t.Fatal(written)
+	}
+
+	token, err := f.db.CreatePairingToken(t.Context(), u.ID, "Laptop", time.Minute)
+	check(t, err)
+	// Even a paired client that reports "browser" must remain visible.
+	cli, _, err := f.db.ConsumePairingToken(t.Context(), token, "", "browser")
+	check(t, err)
+	check(t, ws.Close())
+	expect(false)
+	offline := list()
+	contains(t, offline, false, "tab-1", "This browser")
+	contains(t, offline, true, cli.ID, "Laptop", `"online":false`)
+	ws = dial(u, path+"&name="+url.QueryEscape(strings.Repeat("名", 80)), origin, 101)
+	send(`{"type":"hello","version":1,"platform":"browser","roots":[]}`)
+	expect(true)
+	contains(t, list(), true, strings.Repeat("名", 80))
+	f.call(t, u, "DELETE", "/api/local/devices/tab-1", "", 204)
+	expect(false)
+	dial(u, path, origin, 404)
 }
