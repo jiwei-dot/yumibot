@@ -45,6 +45,19 @@ func EnsureSubdir(workspaceDir, relSubdir string) (*Root, error) {
 	return subdir(workspaceDir, relSubdir, true)
 }
 
+// EnsureSubdir pins or creates a subdirectory under an already opened Root,
+// including Cloud Workspaces under WorkspacesDir.
+func (r *Root) EnsureSubdir(relSubdir string) (*Root, error) {
+	if relSubdir == "." {
+		return nil, fs.ErrInvalid
+	}
+	dir, err := r.walkDir(relSubdir, true)
+	if err != nil {
+		return nil, err
+	}
+	return &Root{root: dir}, nil
+}
+
 func subdir(workspaceDir, relSubdir string, create bool) (*Root, error) {
 	if relSubdir == "." {
 		return nil, fs.ErrInvalid

@@ -792,10 +792,12 @@ func (o *Orchestrator) beginSnapshot(ctx context.Context, t *task) error {
 		return nil
 	}
 	if t.cloudDir != "" {
-		if err := workspace.MkdirAll(t.cloudDir); err != nil {
-			workspace.Close()
+		sub, err := workspace.EnsureSubdir(t.cloudDir)
+		workspace.Close()
+		if err != nil {
 			return err
 		}
+		workspace = sub
 	}
 	t.workspace = workspace
 	o.rootsMu.Lock()

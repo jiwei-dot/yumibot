@@ -68,13 +68,14 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, u store.User) err
 		}
 		return sql.ErrNoRows
 	}
-	rel := name
-	var prefix string
+	var root *fsroot.Root
+	var err error
 	switch kind {
 	case "":
 		if q.Has("workspace_id") || q.Has("device_id") || q.Has("root_id") {
 			return control.ErrInvalidRequest
 		}
+		root, err = s.workspace(u.ID)
 	case contract.WorkspaceLocal:
 		return s.localFiles(w, r, u.ID, q.Get("device_id"), q.Get("root_id"), action, name)
 	case contract.WorkspaceCloud:
@@ -82,27 +83,32 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, u store.User) err
 		if err != nil {
 			return err
 		}
-		prefix = ".workspaces/" + ws.DirName
-		rel = prefix
-		if name != "." {
-			rel += "/" + name
+		dir, err := s.sandbox.WorkspaceDir(u.ID)
+		if err != nil {
+			return err
+		}
+		sub := fsroot.WorkspacesDir + "/" + ws.DirName
+		if action == "files" && name == "." {
+			root, err = fsroot.EnsureSubdir(dir, sub)
+		} else {
+			root, err = fsroot.OpenSubdir(dir, sub)
+		}
+		if err != nil {
+			if action == "files" {
+				return control.ErrInvalidRequest
+			}
+			return sql.ErrNoRows
 		}
 	default:
 		return control.ErrInvalidRequest
 	}
-	root, err := s.workspace(u.ID)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
 	switch action {
 	case "files":
-		if prefix != "" && name == "." {
-			if err := root.MkdirAll(prefix); err != nil {
-				return control.ErrInvalidRequest
-			}
-		}
-		files, err := root.ListDir(rel)
+		files, err := root.ListDir(name)
 		if err != nil {
 			return control.ErrInvalidRequest
 		}
@@ -116,13 +122,13 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request, u store.User) err
 		}
 		replyDirectory(w, name, entries)
 	case "download":
-		fsroot.SafeDownload(w, root, rel)
+		fsroot.SafeDownload(w, root, name)
 	case "preview":
-		fsroot.SafeImagePreview(w, root, rel)
+		fsroot.SafeImagePreview(w, root, name)
 	case "media":
-		fsroot.SafeMedia(w, r, root, rel)
+		fsroot.SafeMedia(w, r, root, name)
 	case "source":
-		fsroot.SafeSource(w, root, rel)
+		fsroot.SafeSource(w, root, name)
 	}
 	return nil
 }
