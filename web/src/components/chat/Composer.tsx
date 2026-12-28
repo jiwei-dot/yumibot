@@ -35,10 +35,11 @@ function StandaloneComposer(props: Props & DraftOptions) {
 interface FormProps {
   draft: ComposerDraft
   compact?: boolean
+  onInteraction?: (state: "idle" | "focused" | "typing") => void
   children?: ReactNode
 }
 
-export function DraftForm({ draft, compact, children }: FormProps) {
+export function DraftForm({ draft, compact, onInteraction, children }: FormProps) {
   const [dragging, setDragging] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
   return (
@@ -47,15 +48,22 @@ export function DraftForm({ draft, compact, children }: FormProps) {
       onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDragging(false) }}
       onDrop={e => { e.preventDefault(); setDragging(false); draft.attachFiles(e.dataTransfer.files) }}
       className={cn(
-        compact ? "rounded-2xl" : [
-          "rounded-3xl border border-border/80 bg-card/60 px-3.5 py-2.5 backdrop-blur-2xl backdrop-saturate-200 dark:bg-card/55",
-          "shadow-xl shadow-foreground/8 ring-1 ring-inset ring-background/85 transition focus-within:border-ring/70 dark:shadow-foreground/15 dark:ring-foreground/12",
-        ],
+        compact
+          ? [
+              "mt-1 rounded-2xl bg-muted/55 px-1.5 py-1 ring-1 ring-inset ring-border/60 motion-safe:transition",
+              "focus-within:bg-muted/25 focus-within:ring-ring/50 dark:focus-within:bg-muted/80",
+            ]
+          : [
+              "rounded-3xl border border-border/80 bg-card/60 px-3.5 py-2.5 backdrop-blur-2xl backdrop-saturate-200 dark:bg-card/55",
+              "shadow-xl shadow-foreground/8 ring-1 ring-inset ring-background/85 transition focus-within:border-ring/70 dark:shadow-foreground/15 dark:ring-foreground/12",
+            ],
         dragging && "ring-2 ring-brand dark:ring-brand",
       )}>
       <AttachmentChips draft={draft} />
       <div className={cn("flex items-center gap-2", !compact && "flex-wrap")}>
-        <Textarea value={draft.prompt} onChange={e => draft.setPrompt(e.target.value)} onPaste={draft.onPaste}
+        <Textarea value={draft.prompt} onFocus={() => onInteraction?.("focused")} onBlur={() => onInteraction?.("idle")}
+          onChange={e => { draft.setPrompt(e.target.value); onInteraction?.("typing") }}
+          onPaste={e => { draft.onPaste(e); if (e.defaultPrevented) onInteraction?.("typing") }}
           onKeyDown={e => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !matchMedia("(pointer: coarse)").matches) {
               e.preventDefault()
@@ -77,7 +85,8 @@ export function DraftForm({ draft, compact, children }: FormProps) {
           <Button type="button" size="icon-sm" aria-label="Stop" disabled={draft.busy} className="ml-auto rounded-full"
             onClick={draft.stop}><Square className="fill-current" /></Button>
         ) : (
-          <Button type="submit" size="icon-sm" aria-label="Send" className="ml-auto rounded-full" disabled={!draft.canSend}>
+          <Button type="submit" size="icon-sm" aria-label="Send" disabled={!draft.canSend}
+            className={cn("ml-auto rounded-full", compact && "motion-safe:active:scale-95 motion-reduce:transition-none")}>
             <ArrowUp className="size-4" />
           </Button>
         )}
