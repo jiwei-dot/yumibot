@@ -24,9 +24,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY --from=cli /usr/local/ /usr/local/
 COPY --from=builder /turn-runner /usr/local/bin/
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/
-RUN mv /opt/google/chrome/google-chrome /opt/google/chrome/google-chrome.real \
-    && printf '#!/bin/sh\nexec /opt/google/chrome/google-chrome.real --no-sandbox --disable-dev-shm-usage --disable-gpu --no-first-run --no-default-browser-check --password-store=basic "$@"\n' > /opt/google/chrome/google-chrome \
-    && chmod 0755 /opt/google/chrome/google-chrome
+RUN mv /opt/google/chrome/google-chrome /opt/google/chrome/google-chrome.real
+COPY --chmod=0755 docker/chrome-wrapper.sh /opt/google/chrome/google-chrome
 USER ubuntu
 WORKDIR /workspace
 ENV HOME=/home/ubuntu DISPLAY=:99 LANG=C.UTF-8

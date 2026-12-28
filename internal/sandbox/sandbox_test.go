@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -585,5 +588,65 @@ func TestRuntimeUpdates(t *testing.T) {
 		if large != (values(run, "--cpus")[0] == "0.75") || large != (len(values(run, "-v")) == 3) {
 			t.Fatal("torn runtime snapshot")
 		}
+	}
+}
+
+func TestChromeWrapperDetachesInteractiveDesktop(t *testing.T) {
+	wrapper, err := filepath.Abs(filepath.Join("..", "..", "docker", "chrome-wrapper.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "chrome.pid")
+	fakeChrome := filepath.Join(dir, "fake-chrome")
+	script := "#!/bin/sh\necho \"$$\" > " + pidFile + "\necho \"$*\"\nsleep 30\n"
+	if err := os.WriteFile(fakeChrome, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Interactive launch must detach into its own session so killing the turn's
+	// process group does not kill the desktop Chrome window.
+	cmd := exec.Command("sh", wrapper, "https://www.baidu.com")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(), "YUMIBOT_CHROME_BIN="+fakeChrome)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := cmd.Process.Pid
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("interactive wrapper exited with error: %v", err)
+	}
+	var chromePID int
+	for range 40 {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && n > 0 {
+				chromePID = n
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if chromePID == 0 {
+		t.Fatal("detached fake chrome did not record pid")
+	}
+	t.Cleanup(func() { _ = syscall.Kill(chromePID, syscall.SIGKILL) })
+
+	// Simulate turn-runner's end-of-turn process-group SIGKILL.
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	time.Sleep(50 * time.Millisecond)
+	if err := syscall.Kill(chromePID, 0); err != nil {
+		t.Fatalf("interactive chrome died after turn pgid SIGKILL: %v", err)
+	}
+
+	// Headless / CLI invocations must remain attached and return stdout cleanly.
+	headlessChrome := filepath.Join(dir, "fake-headless")
+	if err := os.WriteFile(headlessChrome, []byte("#!/bin/sh\necho \"attached:$*\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	hcmd := exec.Command("sh", wrapper, "--headless", "--dump-dom", "https://example.com")
+	hcmd.Env = append(os.Environ(), "YUMIBOT_CHROME_BIN="+headlessChrome)
+	out, err := hcmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "attached:") || !strings.Contains(string(out), "--headless") {
+		t.Fatalf("headless chrome did not stay attached: err=%v out=%q", err, out)
 	}
 }
