@@ -1,8 +1,11 @@
-import { LogOut, Orbit, Settings, SquarePen, Trash2 } from "lucide-react"
-import type { Thread, User } from "@/api/types"
+import { useCallback, useEffect, useRef, useState } from "react"
+import { LogOut, Orbit, Search, Settings, SquarePen, Trash2 } from "lucide-react"
+import { api } from "@/api/client"
+import { subscribe } from "@/api/events"
+import type { ProjectedResponse, Status, Thread, User } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { Confirm } from "@/components/ui/confirm"
-import { cn } from "@/lib/utils"
+import { cn, reportError } from "@/lib/utils"
 import { ThemeButton } from "./Theme"
 
 interface Props {
@@ -11,15 +14,28 @@ interface Props {
   current?: string
   select: (id?: string) => void
   remove: (id: string) => Promise<void>
+  openSearch: () => void
   openSettings: () => void
   logout: () => void
 }
 
-export function Sidebar({ user, threads, current, select, remove, openSettings, logout }: Props) {
+function Activity({ status }: { status?: Status }) {
+  if (!status || status === "succeeded" || status === "canceled") return null
+  const labels = { running: "Running", pending: "Pending", waiting_for_user: "Waiting for you", failed: "Failed" }
+  return (
+    <span role="img" aria-label={labels[status]} title={labels[status]} className={cn("size-1.5 shrink-0 rounded-full",
+      status === "waiting_for_user" ? "bg-brand" : status === "failed" ? "bg-destructive" : "bg-primary motion-safe:animate-pulse")} />
+  )
+}
+
+export function Sidebar({ user, threads, current, select, remove, openSearch, openSettings, logout }: Props) {
   return (
     <aside className="flex h-full flex-col gap-3 bg-sidebar p-2.5">
       <div className="flex h-8 items-center gap-2 px-2 font-semibold tracking-tight">
         <Orbit className="size-5 text-brand" /> YumiBot
+        <Button variant="ghost" size="icon-sm" className="ml-auto text-muted-foreground" aria-label="Search chats"
+          aria-keyshortcuts="Meta+k Control+k" title={/Mac/i.test(navigator.platform) ? "Search chats (⌘K)" : "Search chats (Ctrl+K)"}
+          onClick={openSearch}><Search /></Button>
       </div>
       <Button variant="ghost" className="h-8 justify-start text-[13px] has-[>svg]:px-2" onClick={() => select()}>
         <SquarePen /> New chat
@@ -32,6 +48,7 @@ export function Sidebar({ user, threads, current, select, remove, openSettings, 
             thread.id === current && "bg-accent")}>
             <Button variant="ghost" aria-current={current === thread.id}
               className="h-8 min-w-0 flex-1 justify-start px-2 text-[13px] font-normal" onClick={() => select(thread.id)}>
+              <Activity status={thread.status} />
               <span className="truncate">{thread.title || "New chat"}</span>
             </Button>
             <Confirm title="Delete this chat?" description="The conversation will be permanently removed."
@@ -62,4 +79,100 @@ export function Sidebar({ user, threads, current, select, remove, openSettings, 
       </footer>
     </aside>
   )
+}
+
+type ThreadActivity = Pick<Thread, "revision" | "status">
+
+function mergeActivity(thread: Thread, latest?: ThreadActivity) {
+  if (!latest || (latest.revision ?? -1) <= (thread.revision ?? -1)) return thread
+  return { ...thread, revision: latest.revision, status: latest.status }
+}
+
+export function useThreadActivity() {
+  const [{ id: current, key }, setSelection] = useState<{ id?: string; key: number }>({ key: 0 })
+  const [threads, setThreads] = useState<Thread[]>()
+  const items = useRef<Thread[] | undefined>(undefined)
+  const pending = useRef(new Map<string, ThreadActivity>())
+  const version = useRef(0)
+  const loading = useRef(false)
+  const queued = useRef(false)
+
+  const publish = useCallback((list: Thread[]) => {
+    items.current = list
+    setThreads(list)
+  }, [])
+
+  const reconcileActivity = useCallback(async function refresh() {
+    // A new thread may have been created after the in-flight snapshot was taken.
+    if (loading.current) {
+      queued.current = true
+      return
+    }
+    queued.current = false
+    const request = ++version.current
+    loading.current = true
+    try {
+      const { threads } = await api.threads()
+      if (request !== version.current) return
+      if (!items.current) setSelection(prev => prev.key ? prev : { key: 0, id: threads?.[0]?.id })
+      const known = new Map(items.current?.map(item => [item.id, item]))
+      publish((threads ?? []).map(thread => {
+        const latest = pending.current.get(thread.id) ?? known.get(thread.id)
+        pending.current.delete(thread.id)
+        return mergeActivity(thread, latest)
+      }))
+    } catch (error) {
+      if (request !== version.current) return
+      if (!items.current) publish([])
+      reportError(error)
+    } finally {
+      if (request === version.current) {
+        loading.current = false
+        if (queued.current) void refresh()
+      }
+    }
+  }, [publish])
+
+  const reportActivity = useCallback((update: ProjectedResponse) => {
+    const { thread_id: id, thread_revision: revision, thread_status: status } = update
+    if (!id) return
+    const list = items.current ?? []
+    const index = list.findIndex(t => t.id === id)
+    const thread = list[index]
+    const queuedEntry = pending.current.get(id)
+    const latest = thread ?? queuedEntry
+    if (revision !== undefined && revision < (latest?.revision ?? -1)) return
+    const samePending = !thread && !!queuedEntry && queuedEntry.revision === revision && queuedEntry.status === status
+    const firstTurn = !!thread && (!thread.status || (!thread.revision && revision))
+    if (revision !== undefined && status) {
+      if (!thread) pending.current.set(id, { revision, status })
+      else if (thread.status !== status || thread.revision !== revision) {
+        publish(list.with(index, { ...thread, revision, status }))
+      }
+    }
+    if ((!thread && !samePending) || (!update.parent_turn_id && firstTurn && status)) void reconcileActivity()
+  }, [publish, reconcileActivity])
+
+  useEffect(() => {
+    void reconcileActivity()
+    const disconnect = subscribe(reportActivity, online => { if (online) void reconcileActivity() })
+    return () => {
+      version.current++
+      loading.current = false
+      disconnect()
+    }
+  }, [reportActivity, reconcileActivity])
+
+  function change(id: string, thread?: Thread) {
+    // A snapshot started before this local mutation can omit or resurrect the chat.
+    version.current++
+    loading.current = false
+    const list = items.current ?? []
+    const latest = pending.current.get(id) ?? list.find(t => t.id === id)
+    pending.current.delete(id)
+    const rest = list.filter(t => t.id !== id)
+    publish(thread ? [mergeActivity(thread, latest), ...rest] : rest)
+  }
+
+  return { threads, current, key, setSelection, change, reportActivity, reconcileActivity }
 }

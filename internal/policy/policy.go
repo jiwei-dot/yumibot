@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"path"
 	"regexp"
 	"slices"
@@ -82,15 +83,41 @@ func ValidateModelSelection(p contract.ProductPolicy, catalog []modelcatalog.Pro
 	return "auto", ErrModelNotAllowed
 }
 
+func projectFile(t *contract.Turn, f *contract.AttachmentRef) *contract.ProjectedFile {
+	if f == nil || f.ID == "" || f.UserID != t.UserID || f.ThreadID != t.ThreadID {
+		return nil
+	}
+	return &contract.ProjectedFile{ID: f.ID, Name: scrub(path.Base(strings.ReplaceAll(f.Name, "\\", "/"))), SizeBytes: f.SizeBytes}
+}
+
+func projectDeliverables(files []contract.DeliverableFile) []contract.ProjectedDeliverable {
+	var out []contract.ProjectedDeliverable
+	for _, f := range files {
+		if !fs.ValidPath(f.Path) || strings.HasPrefix(f.Path, ".") || strings.Contains(f.Path, "/.") || strings.ContainsAny(f.Path, "\\\x00") || scrub(f.Path) != f.Path {
+			continue
+		}
+		out = append(out, contract.ProjectedDeliverable{Path: f.Path, Name: path.Base(f.Path), Kind: f.Kind, SizeBytes: f.SizeBytes})
+	}
+	return out
+}
+
 func Project(p contract.ProductPolicy, in contract.ProjectionInput) contract.ProjectedResponse {
 	var out contract.ProjectedResponse
 	if t := in.Turn; t != nil {
-		if !p.ShowExecutionDetails && (t.ParentTurnID != "" || (t.RootTurnID != "" && t.RootTurnID != t.ID)) {
+		root := t.ParentTurnID == "" && (t.RootTurnID == "" || t.RootTurnID == t.ID)
+		if !p.ShowExecutionDetails && !root {
 			return out
 		}
 		out.TurnID, out.Status, out.CreatedAt = t.ID, t.Status, t.CreatedAt
-		if t.ParentTurnID == "" {
+		out.ThreadID = t.ThreadID
+		if root {
 			out.Prompt = in.Prompt
+			out.ReviewOfTurnID, out.ResumeOfTurnID = t.ReviewOfTurnID, t.ResumeOfTurnID
+			for i := range in.Attachments {
+				if f := projectFile(t, &in.Attachments[i]); f != nil {
+					out.Attachments = append(out.Attachments, *f)
+				}
+			}
 		} else {
 			out.Prompt = scrub(in.Prompt)
 		}
@@ -110,6 +137,17 @@ func Project(p contract.ProductPolicy, in contract.ProjectionInput) contract.Pro
 					continue // Internal session checkpoint.
 				}
 				e.Status = ev.Status
+				if root {
+					if ev.ThreadRevision > out.ThreadRevision {
+						out.ThreadStatus, out.ThreadRevision = ev.ThreadStatus, ev.ThreadRevision
+					}
+					if h := ev.Handoff; h != nil && ev.Status == contract.TurnWaitingForUser {
+						e.Handoff = &contract.ProjectedHandoff{Reason: scrub(h.Reason), Instruction: scrub(h.Instruction), OpenDesktop: h.OpenDesktop}
+					}
+					if ev.Status != contract.TurnRunning && ev.Status != contract.TurnPending {
+						e.Deliverables = projectDeliverables(ev.Deliverables)
+					}
+				}
 			case contract.EventProgress:
 				// Older histories may contain CLI output or synthetic activity.
 				if !p.ShowExecutionDetails || ev.Text == "Working…" {
@@ -130,11 +168,10 @@ func Project(p contract.ProductPolicy, in contract.ProjectionInput) contract.Pro
 			case contract.EventAnswer:
 				e.Text = scrub(ev.Text)
 			case contract.EventFile:
-				f := ev.File
-				if f == nil || f.ID == "" || f.UserID != t.UserID || f.ThreadID != t.ThreadID {
+				e.File = projectFile(t, ev.File)
+				if e.File == nil {
 					continue
 				}
-				e.File = &contract.ProjectedFile{ID: f.ID, Name: scrub(path.Base(strings.ReplaceAll(f.Name, "\\", "/"))), SizeBytes: f.SizeBytes}
 			case contract.EventError:
 				var cause error
 				switch ev.Text {

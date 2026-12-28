@@ -46,7 +46,7 @@ func (l *Ledger) IssueLease(r contract.LeaseRequest) (contract.Lease, error) {
 		return empty, ErrLease
 	}
 	for _, scope := range r.Scopes {
-		if scope != contract.ScopeGatewayProxy && scope != contract.ScopeDelegateTask {
+		if scope != contract.ScopeGatewayProxy && scope != contract.ScopeDelegateTask && scope != contract.ScopeHumanHandoff {
 			return empty, ErrLease
 		}
 	}

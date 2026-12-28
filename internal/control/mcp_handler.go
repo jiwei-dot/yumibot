@@ -5,7 +5,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/policy"
@@ -15,6 +18,8 @@ import (
 func (o *Orchestrator) MCPHandler() http.Handler {
 	return http.HandlerFunc(o.serveMCP)
 }
+
+const handoffInstructions = "Call request_human_handoff when the user must take an action on the cloud desktop or confirm a step. Then conclude this turn immediately."
 
 const instructions = "YumiBot supports managed cross-model subagents. Call orchestrator_capabilities to discover live connected providers, models, and reasoning efforts (such as Codex, Claude, Grok, Antigravity/Gemini, and DeepSeek). Use delegate_task to run delegated subagent work, and task_status / wait_task / cancel_task to track or cancel async subagents. Never probe local CLI binaries, login state, or credential files in the shell to determine provider availability. If MCP tools are deferred, search the YumiBot MCP namespace."
 
@@ -27,16 +32,13 @@ var tools = json.RawMessage(`[
    "title":{"type":"string"},"role":{"type":"string"},"mode":{"type":"string","enum":["wait","async"],"default":"wait"}}}},
  {"name":"task_status","description":"Check a delegated subagent without waiting. Returns child agent status, engine, model, effort and finished summary or error.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}},
  {"name":"wait_task","description":"Wait for all selected async subagents and return each child agent answer or error.","inputSchema":{"type":"object","required":["task_ids"],"properties":{"task_ids":{"type":"array","items":{"type":"string"},"minItems":1}}}},
- {"name":"cancel_task","description":"Cancel a delegated subagent and all its descendant child agents, including cross-model work.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}}
+ {"name":"cancel_task","description":"Cancel a delegated subagent and all its descendant child agents, including cross-model work.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}},
+ {"name":"request_human_handoff","description":"Ask the user to perform a desktop action or confirm a step. Conclude the turn immediately after acknowledgement.","inputSchema":{"type":"object","required":["reason","instruction"],"properties":{"reason":{"type":"string","minLength":1,"maxLength":160},"instruction":{"type":"string","minLength":1,"maxLength":800},"open_desktop":{"type":"boolean","default":true}}}}
 ]`)
 
 type object = map[string]any
 
 func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
-	if !o.cfg.Policy().AllowMultiAgent {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -48,11 +50,6 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	parent, err := o.authorize(ctx, token)
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
 	var req struct {
 		JSONRPC string
 		ID      json.RawMessage
@@ -81,21 +78,62 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 		fail(-32600, "Invalid request")
 		return
 	}
+	// Every run has proxy scope. Calls additionally require the exact tool
+	// scope at C1, and discovery uses only the authenticated claims.
+	scope := contract.ScopeGatewayProxy
+	if req.Method == "tools/call" {
+		scope = contract.ScopeDelegateTask
+		if req.Params.Name == "request_human_handoff" {
+			scope = contract.ScopeHumanHandoff
+		}
+	}
+	parent, claims, err := o.liveLease(ctx, token, scope)
+	delegate := o.cfg.Policy().AllowMultiAgent && slices.Contains(claims.Scopes, contract.ScopeDelegateTask)
+	handoff := err == nil && parent.parent == nil && slices.Contains(claims.Scopes, contract.ScopeHumanHandoff)
+	if err != nil || (!handoff && !delegate) || (scope == contract.ScopeHumanHandoff && !handoff) || (scope == contract.ScopeDelegateTask && !delegate) {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if req.ID == nil {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	switch req.Method {
 	case "initialize":
-		reply("result", object{"instructions": instructions, "protocolVersion": "2025-03-26", "capabilities": object{"tools": object{}}, "serverInfo": object{"name": "delegation", "version": "1"}})
+		var hints []string
+		if delegate {
+			hints = append(hints, instructions)
+		}
+		if handoff {
+			hints = append(hints, handoffInstructions)
+		}
+		reply("result", object{"instructions": strings.Join(hints, " "), "protocolVersion": "2025-03-26", "capabilities": object{"tools": object{}}, "serverInfo": object{"name": "delegation", "version": "1"}})
 	case "ping":
 		reply("result", object{})
 	case "tools/list":
-		reply("result", object{"tools": tools})
+		var all []json.RawMessage
+		if err := json.Unmarshal(tools, &all); err != nil {
+			fail(-32603, "Invalid tool definitions")
+			return
+		}
+		var visible []json.RawMessage
+		for _, raw := range all {
+			var tool struct{ Name string }
+			if json.Unmarshal(raw, &tool) != nil {
+				continue
+			}
+			if tool.Name == "request_human_handoff" && handoff || tool.Name != "request_human_handoff" && delegate {
+				visible = append(visible, raw)
+			}
+		}
+		reply("result", object{"tools": visible})
 	case "tools/call":
 		var result any
 		args := req.Params.Arguments
 		switch req.Params.Name {
+		case "request_human_handoff":
+			err = o.requestHandoff(parent, args)
+			result = object{"accepted": true, "message": "Handoff accepted. Conclude this turn immediately and wait for the user."}
 		case "orchestrator_capabilities":
 			result, err = o.capabilities(ctx, parent)
 		case "task_status":
@@ -149,4 +187,30 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 	default:
 		fail(-32601, "Method not found")
 	}
+}
+
+func (o *Orchestrator) requestHandoff(t *task, args json.RawMessage) error {
+	var in struct {
+		Reason      string          `json:"reason"`
+		Instruction string          `json:"instruction"`
+		OpenDesktop json.RawMessage `json:"open_desktop"`
+	}
+	if json.Unmarshal(args, &in) != nil || strings.TrimSpace(in.Reason) == "" || strings.TrimSpace(in.Instruction) == "" ||
+		utf8.RuneCountInString(in.Reason) > 160 || utf8.RuneCountInString(in.Instruction) > 800 {
+		return ErrInvalidRequest
+	}
+	open := true
+	if in.OpenDesktop != nil && (string(in.OpenDesktop) == "null" || json.Unmarshal(in.OpenDesktop, &open) != nil) {
+		return ErrInvalidRequest
+	}
+	t.tree.mu.Lock()
+	defer t.tree.mu.Unlock()
+	if t.parent != nil || t.stopping || t.ctx.Err() != nil || t.tree.handoff != nil || t.leaseToken == "" {
+		return ErrForbidden
+	}
+	redact := func(s string) string { return strings.ReplaceAll(strings.TrimSpace(s), t.leaseToken, "[redacted]") }
+	t.tree.handoff = &contract.HumanHandoffRequest{Reason: redact(in.Reason), Instruction: redact(in.Instruction), OpenDesktop: open}
+	// The stream consumer remains the sole terminal event writer.
+	t.grace = time.AfterFunc(2*time.Second, func() { o.stop(t, contract.TurnWaitingForUser) })
+	return nil
 }

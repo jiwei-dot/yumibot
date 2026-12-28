@@ -59,29 +59,32 @@ type UserQuota struct {
 type TurnStatus string
 
 const (
-	TurnPending   TurnStatus = "pending"
-	TurnRunning   TurnStatus = "running"
-	TurnSucceeded TurnStatus = "succeeded"
-	TurnFailed    TurnStatus = "failed"
-	TurnCanceled  TurnStatus = "canceled"
+	TurnPending        TurnStatus = "pending"
+	TurnRunning        TurnStatus = "running"
+	TurnWaitingForUser TurnStatus = "waiting_for_user"
+	TurnSucceeded      TurnStatus = "succeeded"
+	TurnFailed         TurnStatus = "failed"
+	TurnCanceled       TurnStatus = "canceled"
 )
 
 // Turn is the control plane's authoritative task. A root has RootTurnID == ID.
 type Turn struct {
-	ID            string     `json:"id"`
-	UserID        string     `json:"user_id"`
-	SandboxID     string     `json:"sandbox_id"`
-	ThreadID      string     `json:"thread_id"`
-	ParentTurnID  string     `json:"parent_turn_id,omitempty"`
-	RootTurnID    string     `json:"root_turn_id"`
-	Title         string     `json:"title,omitempty"`
-	Role          string     `json:"role,omitempty"`
-	Engine        EngineKind `json:"engine"`
-	Model         string     `json:"model"`
-	Effort        string     `json:"effort,omitempty"`
-	RequestedMode string     `json:"requested_mode"`
-	Status        TurnStatus `json:"status"`
-	CreatedAt     time.Time  `json:"created_at,omitzero"`
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	SandboxID      string     `json:"sandbox_id"`
+	ThreadID       string     `json:"thread_id"`
+	ParentTurnID   string     `json:"parent_turn_id,omitempty"`
+	RootTurnID     string     `json:"root_turn_id"`
+	ReviewOfTurnID string     `json:"review_of_turn_id,omitempty"`
+	ResumeOfTurnID string     `json:"resume_of_turn_id,omitempty"`
+	Title          string     `json:"title,omitempty"`
+	Role           string     `json:"role,omitempty"`
+	Engine         EngineKind `json:"engine"`
+	Model          string     `json:"model"`
+	Effort         string     `json:"effort,omitempty"`
+	RequestedMode  string     `json:"requested_mode"`
+	Status         TurnStatus `json:"status"`
+	CreatedAt      time.Time  `json:"created_at,omitzero"`
 }
 
 type TurnEventKind string
@@ -118,17 +121,36 @@ func BriefTarget(target string) string {
 	return target
 }
 
+// HumanHandoffRequest asks the user to take over the cloud desktop or confirm an action.
+type HumanHandoffRequest struct {
+	Reason      string `json:"reason"`
+	Instruction string `json:"instruction"`
+	OpenDesktop bool   `json:"open_desktop"`
+}
+
+// DeliverableFile summarizes a workspace file created or modified during a root turn.
+type DeliverableFile struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"size_bytes"`
+	Kind      string `json:"kind"` // image | video | audio | pdf | html | markdown | code | file
+}
+
 // TurnEvent is internal. Sequence orders replay within a turn.
 type TurnEvent struct {
-	TurnID           string         `json:"turn_id"`
-	Sequence         int64          `json:"sequence"`
-	Time             time.Time      `json:"time"`
-	Kind             TurnEventKind  `json:"kind"`
-	Status           TurnStatus     `json:"status,omitempty"`
-	Text             string         `json:"text,omitempty"`
-	ProviderThreadID string         `json:"provider_thread_id,omitempty"`
-	Work             *WorkDetail    `json:"work,omitempty"`
-	File             *AttachmentRef `json:"file,omitempty"`
+	TurnID           string               `json:"turn_id"`
+	Sequence         int64                `json:"sequence"`
+	Time             time.Time            `json:"time"`
+	Kind             TurnEventKind        `json:"kind"`
+	Status           TurnStatus           `json:"status,omitempty"`
+	Text             string               `json:"text,omitempty"`
+	ProviderThreadID string               `json:"provider_thread_id,omitempty"`
+	Work             *WorkDetail          `json:"work,omitempty"`
+	File             *AttachmentRef       `json:"file,omitempty"`
+	Handoff          *HumanHandoffRequest `json:"handoff,omitempty"`
+	Deliverables     []DeliverableFile    `json:"deliverables,omitempty"`
+	ThreadStatus     TurnStatus           `json:"thread_status,omitempty"`
+	ThreadRevision   int64                `json:"thread_revision,omitempty"`
 }
 
 // AttachmentRef is resolved by the control plane after checking ownership.

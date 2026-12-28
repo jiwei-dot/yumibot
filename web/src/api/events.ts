@@ -66,17 +66,24 @@ export function projectTurn(turn: Turn, details: boolean): Turn {
     .map(({ work: _, ...event }) => event)
   return {
     turn_id, status, events,
+    ...(turn.thread_id && { thread_id: turn.thread_id }),
+    ...(turn.thread_status && { thread_status: turn.thread_status }),
+    ...(turn.thread_revision !== undefined && { thread_revision: turn.thread_revision }),
     ...(turn.created_at && { created_at: turn.created_at }),
     ...(!turn.parent_turn_id && turn.prompt && { prompt: turn.prompt }),
+    ...(!turn.parent_turn_id && turn.review_of_turn_id && { review_of_turn_id: turn.review_of_turn_id }),
+    ...(!turn.parent_turn_id && turn.resume_of_turn_id && { resume_of_turn_id: turn.resume_of_turn_id }),
+    ...(!turn.parent_turn_id && turn.attachments?.length && { attachments: turn.attachments }),
     ...(error && { error }),
   }
 }
 
-// The socket is shared by all threads. Only attach a new turn to a known parent.
-export function applyUpdate(turns: Turn[], update: ProjectedResponse) {
+// The socket is shared by all threads. Attach matching root turns or children of known parents.
+export function applyUpdate(turns: Turn[], update: ProjectedResponse, threadId?: string) {
   const index = turns.findIndex(turn => turn.turn_id === update.turn_id)
   if (index >= 0) return turns.with(index, mergeTurn(turns[index], update))
   if (update.parent_turn_id && turns.some(turn => turn.turn_id === update.parent_turn_id)) return [...turns, update]
+  if (!update.parent_turn_id && threadId && update.thread_id === threadId) return [...turns, update]
   return turns
 }
 

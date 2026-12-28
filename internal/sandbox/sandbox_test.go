@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -137,6 +142,97 @@ func setup(t *testing.T, cfg Config) (*Manager, *fakeDocker) {
 		cfg.DataDir = t.TempDir()
 	}
 	return NewManager(cfg), f
+}
+
+func TestTigerVNCStartup(t *testing.T) {
+	read := func(name string) string {
+		t.Helper()
+		src, err := os.ReadFile(filepath.Join("..", "..", "docker", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.ReplaceAll(string(src), "\\\n", " ")
+	}
+	image, entry := read("Dockerfile.sandbox"), read("entrypoint.sh")
+	for _, pkg := range []string{"tigervnc-standalone-server", "tigervnc-tools", "x11-utils", "xfce4"} {
+		if !slices.Contains(strings.Fields(image), pkg) {
+			t.Errorf("missing package %s", pkg)
+		}
+	}
+	if !strings.Contains(image, "\nUSER ubuntu\n") || strings.Contains(image, "VNC_PASSWORD") {
+		t.Error("sandbox must run as ubuntu with a runtime-only VNC password")
+	}
+	for _, old := range []string{"xvfb", "x11vnc"} {
+		if strings.Contains(strings.ToLower(image+entry), old) {
+			t.Errorf("unexpected legacy server %s", old)
+		}
+	}
+
+	// Keep the password on stdin and out of all desktop process environments.
+	for _, step := range []string{
+		`: "${VNC_PASSWORD:?VNC_PASSWORD required}"`,
+		"export -n RUNNER_TOKEN VNC_PASSWORD", "umask 077", "XDG_RUNTIME_DIR=$(mktemp -d)",
+		`passwd_file="$XDG_RUNTIME_DIR/passwd"`,
+		`printf '%s\n' "$VNC_PASSWORD" | tigervncpasswd -f > "$passwd_file"`,
+		"unset VNC_PASSWORD", `chmod 0600 "$passwd_file"`,
+	} {
+		before, after, found := strings.Cut(entry, step+"\n")
+		if !found {
+			t.Fatalf("missing or misplaced startup step %q", step)
+		}
+		if strings.Contains(before, "VNC_PASSWORD") {
+			t.Fatalf("unexpected password reference before %q", step)
+		}
+		entry = after
+	}
+	if strings.Contains(entry, "VNC_PASSWORD") {
+		t.Fatal("VNC password referenced after setup")
+	}
+	server, _, found := strings.Cut(strings.TrimSpace(entry), "\n")
+	if !found || !strings.HasPrefix(server, `Xtigervnc "$DISPLAY" `) || !strings.HasSuffix(server, " &") {
+		t.Fatal("expected Xtigervnc to start in the background")
+	}
+	for _, flag := range []string{
+		"-geometry 1600x900", "-depth 24", "-nolisten tcp", "-noreset", "-rfbport 5900",
+		"-localhost=0", "-SecurityTypes VncAuth", `-PasswordFile "$passwd_file"`,
+		"-AlwaysShared=1", "-AcceptSetDesktopSize=1",
+	} {
+		if !strings.Contains(server, " "+flag+" ") {
+			t.Errorf("missing Xtigervnc option %q", flag)
+		}
+	}
+}
+
+func TestTigerVNCResize(t *testing.T) {
+	// TigerVNC offers only VncAuth. The browser must see only the local
+	// no-auth handshake, with ClientInit as the first byte sent upstream.
+	desktop, host := authenticateDesktop(t, "\x01\x02")
+	browser := connectBrowser(t, host)
+	if err := expect(desktop, "\x01"); err != nil {
+		t.Fatal("missing ClientInit")
+	}
+	pass := func(from, to net.Conn, name, data string) {
+		t.Helper()
+		if _, err := io.WriteString(from, data); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := expect(to, data); err != nil {
+			t.Fatalf("%s did not pass through unchanged", name)
+		}
+	}
+	const (
+		initial     = "\x06\x40\x03\x84" // 1600x900
+		resized     = "\x07\x80\x04\x38" // 1920x1080
+		extended    = "\xff\xff\xfe\xcc" // ExtendedDesktopSize (-308)
+		zero        = "\x00\x00\x00\x00"
+		pixelFormat = "\x20\x18\x00\x01\x00\xff\x00\xff\x00\xff\x10\x08" + zero
+		screen      = "\x00\x00\x00\x01" + zero + resized + zero // ID, origin, size, flags
+	)
+	pass(desktop, browser, "ServerInit", initial+pixelFormat+"\x00\x00\x00\x03VNC")
+	pass(browser, desktop, "SetEncodings", "\x02\x00\x00\x01"+extended)
+	pass(browser, desktop, "SetDesktopSize", "\xfb\x00"+resized+"\x01\x00"+screen)
+	// One rectangle, reason 1 (client request), result 0 (success).
+	pass(desktop, browser, "ExtendedDesktopSize", "\x00\x00\x00\x01\x00\x01\x00\x00"+resized+extended+"\x01\x00\x00\x00"+screen)
 }
 
 func TestRuntimeIsolation(t *testing.T) {
@@ -492,5 +588,65 @@ func TestRuntimeUpdates(t *testing.T) {
 		if large != (values(run, "--cpus")[0] == "0.75") || large != (len(values(run, "-v")) == 3) {
 			t.Fatal("torn runtime snapshot")
 		}
+	}
+}
+
+func TestChromeWrapperDetachesInteractiveDesktop(t *testing.T) {
+	wrapper, err := filepath.Abs(filepath.Join("..", "..", "docker", "chrome-wrapper.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "chrome.pid")
+	fakeChrome := filepath.Join(dir, "fake-chrome")
+	script := "#!/bin/sh\necho \"$$\" > " + pidFile + "\necho \"$*\"\nsleep 30\n"
+	if err := os.WriteFile(fakeChrome, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Interactive launch must detach into its own session so killing the turn's
+	// process group does not kill the desktop Chrome window.
+	cmd := exec.Command("sh", wrapper, "https://www.baidu.com")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(), "YUMIBOT_CHROME_BIN="+fakeChrome)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := cmd.Process.Pid
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("interactive wrapper exited with error: %v", err)
+	}
+	var chromePID int
+	for range 40 {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && n > 0 {
+				chromePID = n
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if chromePID == 0 {
+		t.Fatal("detached fake chrome did not record pid")
+	}
+	t.Cleanup(func() { _ = syscall.Kill(chromePID, syscall.SIGKILL) })
+
+	// Simulate turn-runner's end-of-turn process-group SIGKILL.
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	time.Sleep(50 * time.Millisecond)
+	if err := syscall.Kill(chromePID, 0); err != nil {
+		t.Fatalf("interactive chrome died after turn pgid SIGKILL: %v", err)
+	}
+
+	// Headless / CLI invocations must remain attached and return stdout cleanly.
+	headlessChrome := filepath.Join(dir, "fake-headless")
+	if err := os.WriteFile(headlessChrome, []byte("#!/bin/sh\necho \"attached:$*\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	hcmd := exec.Command("sh", wrapper, "--headless", "--dump-dom", "https://example.com")
+	hcmd.Env = append(os.Environ(), "YUMIBOT_CHROME_BIN="+headlessChrome)
+	out, err := hcmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "attached:") || !strings.Contains(string(out), "--headless") {
+		t.Fatalf("headless chrome did not stay attached: err=%v out=%q", err, out)
 	}
 }

@@ -12,24 +12,34 @@ import (
 	"github.com/jiwei-dot/yumibot/internal/policy"
 )
 
-// authorize checks the current switch and binds C1 claims back to a live run.
-// A ticket for a completed task cannot be used while revocation is in flight.
-func (o *Orchestrator) authorize(ctx context.Context, token string) (*task, error) {
-	if token == "" || !o.cfg.Policy().AllowMultiAgent {
-		return nil, ErrForbidden
-	}
-	c, err := o.cfg.Gateway.VerifyLease(ctx, token, contract.ScopeDelegateTask)
-	if err != nil || !slices.Contains(c.Scopes, contract.ScopeDelegateTask) {
-		return nil, ErrForbidden
+// Bind the verified C1 identity to a live run even while revocation is in flight.
+func (o *Orchestrator) liveLease(ctx context.Context, token string, scope contract.LeaseScope) (*task, contract.LeaseClaims, error) {
+	c, err := o.cfg.Gateway.VerifyLease(ctx, token, scope)
+	if err != nil || !slices.Contains(c.Scopes, scope) {
+		return nil, c, ErrForbidden
 	}
 	v, ok := o.tasks.Load(c.TurnID)
 	if !ok {
-		return nil, ErrForbidden
+		return nil, c, ErrForbidden
 	}
 	t := v.(*task)
 	turn := t.turn
-	if t.ctx.Err() != nil || turn.Status != contract.TurnRunning || c.UserID != turn.UserID || c.ThreadID != turn.ThreadID ||
-		c.SandboxID != turn.SandboxID || c.ParentTurnID != turn.ParentTurnID || c.RootTurnID != turn.RootTurnID || !o.cfg.Policy().AllowMultiAgent {
+	t.tree.mu.Lock()
+	defer t.tree.mu.Unlock()
+	if t.stopping || t.tree.handoff != nil || t.ctx.Err() != nil || turn.Status != contract.TurnRunning ||
+		c.UserID != turn.UserID || c.ThreadID != turn.ThreadID || c.SandboxID != turn.SandboxID ||
+		c.ParentTurnID != turn.ParentTurnID || c.RootTurnID != turn.RootTurnID {
+		return nil, c, ErrForbidden
+	}
+	return t, c, nil
+}
+
+func (o *Orchestrator) authorize(ctx context.Context, token string) (*task, error) {
+	if token == "" {
+		return nil, ErrForbidden
+	}
+	t, _, err := o.liveLease(ctx, token, contract.ScopeDelegateTask)
+	if err != nil || !o.cfg.Policy().AllowMultiAgent {
 		return nil, ErrForbidden
 	}
 	return t, nil

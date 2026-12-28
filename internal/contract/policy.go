@@ -65,36 +65,58 @@ type PolicyProjector interface {
 }
 
 type ProjectionInput struct {
-	Turn   *Turn
-	Prompt string // Stored display prompt only, without engine input or handoff.
-	Events []TurnEvent
-	Err    error
+	Turn        *Turn
+	Prompt      string // Stored display prompt only, without engine input or handoff.
+	Attachments []AttachmentRef
+	Events      []TurnEvent
+	Err         error
 }
 
 type ProjectedResponse struct {
-	TurnID       string           `json:"turn_id,omitempty"`
-	ParentTurnID string           `json:"parent_turn_id,omitempty"`
-	CreatedAt    time.Time        `json:"created_at,omitempty,omitzero"`
-	Status       TurnStatus       `json:"status,omitempty"`
-	Prompt       string           `json:"prompt,omitempty"`
-	Title        string           `json:"title,omitempty"`
-	Role         string           `json:"role,omitempty"`
-	Engine       EngineKind       `json:"engine,omitempty"`
-	Model        string           `json:"model,omitempty"`
-	Effort       string           `json:"effort,omitempty"`
-	Events       []ProjectedEvent `json:"events,omitempty"`
-	Error        *ProjectedError  `json:"error,omitempty"`
+	TurnID         string           `json:"turn_id,omitempty"`
+	ThreadID       string           `json:"thread_id,omitempty"`
+	ThreadStatus   TurnStatus       `json:"thread_status,omitempty"`
+	ThreadRevision int64            `json:"thread_revision,omitempty"`
+	ParentTurnID   string           `json:"parent_turn_id,omitempty"`
+	ReviewOfTurnID string           `json:"review_of_turn_id,omitempty"`
+	ResumeOfTurnID string           `json:"resume_of_turn_id,omitempty"`
+	CreatedAt      time.Time        `json:"created_at,omitempty,omitzero"`
+	Status         TurnStatus       `json:"status,omitempty"`
+	Prompt         string           `json:"prompt,omitempty"`
+	Attachments    []ProjectedFile  `json:"attachments,omitempty"`
+	Title          string           `json:"title,omitempty"`
+	Role           string           `json:"role,omitempty"`
+	Engine         EngineKind       `json:"engine,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Effort         string           `json:"effort,omitempty"`
+	Events         []ProjectedEvent `json:"events,omitempty"`
+	Error          *ProjectedError  `json:"error,omitempty"`
 }
 
 type ProjectedEvent struct {
-	TurnID   string         `json:"turn_id"`
-	Sequence int64          `json:"sequence"`
-	Time     time.Time      `json:"time,omitempty,omitzero"`
-	Kind     TurnEventKind  `json:"kind"`
-	Status   TurnStatus     `json:"status,omitempty"`
-	Text     string         `json:"text,omitempty"`
-	Work     *ProjectedWork `json:"work,omitempty"`
-	File     *ProjectedFile `json:"file,omitempty"`
+	TurnID       string                 `json:"turn_id"`
+	Sequence     int64                  `json:"sequence"`
+	Time         time.Time              `json:"time,omitempty,omitzero"`
+	Kind         TurnEventKind          `json:"kind"`
+	Status       TurnStatus             `json:"status,omitempty"`
+	Text         string                 `json:"text,omitempty"`
+	Work         *ProjectedWork         `json:"work,omitempty"`
+	File         *ProjectedFile         `json:"file,omitempty"`
+	Handoff      *ProjectedHandoff      `json:"handoff,omitempty"`
+	Deliverables []ProjectedDeliverable `json:"deliverables,omitempty"`
+}
+
+type ProjectedHandoff struct {
+	Reason      string `json:"reason"`
+	Instruction string `json:"instruction"`
+	OpenDesktop bool   `json:"open_desktop"`
+}
+
+type ProjectedDeliverable struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"size_bytes"`
+	Kind      string `json:"kind"`
 }
 
 // ProjectedWork is an explicit C5 allowlist, independent of engine metadata.

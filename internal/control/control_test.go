@@ -12,6 +12,7 @@ import (
 func TestCodexTracePersistenceAndProjection(t *testing.T) {
 	f := setup(false)
 	f.o.cfg.GatewayURL = "http://gateway:9000"
+	f.o.cfg.DelegateURL = "http://control/internal/mcp"
 	f.o.cfg.Policy = func() contract.ProductPolicy { return contract.ProductPolicy{ShowExecutionDetails: true} }
 	f.o.cfg.Resolve = func(contract.EngineKind, string) (contract.EngineRunner, string, error) {
 		return engine.Codex{}, "model", nil

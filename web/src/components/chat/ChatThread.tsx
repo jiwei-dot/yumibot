@@ -1,11 +1,15 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { ArrowDown, LoaderCircle, Orbit } from "lucide-react"
 import { groupTurns } from "@/api/events"
-import type { Bootstrap, Thread } from "@/api/types"
+import type { Attachment, Bootstrap, Thread, TurnInput } from "@/api/types"
+import { useWorkspaceBridge } from "@/components/layout/WorkspaceBridge"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { AssistantTurn } from "./AssistantTurn"
 import { Composer } from "./Composer"
+import { CopilotPill } from "./CopilotPill"
+import { useComposerDraft } from "./useComposerDraft"
 import { SubagentInspector } from "./SubagentInspector"
 import { useConversation } from "./useConversation"
 
@@ -18,9 +22,21 @@ interface Props {
 }
 
 export function ChatThread({ config, id, onCreated, openProviders, openUsage }: Props) {
+  const bridge = useWorkspaceBridge()
   const details = config.policy.show_execution_details
   const chat = useConversation(id, onCreated, details)
   const { roots, byId, childrenByParentId } = useMemo(() => groupTurns(chat.turns), [chat.turns])
+  const resumed = useMemo(() => {
+    const seen = new Set<string>()
+    const continued = new Set<string>()
+    for (const turn of roots) {
+      if (turn.resume_of_turn_id && seen.has(turn.resume_of_turn_id) && !turn.turn_id.startsWith("pending-")) {
+        continued.add(turn.resume_of_turn_id)
+      }
+      seen.add(turn.turn_id)
+    }
+    return continued
+  }, [roots])
   const [selectedStack, setSelectedStack] = useState<string[]>([])
   const selected = byId.get(selectedStack[selectedStack.length - 1])
   const inspectingParent = byId.get(selectedStack[0])?.parent_turn_id
@@ -38,6 +54,16 @@ export function ChatThread({ config, id, onCreated, openProviders, openUsage }: 
     const el = viewport.current
     if (el) el.scrollTop = el.scrollHeight
   }
+
+  const onSend = useCallback(async (input: TurnInput, attachments?: Attachment[]) => {
+    sticky.current = true
+    await chat.send(input, attachments)
+    scrollDown()
+  }, [chat.send])
+  const draft = useComposerDraft({
+    config, running: !!chat.running, onUpload: chat.upload, onSend, onStop: chat.stop,
+  })
+  useLayoutEffect(() => bridge.registerSnip(file => draft.attachFiles([file])), [bridge.registerSnip, draft.attachFiles])
 
   function trackPosition() {
     const el = viewport.current
@@ -67,6 +93,8 @@ export function ChatThread({ config, id, onCreated, openProviders, openUsage }: 
         {chat.failed && <Button className="mx-auto" variant="outline" onClick={chat.refresh}>Reload chat</Button>}
         {roots.map(turn => (
           <AssistantTurn threadId={id} key={turn.turn_id} turn={turn} details={details}
+            resumed={resumed.has(turn.turn_id)} providers={draft.selection.providers}
+            disabled={draft.running || draft.busy} onSend={draft.sendAction}
             subagents={childrenByParentId.get(turn.turn_id)} onSelectSubagent={selectSubagent}
             inspecting={inspectingParent === turn.turn_id} />
         ))}
@@ -83,14 +111,13 @@ export function ChatThread({ config, id, onCreated, openProviders, openUsage }: 
             <ArrowDown />
           </Button>}
           {chat.offline && <p role="status" className="mb-2 text-center text-xs text-muted-foreground">Reconnecting…</p>}
-          {!chat.loading && <Composer config={config} openUsage={openUsage} openProviders={openProviders} running={!!chat.running} onUpload={chat.upload}
-            onStop={chat.stop} onSend={async input => {
-              sticky.current = true
-              await chat.send(input)
-              scrollDown()
-            }} />}
+          {!chat.loading && <Composer config={config} openUsage={openUsage} openProviders={openProviders} draft={draft} />}
         </div>
       </div>
+      {bridge.copilotHost && !chat.loading && createPortal(
+        <CopilotPill draft={draft} roots={roots} threadId={id} details={details} resumed={resumed} />,
+        bridge.copilotHost,
+      )}
       {details && selected?.parent_turn_id && (
         <SubagentInspector threadId={id} turn={selected} subagents={childrenByParentId.get(selected.turn_id)}
           triggerId={selectedStack[0]} onSelectSubagent={selectSubagent} onClose={() => setSelectedStack([])}

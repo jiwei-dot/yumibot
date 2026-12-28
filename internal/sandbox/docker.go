@@ -186,7 +186,7 @@ func (m *Manager) start(ctx context.Context, d *desktop) error {
 		return err
 	}
 	client := control.NewRunnerClient("http://"+addr, token)
-	// Docker returns before Xvfb and the runner have bound their sockets.
+	// Docker returns before Xtigervnc and the runner have bound their sockets.
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	for client.Health(ctx) != nil {

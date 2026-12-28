@@ -10,15 +10,16 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/fsroot"
 	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 	"github.com/jiwei-dot/yumibot/internal/policy"
 )
 
 // TurnStore persists the original prompt (without handoff) and ordered events.
-// AppendEvent must atomically apply status changes to the turn row.
+// CommitEvent atomically updates the turn and returns committed thread metadata.
 type TurnStore interface {
-	CreateTurn(context.Context, contract.Turn, string) error
-	AppendEvent(context.Context, contract.TurnEvent) error
+	CreateTurn(context.Context, contract.Turn, string, ...string) error
+	CommitEvent(context.Context, *contract.TurnEvent) error
 }
 
 type Config struct {
@@ -42,6 +43,9 @@ type Config struct {
 	Acquire func(ctx context.Context, userID, sandboxID string) (contract.TurnRunnerClient, func(), error)
 	// Resolve maps an allowed model or "auto" and optional child hint to a configured engine and model.
 	Resolve func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error)
+	// ResolveReview selects a healthy alternate engine without enabling manual selection.
+	ResolveReview func(context.Context, contract.EngineKind, string) (contract.EngineRunner, string, error)
+	Workspace     func(userID string) (*fsroot.Root, error)
 	// History loads the target engine's checkpoint before inserting the new prompt.
 	History func(context.Context, contract.Turn) (Handoff, error)
 	// Emit receives only C5 projections. It must be safe for concurrent turns.
@@ -50,15 +54,17 @@ type Config struct {
 
 // A slot covers provisioning and lease issuance before the runner is live.
 type rootSlot struct {
+	threadID  string
 	interrupt context.CancelFunc
 	released  chan struct{}
 }
 
 type Orchestrator struct {
-	cfg     Config
-	rootsMu sync.Mutex
-	roots   map[string]map[string]rootSlot // user -> root
-	tasks   sync.Map                       // turn ID -> *task, including completed children until root exit
+	cfg       Config
+	rootsMu   sync.Mutex
+	snapshots map[*task]bool                 // true if another root overlapped in this sandbox
+	roots     map[string]map[string]rootSlot // user -> root
+	tasks     sync.Map                       // turn ID -> *task, including completed children until root exit
 }
 
 func NewOrchestrator(cfg Config) *Orchestrator {
@@ -74,19 +80,24 @@ func NewOrchestrator(cfg Config) *Orchestrator {
 	if cfg.MaxTreeChildren <= 0 {
 		cfg.MaxTreeChildren = 16
 	}
-	return &Orchestrator{cfg: cfg, roots: make(map[string]map[string]rootSlot)}
+	return &Orchestrator{cfg: cfg, snapshots: make(map[*task]bool), roots: make(map[string]map[string]rootSlot)}
 }
 
 // RootRequest identity is supplied by the authenticated control plane.
 type RootRequest struct {
-	UserID, SandboxID, ThreadID string
-	Prompt, Model               string
-	EnginePrompt                string // Optional input with resolved attachments, never persisted.
-	Effort                      string `json:"effort,omitempty"`
+	UserID, SandboxID, ThreadID    string
+	Prompt, Model                  string
+	AttachmentIDs                  []string
+	ReviewOfTurnID, ResumeOfTurnID string
+	ReviewSourceEngine             contract.EngineKind
+	EnginePrompt                   string // Optional input with resolved attachments, never persisted.
+	Effort                         string `json:"effort,omitempty"`
 }
 
 type turnPrompt struct {
 	display, engine string
+	attachments     []string
+	reviewSource    contract.EngineKind
 }
 
 var (
@@ -108,7 +119,7 @@ func (o *Orchestrator) ActiveRootCount(userID string) int {
 	return len(o.roots[userID])
 }
 
-func (o *Orchestrator) reserveRoot(userID, id string, limit *int, cancel context.CancelFunc) (func(), error) {
+func (o *Orchestrator) reserveRoot(userID, threadID, id string, limit *int, cancel context.CancelFunc) (func(), error) {
 	o.rootsMu.Lock()
 	defer o.rootsMu.Unlock()
 	roots := o.roots[userID]
@@ -119,7 +130,7 @@ func (o *Orchestrator) reserveRoot(userID, id string, limit *int, cancel context
 		roots = make(map[string]rootSlot)
 		o.roots[userID] = roots
 	}
-	slot := rootSlot{interrupt: cancel, released: make(chan struct{})}
+	slot := rootSlot{threadID: threadID, interrupt: cancel, released: make(chan struct{})}
 	roots[id] = slot
 	return func() {
 		o.rootsMu.Lock()
@@ -150,9 +161,10 @@ func (o *Orchestrator) quota(ctx context.Context, userID string, lease bool) (co
 // Admission holds gate for the entire launch. The separate mutex protects
 // reservations across siblings without serializing remote service calls.
 type taskTree struct {
-	gate  sync.RWMutex
-	mu    sync.Mutex
-	total int
+	gate    sync.RWMutex
+	mu      sync.Mutex
+	total   int
+	handoff *contract.HumanHandoffRequest // guarded by mu, only the root may set it
 }
 
 func (t *task) hasCapacity(cfg Config) bool {
@@ -162,7 +174,7 @@ func (t *task) hasCapacity(cfg Config) bool {
 }
 
 func (t *task) canReserve(cfg Config) bool {
-	return t.depth < cfg.MaxDepth && t.active < cfg.MaxConcurrentChildren && t.tree.total < cfg.MaxTreeChildren
+	return t.tree.handoff == nil && t.depth < cfg.MaxDepth && t.active < cfg.MaxConcurrentChildren && t.tree.total < cfg.MaxTreeChildren
 }
 
 func (t *task) reserve(cfg Config) bool {
@@ -189,6 +201,10 @@ type task struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	stopOnce    sync.Once
+	stopping    bool // guarded by tree.mu
+	grace       *time.Timer
+	workspace   *fsroot.Root
+	baseline    fsroot.Snapshot
 	done        chan struct{}
 	result      contract.DelegateResult // published by closing done
 	err         error
@@ -226,7 +242,7 @@ func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (cont
 	id := uuid.NewString()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	free, err := o.reserveRoot(req.UserID, id, q.MaxActiveRoots, cancel)
+	free, err := o.reserveRoot(req.UserID, req.ThreadID, id, q.MaxActiveRoots, cancel)
 	if err != nil {
 		return contract.Turn{}, err
 	}
@@ -247,6 +263,7 @@ func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (cont
 		turn: contract.Turn{
 			ID: id, RootTurnID: id, UserID: req.UserID, SandboxID: req.SandboxID,
 			ThreadID: req.ThreadID, RequestedMode: mode, Effort: req.Effort,
+			ReviewOfTurnID: req.ReviewOfTurnID, ResumeOfTurnID: req.ResumeOfTurnID,
 		},
 		runner: runner, tree: &taskTree{},
 		release: func() {
@@ -257,7 +274,8 @@ func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (cont
 	if req.EnginePrompt == "" {
 		req.EnginePrompt = req.Prompt
 	}
-	if err := o.start(ctx, t, turnPrompt{display: req.Prompt, engine: req.EnginePrompt}); err != nil {
+	prompt := turnPrompt{display: req.Prompt, engine: req.EnginePrompt, attachments: req.AttachmentIDs, reviewSource: req.ReviewSourceEngine}
+	if err := o.start(ctx, t, prompt); err != nil {
 		return contract.Turn{}, err
 	}
 	return t.turn, nil
@@ -320,7 +338,20 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	} else if _, err := o.validateSelection(ctx, p, t.turn.RequestedMode, t.turn.Effort); err != nil {
 		return nil, err
 	}
-	engine, model, err := o.cfg.Resolve("", t.turn.RequestedMode)
+	var engine contract.EngineRunner
+	var model string
+	var err error
+	if t.turn.ReviewOfTurnID != "" {
+		if o.cfg.ResolveReview == nil || prompt.reviewSource == "" {
+			return nil, ErrInvalidRequest
+		}
+		engine, model, err = o.cfg.ResolveReview(ctx, prompt.reviewSource, t.turn.RequestedMode)
+		if err == nil && engine.Kind() == prompt.reviewSource {
+			return nil, ErrInvalidRequest
+		}
+	} else {
+		engine, model, err = o.cfg.Resolve("", t.turn.RequestedMode)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +359,9 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	t.turn.CreatedAt = time.Now().UTC()
 	turn := t.turn
 	var history Handoff
-	if t.parent == nil && o.cfg.History != nil {
+	// A review gets only its bounded source data, never the full thread
+	// replay or a previous provider session.
+	if t.parent == nil && turn.ReviewOfTurnID == "" && o.cfg.History != nil {
 		history, err = o.cfg.History(ctx, turn)
 		if err != nil {
 			return nil, err
@@ -345,7 +378,7 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 			return nil, err
 		}
 	}
-	if err = o.cfg.Store.CreateTurn(ctx, turn, prompt.display); err != nil {
+	if err = o.cfg.Store.CreateTurn(ctx, turn, prompt.display, prompt.attachments...); err != nil {
 		return nil, err
 	}
 	t.ctx, t.cancel = context.WithCancel(base)
@@ -355,6 +388,10 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	}
 	scopes := []contract.LeaseScope{contract.ScopeGatewayProxy}
 	var delegateURL string
+	if t.parent == nil {
+		scopes = append(scopes, contract.ScopeHumanHandoff)
+		delegateURL = o.cfg.DelegateURL
+	}
 	if p.AllowMultiAgent {
 		scopes = append(scopes, contract.ScopeDelegateTask)
 		delegateURL = o.cfg.DelegateURL
@@ -391,6 +428,9 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	defer cancelStart()
 	stop := context.AfterFunc(t.ctx, cancelStart)
 	defer stop()
+	if t.parent == nil && o.cfg.Workspace != nil {
+		o.beginSnapshot(startCtx, t)
+	}
 	o.tasks.Store(turn.ID, t)
 	if err := startCtx.Err(); err != nil {
 		return nil, err
@@ -410,7 +450,7 @@ func (o *Orchestrator) record(ctx context.Context, t *task, ev contract.TurnEven
 	if ev.Time.IsZero() {
 		ev.Time = time.Now().UTC()
 	}
-	if err := o.cfg.Store.AppendEvent(ctx, ev); err != nil {
+	if err := o.cfg.Store.CommitEvent(ctx, &ev); err != nil {
 		return err
 	}
 	t.sequence = ev.Sequence
@@ -477,6 +517,8 @@ func (o *Orchestrator) consume(t *task, engine contract.EngineRunner) {
 				err = errors.New("engine failure")
 				break
 			}
+			// Only control may attach trusted terminal and thread metadata.
+			ev.Handoff, ev.Deliverables, ev.ThreadStatus, ev.ThreadRevision = nil, nil, "", 0
 			ev = scrubEngineEvent(ev, t.leaseToken)
 			if err = o.record(t.ctx, t, ev); err != nil {
 				break
@@ -512,8 +554,16 @@ func (o *Orchestrator) cancel(t *task) error {
 // Descendant contexts and both remote tree operations cover the same subtree.
 func (o *Orchestrator) stop(t *task, status contract.TurnStatus) {
 	t.stopOnce.Do(func() {
+		t.tree.mu.Lock()
+		t.stopping = true
+		if t.grace != nil {
+			t.grace.Stop()
+		}
+		waiting := t.parent == nil && t.tree.handoff != nil
+		hadChildren := t.active > 0
+		t.tree.mu.Unlock()
 		// Interrupt pending launches before waiting for their admission locks.
-		if status == contract.TurnCanceled {
+		if status == contract.TurnCanceled || waiting {
 			t.cancel()
 		}
 		t.tree.gate.Lock()
@@ -521,7 +571,10 @@ func (o *Orchestrator) stop(t *task, status contract.TurnStatus) {
 		if inherited {
 			status = contract.TurnCanceled
 		}
-		kill := status != contract.TurnSucceeded
+		kill := status != contract.TurnSucceeded || waiting && hadChildren
+		if waiting {
+			status = contract.TurnWaitingForUser
+		}
 		// Inspect live children before canceling their streams. Otherwise a
 		// fast stream exit could hide a still-running remote process.
 		t.children.Range(func(_, v any) bool {
@@ -573,12 +626,16 @@ func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string
 	o.stop(t, status)
 	// Stop admitting children before clearing the token used to scrub them.
 	t.tree.mu.Lock()
+	token := t.leaseToken
 	t.leaseToken = ""
 	t.tree.mu.Unlock()
 	t.children.Range(func(_, v any) bool { <-v.(*task).done; return true })
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if t.result.Status != contract.TurnCanceled {
+	terminal := contract.TurnEvent{Kind: contract.EventStatus}
+	if t.result.Status == contract.TurnWaitingForUser {
+		terminal.Handoff = t.tree.handoff
+	} else if t.result.Status != contract.TurnCanceled {
 		t.err = errors.Join(t.err, cause)
 		if t.err != nil {
 			t.result.Status = contract.TurnFailed
@@ -593,7 +650,11 @@ func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string
 			t.result.Answer = answer
 		}
 	}
-	t.err = errors.Join(t.err, o.record(ctx, t, contract.TurnEvent{Kind: contract.EventStatus, Status: t.result.Status}))
+	terminal.Status = t.result.Status
+	if t.parent == nil && o.cfg.Workspace != nil {
+		terminal.Deliverables = o.finishSnapshot(ctx, t, token)
+	}
+	t.err = errors.Join(t.err, o.record(ctx, t, terminal))
 	if t.parent == nil {
 		o.forget(t)
 		t.release()
@@ -614,17 +675,24 @@ func (o *Orchestrator) forget(t *task) {
 // Shutdown cancels active trees in parallel after admission has stopped. Wait
 // for terminal events and lease revocation before the caller closes the store.
 func (o *Orchestrator) Shutdown(ctx context.Context) error {
-	return o.cancelRoots(ctx, "")
+	return o.cancelRoots(ctx, "", "")
 }
 
 func (o *Orchestrator) CancelUserTurns(ctx context.Context, userID string) error {
 	if userID == "" {
 		return ErrInvalidRequest
 	}
-	return o.cancelRoots(ctx, userID)
+	return o.cancelRoots(ctx, userID, "")
 }
 
-func (o *Orchestrator) cancelRoots(ctx context.Context, userID string) error {
+func (o *Orchestrator) CancelThreadTurns(ctx context.Context, userID, threadID string) error {
+	if userID == "" || threadID == "" {
+		return ErrInvalidRequest
+	}
+	return o.cancelRoots(ctx, userID, threadID)
+}
+
+func (o *Orchestrator) cancelRoots(ctx context.Context, userID, threadID string) error {
 	var roots []*task
 	var pending []<-chan struct{}
 	o.rootsMu.Lock()
@@ -633,6 +701,9 @@ func (o *Orchestrator) cancelRoots(ctx context.Context, userID string) error {
 			continue
 		}
 		for id, slot := range slots {
+			if threadID != "" && slot.threadID != threadID {
+				continue
+			}
 			// Interrupt any in-flight launch first. launch checks its context
 			// after publishing to tasks, so this cannot miss a new runner.
 			slot.interrupt()
@@ -665,4 +736,46 @@ func (o *Orchestrator) cancelRoots(ctx context.Context, userID string) error {
 		}
 	}
 	return err
+}
+
+// Track the whole interval, including both walks. Even if a shorter run
+// finishes first, neither root can claim files from the shared workspace.
+func (o *Orchestrator) beginSnapshot(ctx context.Context, t *task) {
+	o.rootsMu.Lock()
+	o.snapshots[t] = false
+	for other := range o.snapshots {
+		if other != t && other.turn.SandboxID == t.turn.SandboxID {
+			o.snapshots[t], o.snapshots[other] = true, true
+		}
+	}
+	o.rootsMu.Unlock()
+	workspace, err := o.cfg.Workspace(t.turn.UserID)
+	if err == nil {
+		t.workspace = workspace
+		t.baseline, _ = workspace.Snapshot(ctx)
+	}
+}
+
+func (o *Orchestrator) finishSnapshot(ctx context.Context, t *task, token string) []contract.DeliverableFile {
+	var after fsroot.Snapshot
+	if t.workspace != nil {
+		if t.baseline != nil {
+			after, _ = t.workspace.Snapshot(ctx)
+		}
+		t.workspace.Close()
+	}
+	o.rootsMu.Lock()
+	overlap := o.snapshots[t]
+	delete(o.snapshots, t)
+	o.rootsMu.Unlock()
+	if overlap {
+		return nil
+	}
+	// A runner can echo the opaque lease in a filename as well as in text.
+	for name := range after {
+		if strings.Contains(name, token) {
+			delete(after, name)
+		}
+	}
+	return t.baseline.Deliverables(after)
 }
