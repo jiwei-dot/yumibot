@@ -223,13 +223,33 @@ func (s *Server) failure(w http.ResponseWriter, err error) {
 			Code: "invite_required", Message: "Valid invite code required.",
 		}})
 		return
+	case errors.Is(err, auth.ErrInvalidEmail):
+		reply(w, http.StatusBadRequest, contract.ProjectedResponse{Error: &contract.ProjectedError{
+			Code: "invalid_email", Message: "Enter a valid email address.",
+		}})
+		return
+	case errors.Is(err, auth.ErrInvalidUsername):
+		reply(w, http.StatusBadRequest, contract.ProjectedResponse{Error: &contract.ProjectedError{
+			Code: "invalid_username", Message: "Enter a valid username.",
+		}})
+		return
+	case errors.Is(err, auth.ErrInvalidPassword):
+		reply(w, http.StatusBadRequest, contract.ProjectedResponse{Error: &contract.ProjectedError{
+			Code: "invalid_password", Message: "Password must be 8 to 72 bytes. Some characters use more than one byte.",
+		}})
+		return
+	case errors.Is(err, store.ErrDuplicateUser):
+		reply(w, http.StatusConflict, contract.ProjectedResponse{Error: &contract.ProjectedError{
+			Code: "duplicate_user", Message: "That email or username is already registered.",
+		}})
+		return
 	case errors.Is(err, auth.ErrUnauthorized):
 		status = 401
 	case errors.Is(err, control.ErrForbidden):
 		status = 403
 	case errors.Is(err, sql.ErrNoRows):
 		status = 404
-	case errors.Is(err, store.ErrDuplicateUser), errors.Is(err, store.ErrConflict):
+	case errors.Is(err, store.ErrConflict):
 		status = 409
 	case errors.Is(err, store.ErrInvalidInviteOptions), errors.Is(err, auth.ErrInvalidRegistration),
 		errors.Is(err, control.ErrInvalidRequest), errors.Is(err, policy.ErrModelNotAllowed), errors.Is(err, modelcatalog.ErrInvalid):
@@ -288,6 +308,12 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 		u, err = s.auth.Register(w, r, in.Email, in.Username, in.Password, in.InviteCode)
 	} else {
 		u, err = s.auth.Login(w, r, in.Email, in.Password)
+		if errors.Is(err, auth.ErrUnauthorized) {
+			reply(w, http.StatusUnauthorized, contract.ProjectedResponse{Error: &contract.ProjectedError{
+				Code: "invalid_credentials", Message: "Invalid email or password.",
+			}})
+			return
+		}
 	}
 	if err != nil {
 		s.failure(w, err)
