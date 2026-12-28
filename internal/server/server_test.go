@@ -318,7 +318,21 @@ func TestInviteOnlyRegistration(t *testing.T) {
 	if team.MaxUses != 2 || team.Label != "team" || team.ExpiresAt == nil || time.Until(*team.ExpiresAt) < 23*time.Hour {
 		t.Fatal(team)
 	}
-	f.call(t, browser{}, "POST", register, fmt.Sprintf(`{"email":"admin@example.org","username":"other","password":"test-pass","invite_code":%q}`, code), 409)
+	if got := strings.TrimSpace(f.call(t, browser{}, "POST", register, fmt.Sprintf(`{"email":"a@example.org","username":" ","password":"test-pass","invite_code":%q}`, code), 400)); got != `{"error":{"code":"invalid_username","message":"Enter a valid username."}}` {
+		t.Fatal(got)
+	}
+	if got := strings.TrimSpace(f.call(t, browser{}, "POST", register, fmt.Sprintf(`{"email":"short@example.org","username":"short","password":"123","invite_code":%q}`, code), 400)); got != `{"error":{"code":"invalid_password","message":"Password must be 8 to 72 bytes. Some characters use more than one byte."}}` {
+		t.Fatal(got)
+	}
+	if got := strings.TrimSpace(f.call(t, browser{}, "POST", register, fmt.Sprintf(`{"email":"not-an-email","username":"badmail","password":"test-pass","invite_code":%q}`, code), 400)); got != `{"error":{"code":"invalid_email","message":"Enter a valid email address."}}` {
+		t.Fatal(got)
+	}
+	if got := strings.TrimSpace(f.call(t, browser{}, "POST", register, fmt.Sprintf(`{"email":"admin@example.org","username":"other","password":"test-pass","invite_code":%q}`, code), 409)); got != `{"error":{"code":"duplicate_user","message":"That email or username is already registered."}}` {
+		t.Fatal(got)
+	}
+	if got := strings.TrimSpace(f.call(t, browser{}, "POST", "/api/auth/login", `{"email":"admin@example.org","password":"wrong-pass"}`, 401)); got != `{"error":{"code":"invalid_credentials","message":"Invalid email or password."}}` {
+		t.Fatal(got)
+	}
 	alice := f.registerWithInvite(t, "alice", code)
 	f.call(t, alice, "GET", invites, "", 403)
 	f.call(t, alice, "POST", invites, "{}", 403)
