@@ -16,8 +16,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/control"
 	"github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/localbridge"
 	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 	"github.com/jiwei-dot/yumibot/internal/sandbox"
 	"github.com/jiwei-dot/yumibot/internal/server"
@@ -104,6 +106,11 @@ func run(ctx context.Context) error {
 			Resolve: registry.Resolve, AllowedModels: catalog, GatewayURL: gatewayURL, DelegateURL: delegateURL,
 		},
 	})
+	srv.SetLocalBridge(localbridge.NewHub(localbridge.OnDeviceEvent(func(userID, deviceID string, online bool, _ []contract.LocalRoot) {
+		if online {
+			_ = db.TouchLocalDevice(ctx, userID, deviceID)
+		}
+	})))
 	if err := srv.InitRuntime(ctx, os.Getenv("SKILLS_DIR")); err != nil {
 		return fmt.Errorf("initialize runtime: %w", err)
 	}
