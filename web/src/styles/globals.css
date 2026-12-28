@@ -80,6 +80,8 @@
   from { background-position: 150% center; }
   to { background-position: -50% center; }
 }
+@keyframes breathe { 0%, 100% { opacity: 0.34; transform: scale(0.985); } 50% { opacity: 0.88; transform: scale(1.028); } }
+@keyframes spin-rev { to { transform: rotate(-360deg); } }
 
 @utility shimmer {
   @apply bg-clip-text text-transparent motion-safe:animate-shimmer;

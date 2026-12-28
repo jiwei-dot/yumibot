@@ -30,10 +30,16 @@ export function CopilotPill({ draft, roots, resumed, threadId, details }: Props)
     <IridescentFrame tone={tone} className="pointer-events-auto w-full" innerClassName="p-2">
       <Collapsible aria-label="Copilot">
         <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-xl px-2 py-1 text-[13px] font-medium text-card-foreground hover:bg-muted/65">
-          <Orbit className={cn("size-3.5 shrink-0",
-            tone === "offline" ? "text-destructive" : "text-brand",
-            tone === "working" && "motion-safe:animate-spin [animation-duration:4s]")} />
-          <span role="status" className="min-w-0 flex-1 truncate text-left">{status}</span>
+          <span className="relative flex size-4 shrink-0 items-center justify-center">
+            {tone === "working" && (
+              <span aria-hidden="true"
+                className="absolute inset-0 rounded-full bg-primary/35 blur-[3px] motion-safe:animate-[breathe_2.4s_ease-in-out_infinite] motion-reduce:hidden" />
+            )}
+            <Orbit className={cn("relative size-3.5",
+              tone === "offline" ? "text-destructive" : "text-brand",
+              tone === "working" && "motion-safe:animate-spin [animation-duration:3.6s]")} />
+          </span>
+          <span role="status" className={cn("min-w-0 flex-1 truncate text-left", tone === "working" && "shimmer")}>{status}</span>
           <ChevronUp className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
         </CollapsibleTrigger>
         <CollapsibleContent className="overflow-hidden motion-safe:data-[state=open]:animate-collapsible-down motion-safe:data-[state=closed]:animate-collapsible-up">
