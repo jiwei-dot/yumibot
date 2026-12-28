@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react"
-import { Check, Cloud, FolderMinus, Laptop, Plus } from "lucide-react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { Check, Cloud, FolderMinus, FolderOpen, Laptop, Plus } from "lucide-react"
 import { api } from "@/api/client"
 import type { WorkspaceRef } from "@/api/types"
 import { useWorkspaceBridge } from "@/components/layout/WorkspaceBridge"
@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { browserLocalBridge } from "@/lib/browserLocalBridge"
 import { cn, reportError } from "@/lib/utils"
 import { noWorkspace, workspaceLabel } from "./workspaces"
 
@@ -46,6 +47,9 @@ const heading = "mt-1 border-t px-2 pt-3 pb-1 text-xs font-medium text-muted-for
 
 function WorkspaceOptions({ value, choose, connect }: Options) {
   const { data, refresh, loading } = useSettings(api.workspaces)
+  const browser = useSyncExternalStore(browserLocalBridge.subscribe, browserLocalBridge.getDevice)
+  const devices = data?.devices?.filter(device => device.id !== browser?.id) ?? []
+  if (browser) devices.unshift(browser)
   const [name, setName] = useState("")
   const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -54,6 +58,18 @@ function WorkspaceOptions({ value, choose, connect }: Options) {
     live.current = true
     return () => { live.current = false }
   }, [])
+
+  async function openFolder() {
+    setBusy(true)
+    try {
+      const root = await browserLocalBridge.pickFolder()
+      if (live.current && root) choose({ kind: "local", ...root, online: true })
+    } catch (error) {
+      reportError(error)
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function create() {
     if (!name.trim() || busy) return
@@ -97,7 +113,17 @@ function WorkspaceOptions({ value, choose, connect }: Options) {
         <Plus />New cloud workspace
       </Button>}
       <h3 className={heading}>Local workspaces</h3>
-      {data?.devices?.map(device => (
+      {browserLocalBridge.isSupported() && (
+        <Button type="button" variant="ghost" size="sm" aria-label="Open local folder…" onClick={openFolder}
+          className={cn(row, "h-auto py-2 text-left")}>
+          <FolderOpen className="text-primary" />
+          <span className="grid gap-0.5">
+            <span className="font-medium">Open local folder…</span>
+            <span className="text-muted-foreground">Pick a folder on this computer</span>
+          </span>
+        </Button>
+      )}
+      {devices.map(device => (
         <div key={device.id}>
           <div className="flex items-center gap-2 px-2 py-1 text-xs">
             <span className={cn("size-1.5 shrink-0 rounded-full", device.online ? "bg-primary" : "bg-muted-foreground/50")} />
@@ -119,7 +145,7 @@ function WorkspaceOptions({ value, choose, connect }: Options) {
         </div>
       ))}
       <Button type="button" variant="ghost" size="sm" className={row} onClick={connect}>
-        <Plus />Connect local computer…
+        <Laptop />Background CLI devices…
       </Button>
     </fieldset>
   )
