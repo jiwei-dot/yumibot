@@ -109,11 +109,20 @@ func TestInviteRegistration(t *testing.T) {
 
 func TestInvalidRegistration(t *testing.T) {
 	s := service(t)
-	for _, in := range [][3]string{{"bad", "a", "longpassword"}, {"a@example.org", " ", "longpassword"}, {"a@example.org", "a", "short"}, {"a@example.org", "a", strings.Repeat("x", 73)}} {
+	cases := []struct {
+		email, username, password string
+		want                      error
+	}{
+		{"bad", "a", "longpassword", ErrInvalidEmail},
+		{"a@example.org", " ", "longpassword", ErrInvalidUsername},
+		{"a@example.org", "a", "short", ErrInvalidPassword},
+		{"a@example.org", "a", strings.Repeat("x", 73), ErrInvalidPassword},
+	}
+	for _, tc := range cases {
 		w := httptest.NewRecorder()
-		_, err := s.Register(w, httptest.NewRequest("POST", "/", nil), in[0], in[1], in[2], "")
-		if !errors.Is(err, ErrInvalidRegistration) || len(w.Result().Cookies()) != 0 {
-			t.Fatal(err)
+		_, err := s.Register(w, httptest.NewRequest("POST", "/", nil), tc.email, tc.username, tc.password, "")
+		if !errors.Is(err, ErrInvalidRegistration) || !errors.Is(err, tc.want) || len(w.Result().Cookies()) != 0 {
+			t.Fatalf("got %v, want %v", err, tc.want)
 		}
 	}
 }

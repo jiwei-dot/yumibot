@@ -62,7 +62,9 @@ export function AuthScreen({ onSuccess }: { onSuccess: () => Promise<void> }) {
           {register && <label className="grid gap-2">Username<Input name="username" autoComplete="username" required /></label>}
           <label className="grid gap-2">Email<Input name="email" type="email" autoComplete="email" required /></label>
           <label className="grid gap-2">Password
-            <Input type="password" name="password" autoComplete={register ? "new-password" : "current-password"} required />
+            <Input type="password" name="password" autoComplete={register ? "new-password" : "current-password"}
+              minLength={register ? 8 : undefined} maxLength={register ? 72 : undefined}
+              placeholder={register ? "At least 8 characters" : undefined} required />
           </label>
           {register && initialized && <label className="grid gap-2">Invite code
             <Input name="invite_code" autoComplete="off" value={inviteCode} onChange={e => setInviteCode(e.target.value)}

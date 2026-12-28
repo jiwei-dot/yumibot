@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -27,6 +28,9 @@ var (
 	ErrUserDisabled        = policy.ErrUserDisabled
 	ErrInvalidInvite       = store.ErrInvalidInvite
 	ErrInvalidRegistration = errors.New("invalid registration")
+	ErrInvalidEmail        = fmt.Errorf("%w: email", ErrInvalidRegistration)
+	ErrInvalidUsername     = fmt.Errorf("%w: username", ErrInvalidRegistration)
+	ErrInvalidPassword     = fmt.Errorf("%w: password", ErrInvalidRegistration)
 	ErrUnauthorized        = errors.New("invalid credentials or session")
 )
 
@@ -48,8 +52,14 @@ func (s *Service) Register(w http.ResponseWriter, r *http.Request, email, userna
 	email = strings.ToLower(strings.TrimSpace(email))
 	username = strings.TrimSpace(username)
 	addr, err := mail.ParseAddress(email)
-	if err != nil || addr.Address != email || len(email) > 254 || username == "" || len(username) > 128 || strings.IndexFunc(username, unicode.IsControl) >= 0 || len(password) < 8 || len(password) > 72 {
-		return store.User{}, ErrInvalidRegistration
+	if err != nil || addr.Address != email || len(email) > 254 {
+		return store.User{}, ErrInvalidEmail
+	}
+	if username == "" || len(username) > 128 || strings.IndexFunc(username, unicode.IsControl) >= 0 {
+		return store.User{}, ErrInvalidUsername
+	}
+	if len(password) < 8 || len(password) > 72 {
+		return store.User{}, ErrInvalidPassword
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
