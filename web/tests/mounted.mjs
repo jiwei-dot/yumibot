@@ -10,6 +10,7 @@ export async function mounted(t, aliases = {}) {
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
   window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
   window.HTMLElement.prototype.scrollIntoView = () => {}
+  window.HTMLElement.prototype.scrollTo ??= function (options) { this.scrollTop = options.top ?? this.scrollTop }
   window.HTMLElement.prototype.hasPointerCapture = () => false
   const globals = ["window", "document", "DocumentFragment", "HTMLElement", "HTMLSelectElement",
     "EventTarget", "location", "WebSocket", "NodeFilter", "Element", "HTMLInputElement", "SVGElement", "HTMLButtonElement", "KeyboardEvent", "PointerEvent",

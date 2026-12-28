@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react"
-import type { Bootstrap, Engine, ModelOption } from "@/api/types"
+import type { Bootstrap, Engine, ModelOption, WorkspaceKind } from "@/api/types"
 
 export interface PickerModel extends ModelOption {
+  textOnly: boolean
   engine: Engine
   key: string
 }
@@ -31,19 +32,23 @@ function preferences(user: string) {
   }
 }
 
-export function useModelSelection({ policy, model_catalog, user }: Bootstrap) {
+export function useModelSelection({ policy, model_catalog, user }: Bootstrap, kind?: WorkspaceKind) {
   const [prefs, setPrefs] = useState(() => preferences(user.id))
   if (prefs.user !== user.id) setPrefs(preferences(user.id))
 
   const providers = useMemo(() => policy.allow_model_selection
-    ? (model_catalog ?? []).filter(provider => provider.available !== false).map(provider => ({
-      ...provider,
-      models: provider.models.filter(model => !model.hidden).map(model => ({
-        ...model, engine: provider.engine, key: `${provider.engine}:${model.id}`,
-      })),
-    })) : [], [policy.allow_model_selection, model_catalog])
+    ? (model_catalog ?? []).filter(provider => provider.available !== false).map(provider => {
+      const textOnly = (kind === "cloud" && provider.supports_cloud_files === false)
+        || (kind === "local" && provider.supports_local_mcp === false)
+      return {
+        ...provider, textOnly,
+        models: provider.models.filter(model => !model.hidden).map(model => ({
+          ...model, textOnly, engine: provider.engine, key: `${provider.engine}:${model.id}`,
+        })),
+      }
+    }) : [], [policy.allow_model_selection, model_catalog, kind])
   const models = providers.flatMap(provider => provider.models)
-  const selected = models.find(model => model.key === prefs.key)
+  const selected = models.find(model => !model.textOnly && model.key === prefs.key)
   const favorites = new Set(models.filter(model => prefs.favorites.has(model.key)).map(model => model.key))
   const effort = selected && [prefs.efforts[selected.key], selected.default_effort]
     .find(value => value && selected.efforts?.includes(value))
@@ -70,7 +75,9 @@ export function useModelSelection({ policy, model_catalog, user }: Bootstrap) {
 
   return {
     providers, models, selected, effort, favorites, toggleFavorite, chooseEffort,
-    choose: (model?: PickerModel) => setPrefs({ ...prefs, key: model?.key ?? "" }),
+    choose: (model?: PickerModel) => {
+      if (!model?.textOnly) setPrefs({ ...prefs, key: model?.key ?? "" })
+    },
   }
 }
 

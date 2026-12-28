@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
 import { api } from "@/api/client"
 import { active, applyUpdate, mergeTurn, projectTurn, subscribe } from "@/api/events"
-import type { Attachment, ProjectedResponse, Thread, Turn, TurnInput } from "@/api/types"
+import type { Attachment, ProjectedResponse, Thread, Turn, TurnInput, WorkspaceRef } from "@/api/types"
 import { useWorkspaceBridge } from "@/components/layout/WorkspaceBridge"
 import { reportError } from "@/lib/utils"
+import { noWorkspace, workspaceSelection } from "./workspaces"
 
-export function useConversation(initial: string | undefined, created: (thread: Thread) => void, details: boolean) {
+export function useConversation(initial: string | undefined, created: (thread: Thread) => void, details: boolean,
+  onWorkspaceChange?: (value: WorkspaceRef) => void) {
   const bridge = useWorkspaceBridge()
   const reportActivity = useEffectEvent(bridge.reportActivity)
   const onCreated = useRef(created)
@@ -16,6 +18,17 @@ export function useConversation(initial: string | undefined, created: (thread: T
   const [failed, setFailed] = useState(false)
   const thread = useRef(initial)
   const creating = useRef<Promise<string> | null>(null)
+  const choice = useRef(noWorkspace)
+  const [workspace, setWorkspace] = useState(noWorkspace)
+  const [bound, setBound] = useState(!!initial)
+
+  function choose(value: WorkspaceRef) {
+    if (thread.current || creating.current) return
+    choice.current = value
+    setWorkspace(value)
+    onWorkspaceChange?.(value)
+  }
+
   const pending = useRef(new Map<string, ProjectedResponse>())
   const accepted = useRef(new Map<string, Turn>())
   const policy = useRef(details)
@@ -83,11 +96,20 @@ export function useConversation(initial: string | undefined, created: (thread: T
 
   const ensureThread = useCallback((title?: string) => {
     if (thread.current) return Promise.resolve(thread.current)
-    creating.current ??= api.create(title).then(result => {
-      thread.current = result.thread.id
-      onCreated.current(result.thread)
-      return result.thread.id
-    }).finally(() => { creating.current = null })
+    if (creating.current) return creating.current
+    // Pin the exact identifiers before yielding to another upload, send or picker callback.
+    const selected = choice.current
+    setBound(true)
+    creating.current = api.create(title, workspaceSelection(selected)).then(({ thread: result }) => {
+      thread.current = result.id
+      const workspace = result.workspace ?? selected
+      setWorkspace(workspace)
+      onCreated.current({ ...result, workspace })
+      return result.id
+    }).finally(() => {
+      creating.current = null
+      if (!thread.current) setBound(false)
+    })
     return creating.current
   }, [])
 
@@ -137,7 +159,8 @@ export function useConversation(initial: string | undefined, created: (thread: T
 
   return {
     turns, loading, offline, failed, refresh, send, running,
-    upload,
+    upload, workspace: initial ? bridge.activeWorkspace : workspace,
+    chooseWorkspace: bound ? undefined : choose,
     stop: async () => {
       if (running) await api.cancel(running.turn_id)
       await refresh()

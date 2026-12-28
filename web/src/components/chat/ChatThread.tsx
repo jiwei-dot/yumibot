@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { ArrowDown, LoaderCircle, Orbit } from "lucide-react"
 import { groupTurns } from "@/api/events"
-import type { Attachment, Bootstrap, Thread, TurnInput } from "@/api/types"
+import type { Attachment, Bootstrap, Thread, TurnInput, WorkspaceRef } from "@/api/types"
 import { useWorkspaceBridge } from "@/components/layout/WorkspaceBridge"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
@@ -18,13 +18,14 @@ interface Props {
   id?: string
   openUsage: (trigger: HTMLElement) => void
   openProviders: (trigger: HTMLElement) => void
+  onWorkspaceChange?: (value: WorkspaceRef) => void
   onCreated: (thread: Thread) => void
 }
 
-export function ChatThread({ config, id, onCreated, openProviders, openUsage }: Props) {
+export function ChatThread({ config, id, onCreated, onWorkspaceChange, openProviders, openUsage }: Props) {
   const bridge = useWorkspaceBridge()
   const details = config.policy.show_execution_details
-  const chat = useConversation(id, onCreated, details)
+  const chat = useConversation(id, onCreated, details, onWorkspaceChange)
   const { roots, byId, childrenByParentId } = useMemo(() => groupTurns(chat.turns), [chat.turns])
   const resumed = useMemo(() => {
     const seen = new Set<string>()
@@ -61,7 +62,7 @@ export function ChatThread({ config, id, onCreated, openProviders, openUsage }: 
     scrollDown()
   }, [chat.send])
   const draft = useComposerDraft({
-    config, running: !!chat.running, onUpload: chat.upload, onSend, onStop: chat.stop,
+    config, workspace: chat.workspace, running: !!chat.running, onUpload: chat.upload, onSend, onStop: chat.stop,
   })
   useLayoutEffect(() => bridge.registerSnip(file => draft.attachFiles([file])), [bridge.registerSnip, draft.attachFiles])
 
@@ -94,7 +95,7 @@ export function ChatThread({ config, id, onCreated, openProviders, openUsage }: 
         {roots.map(turn => (
           <AssistantTurn threadId={id} key={turn.turn_id} turn={turn} details={details}
             resumed={resumed.has(turn.turn_id)} providers={draft.selection.providers}
-            disabled={draft.running || draft.busy} onSend={draft.sendAction}
+            disabled={draft.running || draft.busy || draft.deviceOffline} onSend={draft.sendAction}
             subagents={childrenByParentId.get(turn.turn_id)} onSelectSubagent={selectSubagent}
             inspecting={inspectingParent === turn.turn_id} />
         ))}
@@ -111,7 +112,12 @@ export function ChatThread({ config, id, onCreated, openProviders, openUsage }: 
             <ArrowDown />
           </Button>}
           {chat.offline && <p role="status" className="mb-2 text-center text-xs text-muted-foreground">Reconnecting…</p>}
-          {!chat.loading && <Composer config={config} openUsage={openUsage} openProviders={openProviders} draft={draft} />}
+          {draft.deviceOffline && <div role="status" className="mb-2 text-center text-xs text-muted-foreground">
+            Device offline — reconnect yumibot-local to continue
+            <Button variant="link" size="xs" onClick={bridge.reconcileActivity}>Refresh</Button>
+          </div>}
+          {!chat.loading && <Composer config={config} chooseWorkspace={chat.chooseWorkspace}
+            openUsage={openUsage} openProviders={openProviders} draft={draft} />}
         </div>
       </div>
       {bridge.copilotHost && !chat.loading && createPortal(

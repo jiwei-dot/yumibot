@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { LogOut, Orbit, Search, Settings, SquarePen, Trash2 } from "lucide-react"
+import { Cloud, Laptop, LogOut, Orbit, Search, Settings, SquarePen, Trash2 } from "lucide-react"
 import { api } from "@/api/client"
 import { subscribe } from "@/api/events"
-import type { ProjectedResponse, Status, Thread, User } from "@/api/types"
+import type { ProjectedResponse, Status, Thread, User, WorkspaceRef } from "@/api/types"
+import { workspaceLabel } from "@/components/chat/workspaces"
 import { Button } from "@/components/ui/button"
 import { Confirm } from "@/components/ui/confirm"
 import { cn, reportError } from "@/lib/utils"
@@ -28,6 +29,13 @@ function Activity({ status }: { status?: Status }) {
   )
 }
 
+function WorkspaceIcon({ value }: { value?: WorkspaceRef }) {
+  if (value?.kind !== "local" && value?.kind !== "cloud") return null
+  const Icon = value.kind === "cloud" ? Cloud : Laptop
+  const label = workspaceLabel(value)
+  return <span title={label} aria-label={label} role="img" className="text-muted-foreground"><Icon className="size-3.5" /></span>
+}
+
 export function Sidebar({ user, threads, current, select, remove, openSearch, openSettings, logout }: Props) {
   return (
     <aside className="flex h-full flex-col gap-3 bg-sidebar p-2.5">
@@ -49,6 +57,7 @@ export function Sidebar({ user, threads, current, select, remove, openSearch, op
             <Button variant="ghost" aria-current={current === thread.id}
               className="h-8 min-w-0 flex-1 justify-start px-2 text-[13px] font-normal" onClick={() => select(thread.id)}>
               <Activity status={thread.status} />
+              <WorkspaceIcon value={thread.workspace} />
               <span className="truncate">{thread.title || "New chat"}</span>
             </Button>
             <Confirm title="Delete this chat?" description="The conversation will be permanently removed."
@@ -89,7 +98,9 @@ function mergeActivity(thread: Thread, latest?: ThreadActivity) {
 }
 
 export function useThreadActivity() {
-  const [{ id: current, key }, setSelection] = useState<{ id?: string; key: number }>({ key: 0 })
+  const [{ id: current, key, draftWorkspace }, setSelection] = useState<{
+    id?: string; key: number; draftWorkspace?: WorkspaceRef
+  }>({ key: 0 })
   const [threads, setThreads] = useState<Thread[]>()
   const items = useRef<Thread[] | undefined>(undefined)
   const pending = useRef(new Map<string, ThreadActivity>())
@@ -174,5 +185,5 @@ export function useThreadActivity() {
     publish(thread ? [mergeActivity(thread, latest), ...rest] : rest)
   }
 
-  return { threads, current, key, setSelection, change, reportActivity, reconcileActivity }
+  return { threads, current, key, draftWorkspace, setSelection, change, reportActivity, reconcileActivity }
 }

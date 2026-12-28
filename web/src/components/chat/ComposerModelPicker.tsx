@@ -23,7 +23,7 @@ export function ComposerModelPicker({ selection, openProviders }: Props) {
   const Icon = selected ? providerIcons[selected.engine] : Sparkles
   const term = query.trim().toLowerCase()
   const active = source === "favorites" || providers.some(p => p.engine === source)
-    ? source : selected?.engine ?? models[0]?.engine ?? providers[0]?.engine
+    ? source : selected?.engine ?? models.find(model => !model.textOnly)?.engine ?? models[0]?.engine ?? providers[0]?.engine
   const matches = models.filter(model => {
     if (term) return [model.name, model.key].some(text => text.toLowerCase().includes(term))
     return active === "favorites" ? favorites.has(model.key) : model.engine === active
@@ -37,6 +37,7 @@ export function ComposerModelPicker({ selection, openProviders }: Props) {
   }
 
   function choose(model?: PickerModel) {
+    if (model?.textOnly) return
     selection.choose(model)
     if (!model?.efforts?.length) setOpen(false)
   }

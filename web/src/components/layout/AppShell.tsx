@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { FolderOpen, Monitor, PanelLeft } from "lucide-react"
 import { api } from "@/api/client"
 import type { Bootstrap } from "@/api/types"
 import { ChatThread } from "@/components/chat/ChatThread"
+import { noWorkspace } from "@/components/chat/workspaces"
 import type { Tab } from "@/components/settings/settingsRegistry"
 import { DesktopWorkspace } from "@/components/sandbox/DesktopWorkspace"
 import { FilesDrawer } from "@/components/sandbox/FilesDrawer"
@@ -33,9 +34,20 @@ export function AppShell({ config, reload, logout }: Props) {
   const afterSheet = useRef<"settings" | "search" | null>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
   const sidebarToggle = useRef<HTMLButtonElement>(null)
-  const { threads, current, key, setSelection, change, reportActivity, reconcileActivity } = useThreadActivity()
-  const context = useMemo(() => ({ ...bridge, reportActivity, reconcileActivity }), [bridge, reportActivity, reconcileActivity])
+  const { threads, current, key, draftWorkspace, setSelection, change, reportActivity, reconcileActivity } = useThreadActivity()
   const selected = threads?.find(item => item.id === current)
+  const activeWorkspace = selected ? selected.workspace : draftWorkspace ?? noWorkspace
+
+  useEffect(() => {
+    if (selected?.workspace?.kind !== "local") return
+    const refresh = () => { if (!document.hidden) void reconcileActivity() }
+    const timer = window.setInterval(refresh, 15_000)
+    window.addEventListener("focus", refresh)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener("focus", refresh)
+    }
+  }, [selected?.workspace?.kind, reconcileActivity])
 
   useEffect(() => {
     function resize() { setDesktop(wide.matches); setSidebar(wide.matches) }
@@ -89,14 +101,19 @@ export function AppShell({ config, reload, logout }: Props) {
     } else setSearchOpen(true)
   }
 
-  function openSettings(section?: Tab, trigger?: HTMLElement) {
+  const openSettings = useCallback((section?: Tab, trigger?: HTMLElement) => {
     setInitialSection(section)
     returnFocus.current = trigger ?? document.activeElement as HTMLElement
     if (!desktop && sidebar) {
       afterSheet.current = "settings"
       setSidebar(false)
     } else setSettingsOpen(true)
-  }
+  }, [desktop, sidebar])
+
+  const context = useMemo(() => ({
+    ...bridge, activeWorkspace, reportActivity, reconcileActivity,
+    openDevices: (trigger?: HTMLElement) => openSettings("Local devices", trigger),
+  }), [bridge, activeWorkspace, reportActivity, reconcileActivity, openSettings])
 
   const nav = <Sidebar user={config.user} threads={threads ?? []} current={current}
     select={select} remove={remove} openSearch={openSearch} logout={logout} openSettings={() => openSettings()} />
@@ -104,7 +121,7 @@ export function AppShell({ config, reload, logout }: Props) {
   return (
     <WorkspaceBridgeContext.Provider value={context}>
       {searchOpen && <ThreadSearch threads={threads ?? []} select={select} close={() => setSearchOpen(false)} />}
-      <FilesDrawer {...drawer} />
+      <FilesDrawer {...drawer} workspace={activeWorkspace} />
       <DesktopWorkspace {...workspace} initial={config.sandbox} onRunningChange={setRunning} />
       {settingsOpen && <Suspense fallback={<p role="status" className="fixed inset-0 z-50 bg-background/60 p-6 text-muted-foreground">Loading settings…</p>}>
         <AdminSettings user={config.user} initialSection={initialSection} allowSelection={config.policy.allow_model_selection}
@@ -145,6 +162,7 @@ export function AppShell({ config, reload, logout }: Props) {
             </Button>
           </header>
           {threads && <ChatThread key={key} id={current} config={config} openUsage={trigger => openSettings("Usage & limits", trigger)}
+            onWorkspaceChange={value => setSelection(prev => prev.key === key && !prev.id ? { ...prev, draftWorkspace: value } : prev)}
             openProviders={trigger => openSettings("Providers", trigger)} onCreated={thread => {
               change(thread.id, thread)
               // Creating a chat on first upload keeps the draft mounted.

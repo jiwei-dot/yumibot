@@ -27,7 +27,8 @@ export function ModelPickerList({ selection, rows, viewingFavorites, query, sear
           onChange={event => search(event.target.value)} onKeyDown={event => {
             if (event.key !== "Enter" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
             event.preventDefault()
-            if (rows.length) choose(rows[0])
+            const first = rows.find(model => !model.textOnly)
+            if (first) choose(first)
           }} />
       </div>
       <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
@@ -42,12 +43,13 @@ export function ModelPickerList({ selection, rows, viewingFavorites, query, sear
           return (
             <div key={model.key} className={cn("group flex items-center rounded-lg pr-1 hover:bg-accent/70", active && "bg-accent")}>
               <Button type="button" variant="ghost" size="sm" aria-pressed={active} aria-label={model.name}
-                title={model.key} className="min-w-0 flex-1 justify-start gap-2 font-normal has-[>svg]:pr-1"
+                disabled={model.textOnly} title={model.key} className="min-w-0 flex-1 justify-start gap-2 font-normal has-[>svg]:pr-1"
                 onClick={() => choose(model)}>
                 <Icon className="size-3.5" />
                 <span className="truncate">{model.name}</span>
                 {active && <Check className="size-3.5" />}
-                {index < 9 && <kbd aria-hidden className="ml-auto hidden font-sans text-[10px] text-muted-foreground sm:block">Ctrl+{index + 1}</kbd>}
+                {model.textOnly && <span className="ml-auto text-xs text-muted-foreground">Text only</span>}
+                {!model.textOnly && index < 9 && <kbd aria-hidden className="ml-auto hidden font-sans text-[10px] text-muted-foreground sm:block">Ctrl+{index + 1}</kbd>}
               </Button>
               <Button type="button" size="icon-xs" variant="ghost" aria-label={`Favorite ${model.name}`}
                 aria-pressed={favorite} onClick={() => toggleFavorite(model.key)}

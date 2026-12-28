@@ -17,7 +17,7 @@ export interface CrossCheckProps {
 export function CrossCheckMenu({ turn, providers, disabled, onSend }: CrossCheckProps) {
   if (!onSend || turn.parent_turn_id || turn.status !== "succeeded" || !turn.engine) return null
   // The shared model picker has already applied policy, availability and hidden-model filters.
-  const alternatives = providers?.filter(provider => provider.engine !== turn.engine && provider.models.length)
+  const alternatives = providers?.filter(provider => !provider.textOnly && provider.engine !== turn.engine && provider.models.length)
   if (!alternatives?.length) return null
   return (
     <DropdownMenu>
