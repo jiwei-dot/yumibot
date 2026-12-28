@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"iter"
 	"strings"
 
@@ -14,9 +15,12 @@ func (Grok) Kind() contract.EngineKind { return contract.EngineGrok }
 func (Grok) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 	spec, err := runSpec(in, "grok", "-p", in.Prompt, "--output-format", "stream-json",
 		"--include-partial-messages", "--always-approve", "--sandbox", "disabled",
-		"--no-memory", "--no-subagents", "--cwd", "/workspace")
+		"--no-memory", "--no-subagents")
 	if err != nil {
 		return spec, err
+	}
+	if !in.Ephemeral {
+		spec.Args = append(spec.Args, "--cwd", cmp.Or(in.WorkDir, "/workspace"))
 	}
 	spec.Env["GROK_XAI_API_BASE_URL"] = strings.TrimRight(in.GatewayURL, "/") + "/xai/v1"
 	spec.Env["XAI_API_KEY"] = in.Lease.Token

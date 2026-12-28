@@ -75,3 +75,33 @@ func TestDeliverableDiff(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotScopedToWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	legacy := workspace(t, dir)
+	project, err := EnsureSubdir(dir, WorkspacesDir+"/one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer project.Close()
+	for _, name := range []string{"legacy.txt", ".workspaces/one/docs/report.md", ".workspaces/two/other.txt"} {
+		full := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../two", filepath.Join(dir, WorkspacesDir, "one", "link")); err != nil {
+		t.Fatal(err)
+	}
+	for root, name := range map[*Root]string{legacy: "legacy.txt", project: "docs/report.md"} {
+		for range 2 {
+			files, err := root.Snapshot(t.Context())
+			if err != nil || len(files) != 1 || files[name].Size != 4 {
+				t.Fatalf("snapshot for %s: %v, %v", name, files, err)
+			}
+		}
+	}
+}

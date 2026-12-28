@@ -104,7 +104,7 @@ func TestBuildRunSpec(t *testing.T) {
 					"-c", `model_providers.yumibot.env_key="CODEX_API_KEY"`,
 					"-c", `model_providers.yumibot.wire_api="responses"`,
 					"-c", "model_providers.yumibot.supports_websockets=false",
-					"exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "-c", `mcp_servers.yumibot.url="http://control:8081/mcp"`, "-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`, "-c", "developer_instructions=" + strconv.Quote(delegationGuidance), "prior", "-",
+					"exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "-c", `mcp_servers.yumibot.url="http://control:8081/mcp"`, "-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`, "-c", "developer_instructions=" + strconv.Quote(mcpGuidance), "prior", "-",
 				}
 				if !slices.Equal(spec.Args, want) || spec.Stdin != in.Prompt || spec.Env["CODEX_MCP_TOKEN"] != "turn-lease" {
 					t.Fatal(spec)
@@ -119,6 +119,56 @@ func TestBuildRunSpec(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuildRunSpecWorkspace(t *testing.T) {
+	const project = "/workspace/.workspaces/proj-1"
+	for _, runner := range []contract.EngineRunner{Claude{}, Codex{}, Grok{}, DSH{}, Antigravity{}} {
+		for _, tc := range []struct {
+			name, dir, flagValue string
+			ephemeral            bool
+		}{
+			{"default", "", "/workspace", false},
+			{"cloud", project, project, false},
+			{"ephemeral", "", "", true},
+		} {
+			t.Run(string(runner.Kind())+"/"+tc.name, func(t *testing.T) {
+				in := buildInput()
+				in.WorkDir, in.Ephemeral = tc.dir, tc.ephemeral
+				wantDir := tc.dir
+				if runner.Kind() == contract.EngineAntigravity {
+					wantDir = ""
+				}
+				for _, session := range []string{"", "prior"} {
+					in.SessionID = session
+					spec, err := runner.BuildRunSpec(in)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if spec.WorkDir != wantDir || spec.Ephemeral != tc.ephemeral {
+						t.Fatalf("session %q: WorkDir = %q, Ephemeral = %v", session, spec.WorkDir, spec.Ephemeral)
+					}
+					var got, want []string
+					if !tc.ephemeral {
+						switch {
+						case runner.Kind() == contract.EngineCodex && session == "":
+							want = []string{"-C", tc.flagValue}
+						case runner.Kind() == contract.EngineGrok:
+							want = []string{"--cwd", tc.flagValue}
+						}
+					}
+					for i, arg := range spec.Args {
+						if arg == "-C" || arg == "--cwd" {
+							got = append(got, spec.Args[i:min(i+2, len(spec.Args))]...)
+						}
+					}
+					if !slices.Equal(got, want) {
+						t.Fatalf("session %q: directory flags %q, want %q", session, got, want)
+					}
+				}
+			})
+		}
 	}
 }
 

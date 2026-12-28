@@ -10,45 +10,74 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"runtime"
 	"strings"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	"golang.org/x/sys/unix"
 )
 
-type Root struct{ root *os.Root }
+// WorkspacesDir contains the Cloud Workspace directories under the legacy root.
+const WorkspacesDir = ".workspaces"
+
+type Root struct {
+	root   *os.File
+	legacy bool
+}
 
 var _ contract.WorkspaceRoot = (*Root)(nil)
 
 func Open(workspaceDir string) (*Root, error) {
-	want, err := os.Lstat(workspaceDir)
+	dir, err := os.OpenFile(workspaceDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
-	if !want.IsDir() {
+	return &Root{root: dir, legacy: true}, nil
+}
+
+// OpenSubdir pins an existing subdirectory, including a Cloud Workspace under
+// WorkspacesDir. The caller selects the scope, then uses relative paths within it.
+func OpenSubdir(workspaceDir, relSubdir string) (*Root, error) {
+	return subdir(workspaceDir, relSubdir, false)
+}
+
+// EnsureSubdir creates missing directories while pinning each path component.
+func EnsureSubdir(workspaceDir, relSubdir string) (*Root, error) {
+	return subdir(workspaceDir, relSubdir, true)
+}
+
+func subdir(workspaceDir, relSubdir string, create bool) (*Root, error) {
+	if relSubdir == "." {
 		return nil, fs.ErrInvalid
 	}
-	root, err := os.OpenRoot(workspaceDir)
+	parent, err := Open(workspaceDir)
 	if err != nil {
 		return nil, err
 	}
-	if got, err := root.Stat("."); err != nil || !os.SameFile(want, got) {
-		root.Close()
-		return nil, fs.ErrInvalid
+	defer parent.Close()
+	dir, err := parent.walkDir(relSubdir, create)
+	if err != nil {
+		return nil, err
 	}
-	return &Root{root}, nil
+	return &Root{root: dir}, nil
 }
 
 func (r *Root) Close() error { return r.root.Close() }
 
-// os.Root follows in-tree symlinks. Resolve one component at a time instead,
-// pinning each directory by descriptor so a concurrent rename cannot swap in a link.
+// Pin one component at a time so a concurrent rename cannot swap in a link.
 func openAt(parent *os.File, base string, flags int, mode uint32) (*os.File, error) {
-	fd, err := unix.Openat(int(parent.Fd()), base, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
-	runtime.KeepAlive(parent)
+	conn, err := parent.SyscallConn()
 	if err != nil {
-		return nil, &fs.PathError{Op: "openat", Path: base, Err: err}
+		return nil, err
+	}
+	var fd int
+	var openErr error
+	if err := conn.Control(func(parentFD uintptr) {
+		fd, openErr = unix.Openat(int(parentFD), base, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
+	}); err != nil {
+		return nil, err
+	}
+	if openErr != nil {
+		return nil, &fs.PathError{Op: "openat", Path: base, Err: openErr}
 	}
 	return os.NewFile(uintptr(fd), base), nil
 }
@@ -57,11 +86,24 @@ func valid(name string) bool {
 	return fs.ValidPath(name) && !strings.ContainsAny(name, "\x00\\")
 }
 
+func (r *Root) reserved(name string) bool {
+	return r.legacy && strings.HasPrefix(name, WorkspacesDir)
+}
+
 func (r *Root) directory(name string, create bool) (*os.File, error) {
+	if r.reserved(name) {
+		return nil, fs.ErrInvalid
+	}
+	return r.walkDir(name, create)
+}
+
+// Only subdir may bypass the legacy namespace check.
+func (r *Root) walkDir(name string, create bool) (*os.File, error) {
 	if !valid(name) {
 		return nil, fs.ErrInvalid
 	}
-	dir, err := r.root.Open(".")
+	// Each listing or snapshot needs its own directory offset.
+	dir, err := openAt(r.root, ".", unix.O_DIRECTORY|unix.O_RDONLY, 0)
 	if err != nil || name == "." {
 		return dir, err
 	}
@@ -105,7 +147,7 @@ func (r *Root) ListDir(name string) ([]fs.DirEntry, error) {
 	}
 	entries := make([]fs.DirEntry, 0, len(names))
 	for _, base := range names {
-		if !valid(base) {
+		if !valid(base) || (name == "." && r.reserved(base)) {
 			continue
 		}
 		info, err := statAt(dir, base)
@@ -123,7 +165,7 @@ func (r *Root) ListDir(name string) ([]fs.DirEntry, error) {
 }
 
 func (r *Root) parent(name string) (*os.File, error) {
-	if !valid(name) || name == "." {
+	if !valid(name) || name == "." || r.reserved(name) {
 		return nil, fs.ErrInvalid
 	}
 	return r.directory(path.Dir(name), false)

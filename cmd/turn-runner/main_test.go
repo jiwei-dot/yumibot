@@ -386,3 +386,137 @@ esac
 		t.Fatal("failed launch left DSH files", files, err)
 	}
 }
+
+func (c client) runOutput(t *testing.T, spec contract.RunSpec) string {
+	t.Helper()
+	c.start(t, spec)
+	chunks := c.collect(t, spec.TurnID)
+	var out strings.Builder
+	for _, chunk := range chunks {
+		out.Write(chunk.Data)
+	}
+	if code := *chunks[len(chunks)-1].ExitCode; code != 0 {
+		t.Fatalf("%s exited %d: %s", spec.TurnID, code, out.String())
+	}
+	return out.String()
+}
+
+func TestWorkDir(t *testing.T) {
+	c := setup(t)
+	t.Setenv("DISPLAY", ":1")
+	t.Setenv("XAUTHORITY", "/tmp/auth")
+	project := filepath.Join(c.dir, ".workspaces", "proj-1")
+	for _, tc := range []struct{ id, dir, want string }{
+		{"default", "", c.dir}, // setup substitutes a temp directory for /workspace.
+		{"root", c.dir, c.dir},
+		{"create", project, project},
+		{"reuse", project + "/./", project},
+	} {
+		got := c.runOutput(t, contract.RunSpec{TurnID: tc.id, WorkDir: tc.dir,
+			Command: "/bin/sh", Args: []string{"-c", `printf '%s' "$PWD:$DISPLAY:$XAUTHORITY"`}})
+		if got != tc.want+"::1:/tmp/auth" {
+			t.Fatalf("%s: unexpected workspace or desktop environment %q", tc.id, got)
+		}
+	}
+}
+
+func TestWorkDirRejectsEscape(t *testing.T) {
+	c := setup(t)
+	outside := t.TempDir()
+	link := filepath.Join(c.dir, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"../etc", c.dir + "/../etc", c.dir + "-sibling", outside, link, link + "/new", link + "/../new"} {
+		body, err := json.Marshal(contract.RunSpec{TurnID: "escape", WorkDir: path, Command: "/bin/true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.request(t, "POST", "/runs", auth, bytes.NewReader(body), http.StatusBadRequest)
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("created files outside workspace: %v, %v", entries, err)
+	}
+}
+
+func TestEphemeralWorkDir(t *testing.T) {
+	c := setup(t)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("DISPLAY", ":1")
+	t.Setenv("XAUTHORITY", "/tmp/auth")
+	spec := contract.RunSpec{TurnID: "chat", Command: "/bin/sh", Ephemeral: true,
+		Env: map[string]string{"DISPLAY": ":2", "XAUTHORITY": "override"},
+		Args: []string{"-ec", `test -z "${DISPLAY+x}${XAUTHORITY+x}"
+test "$(stat -c %a .)" = 700
+echo temporary > output
+printf %s "$PWD"`}}
+	dir := c.runOutput(t, spec)
+	if filepath.Dir(dir) != tmp || !strings.HasPrefix(filepath.Base(dir), "yumibot-ephemeral-") {
+		t.Fatalf("unexpected temporary directory %q", dir)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("directory retained after exit: %v", err)
+	}
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{"turn_id":"both","ephemeral":true,"work_dir":"/workspace","command":"true"}`, 400},
+		{`{"turn_id":"chat","ephemeral":true,"command":"true"}`, 409},
+		{`{"turn_id":"missing","ephemeral":true,"command":"/missing"}`, 400},
+		{`{"turn_id":"invalid","ephemeral":true,"command":"dsh"}`, 400},
+	} {
+		c.request(t, "POST", "/runs", auth, strings.NewReader(tc.body), tc.status)
+	}
+	if files, err := os.ReadDir(tmp); err != nil || len(files) != 0 {
+		t.Fatalf("temporary files left behind: %v, %v", files, err)
+	}
+}
+
+func TestEphemeralCleanupOnCancellation(t *testing.T) {
+	c := setup(t)
+	t.Setenv("TMPDIR", t.TempDir())
+	c.start(t, contract.RunSpec{TurnID: "chat", Command: "/bin/sh", Ephemeral: true,
+		Args: []string{"-c", `trap '' TERM; printf %s "$PWD"; exec sleep 30`}})
+	resp := c.request(t, "GET", "/runs/chat/stream", auth, nil, 200)
+	defer resp.Body.Close()
+	stream := bufio.NewScanner(resp.Body)
+	dir := string(readChunk(t, stream).Data)
+	_, activeErr := os.Stat(dir)
+	c.request(t, "POST", "/runs/kill-tree/chat", auth, nil, 200)
+	exit := readChunk(t, stream)
+	if exit.ExitCode == nil || *exit.ExitCode != -1 || activeErr != nil {
+		t.Fatalf("unexpected cancellation: %+v, active directory error: %v", exit, activeErr)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("directory retained after cancellation: %v", err)
+	}
+}
+
+func TestEphemeralSessions(t *testing.T) {
+	c := setup(t)
+	home, tmp, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("PATH", bin)
+	const script = `#!/bin/sh
+set -eu
+sessions="${GROK_HOME:-${DSH_HOME}}/sessions"
+test -d "$sessions"
+test ! -L "$sessions"
+echo private > "$sessions/checkpoint"
+`
+	for _, name := range []string{"grok", "dsh"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		c.runOutput(t, contract.RunSpec{TurnID: name, Command: name, Args: []string{"headless"}, Ephemeral: true,
+			Env: map[string]string{"YUMIBOT_MCP_URL": "http://control/mcp"}})
+	}
+	for _, dir := range []string{home, tmp} {
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+			t.Fatalf("ephemeral sessions retained in %s: %v, %v", dir, files, err)
+		}
+	}
+}

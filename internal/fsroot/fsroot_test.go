@@ -409,3 +409,120 @@ func TestMediaAndSourceRejections(t *testing.T) {
 		}
 	}
 }
+
+func TestCloudSubdirAndReservedNamespace(t *testing.T) {
+	dir := t.TempDir()
+	legacy := workspace(t, dir)
+	const project = WorkspacesDir + "/proj-1"
+	if r, err := OpenSubdir(dir, project); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("opened missing workspace: %v, %v", r, err)
+	}
+	cloud, err := EnsureSubdir(dir, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cloud.Close()
+	file, err := cloud.CreateWrite("private.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(file, "project data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, open := range []func(string, string) (*Root, error){OpenSubdir, EnsureSubdir} {
+		r, err := open(dir, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		SafeSource(w, r, "private.txt")
+		r.Close()
+		if w.Code != 200 || w.Body.String() != "project data" {
+			t.Fatalf("scoped read: %d, %q", w.Code, w.Body.String())
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".workspaces-backup"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.MkdirAll("visible/.workspaces"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := legacy.ListDir(".")
+	if err != nil || len(entries) != 1 || entries[0].Name() != "visible" {
+		t.Fatalf("legacy listing: %v, %v", entries, err)
+	}
+	for _, name := range []string{WorkspacesDir, project, project + "/new", ".workspaces-other"} {
+		rejectDir(t, legacy, name)
+	}
+	for _, name := range []string{WorkspacesDir, project + "/private.txt", project + "/new", ".workspaces-backup", ".workspaces-new"} {
+		rejectFile(t, legacy, name)
+	}
+	for _, serve := range []func(http.ResponseWriter, *Root, string){
+		func(w http.ResponseWriter, r *Root, name string) { SafeSource(w, r, name) },
+		func(w http.ResponseWriter, r *Root, name string) { SafeImagePreview(w, r, name) },
+		func(w http.ResponseWriter, r *Root, name string) {
+			SafeMedia(w, httptest.NewRequest("GET", "/", nil), r, name)
+		},
+	} {
+		w := httptest.NewRecorder()
+		serve(w, legacy, project+"/private.txt")
+		if w.Code != http.StatusNotFound {
+			t.Errorf("reserved file exposed: %d", w.Code)
+		}
+	}
+}
+
+func TestSubdirRejectsTraversalAndSymlinkReplacement(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	const project = WorkspacesDir + "/proj-1"
+	reject := func(name string) {
+		t.Helper()
+		for _, open := range []func(string, string) (*Root, error){OpenSubdir, EnsureSubdir} {
+			if root, err := open(dir, name); err == nil {
+				root.Close()
+				t.Errorf("accepted subdir %q", name)
+			}
+		}
+	}
+	for _, name := range []string{"", ".", "..", outside, "../other", ".workspaces/../other", "a//b", "a/./b", "a\\b"} {
+		reject(name)
+	}
+	space := filepath.Join(dir, WorkspacesDir)
+	if err := os.Symlink(outside, space); err != nil {
+		t.Fatal(err)
+	}
+	reject(project)
+	if err := os.Remove(space); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := EnsureSubdir(dir, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	original, moved := filepath.Join(dir, project), filepath.Join(space, "moved")
+	if err := os.Rename(original, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, original); err != nil {
+		t.Fatal(err)
+	}
+	reject(project)
+	reject(project + "/child")
+	if err := os.Symlink("moved", filepath.Join(space, "inside")); err != nil {
+		t.Fatal(err)
+	}
+	reject(WorkspacesDir + "/inside")
+	if err := pinned.MkdirAll("still-here"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(moved, "still-here")); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("wrote through a symlink: %v, %v", entries, err)
+	}
+}

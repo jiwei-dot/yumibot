@@ -79,7 +79,10 @@ Authorization = "Bearer ${XAI_API_KEY}"
 `
 
 // Keep checkpoints outside credential directories and per-run configuration.
-func linkSessions(dir, name string) error {
+func prepareSessions(dir, name string, private bool) error {
+	if private {
+		return os.Mkdir(filepath.Join(dir, "sessions"), 0700)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -91,13 +94,13 @@ func linkSessions(dir, name string) error {
 	return os.Symlink(sessions, filepath.Join(dir, "sessions"))
 }
 
-func prepareGrok(cmd *exec.Cmd, delegate bool) (func(), error) {
+func prepareGrok(cmd *exec.Cmd, spec contract.RunSpec) (func(), error) {
 	dir, err := os.MkdirTemp("", "yumibot-grok-")
 	if err != nil {
 		return nil, err
 	}
 	cleanup := func() { os.RemoveAll(dir) }
-	if err = linkSessions(dir, "grok-sessions"); err == nil && delegate {
+	if err = prepareSessions(dir, "grok-sessions", spec.Ephemeral); err == nil && spec.Env["YUMIBOT_MCP_URL"] != "" {
 		err = os.WriteFile(filepath.Join(dir, "config.toml"), []byte(grokMCP), 0600)
 	}
 	if err != nil {
@@ -156,11 +159,7 @@ func prepareDSH(cmd *exec.Cmd, spec contract.RunSpec) (func(), error) {
 		return nil, err
 	}
 	cleanup := func() { os.RemoveAll(dir) }
-	if spec.ParentTurnID == "" {
-		err = linkSessions(dir, "dsh-sessions")
-	} else {
-		err = os.Mkdir(filepath.Join(dir, "sessions"), 0700)
-	}
+	err = prepareSessions(dir, "dsh-sessions", spec.Ephemeral || spec.ParentTurnID != "")
 	patch := dshPatch
 	if spec.Env["YUMIBOT_MCP_URL"] != "" {
 		patch += dshMCP
@@ -178,10 +177,29 @@ func prepareDSH(cmd *exec.Cmd, spec contract.RunSpec) (func(), error) {
 	return cleanup, nil
 }
 
+func (s *runner) openWorkDir(workDir string) (*os.File, error) {
+	// Some CLIs also receive the original path in argv. Don't let ".."
+	// resolve differently there when a component is a symlink.
+	rel, err := filepath.Rel(s.workspace, filepath.Clean(workDir))
+	if err != nil || !filepath.IsLocal(rel) || slices.Contains(strings.Split(workDir, "/"), "..") {
+		return nil, os.ErrInvalid
+	}
+	root, err := os.OpenRoot(s.workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := root.MkdirAll(rel, 0700); err != nil {
+		return nil, err
+	}
+	return root.OpenFile(rel, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+}
+
 func (s *runner) start(w http.ResponseWriter, r *http.Request) {
 	var spec contract.RunSpec
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 	if err != nil || json.Unmarshal(body, &spec) != nil || spec.Command == "" ||
+		(spec.Ephemeral && spec.WorkDir != "") ||
 		spec.TurnID == "" || spec.TurnID == "." || spec.TurnID == ".." || strings.Contains(spec.TurnID, "/") {
 		http.Error(w, "invalid run", http.StatusBadRequest)
 		return
@@ -200,15 +218,45 @@ func (s *runner) start(w http.ResponseWriter, r *http.Request) {
 	for key, value := range spec.Env {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
+	switch {
+	case spec.Ephemeral:
+		cmd.Dir, err = os.MkdirTemp("", "yumibot-ephemeral-")
+		if err != nil {
+			http.Error(w, "cannot prepare temporary directory", http.StatusBadRequest)
+			return
+		}
+		cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
+			return strings.HasPrefix(entry, "DISPLAY=") || strings.HasPrefix(entry, "XAUTHORITY=")
+		})
+	case spec.WorkDir != "":
+		dir, err := s.openWorkDir(spec.WorkDir)
+		if err != nil {
+			http.Error(w, "invalid working directory", http.StatusBadRequest)
+			return
+		}
+		defer dir.Close()
+		// Linux chdir runs before exec closes this descriptor. Pin the
+		// validated directory through Start even if its name is replaced.
+		cmd.Dir = fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
+	}
 	cmd.Stdout, cmd.Stderr = output{s, p, "stdout"}, output{s, p, "stderr"}
-	cleanup := func() {}
+	var cleanupCLI func()
 	switch spec.Command {
 	case "grok":
-		cleanup, err = prepareGrok(cmd, spec.Env["YUMIBOT_MCP_URL"] != "")
+		cleanupCLI, err = prepareGrok(cmd, spec)
 	case "dsh":
-		cleanup, err = prepareDSH(cmd, spec)
+		cleanupCLI, err = prepareDSH(cmd, spec)
+	}
+	cleanup := func() {
+		if cleanupCLI != nil {
+			cleanupCLI()
+		}
+		if spec.Ephemeral {
+			os.RemoveAll(cmd.Dir)
+		}
 	}
 	if err != nil {
+		cleanup()
 		http.Error(w, "cannot prepare command", http.StatusBadRequest)
 		return
 	}

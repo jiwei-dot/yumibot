@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"encoding/json"
 	"iter"
 	"strconv"
@@ -11,7 +12,7 @@ import (
 
 type Codex struct{}
 
-const delegationGuidance = "Use YumiBot MCP for cross-model subagents. Search deferred tools for orchestrator_capabilities, then use delegate_task and task_status, wait_task or cancel_task. Never probe local CLIs, logins or credentials for provider availability."
+const mcpGuidance = "Search YumiBot MCP for available tools, including delegation, human handoff and local workspace tools. For cross-model subagents, call orchestrator_capabilities before delegate_task and use task_status, wait_task or cancel_task as needed. Never probe local CLIs, logins or credentials for provider availability. When request_human_handoff is available and the user must act, call it and end the turn after acknowledgement."
 
 func (Codex) Kind() contract.EngineKind { return contract.EngineCodex }
 
@@ -33,8 +34,12 @@ func (Codex) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 	spec.Env["CODEX_API_KEY"] = in.Lease.Token
 	if in.SessionID == "" {
 		spec.Args = append(spec.Args, "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
-			"--no-subagents", "--no-read-memories", "-C", "/workspace")
+			"--no-subagents", "--no-read-memories")
+		if !in.Ephemeral {
+			spec.Args = append(spec.Args, "-C", cmp.Or(in.WorkDir, "/workspace"))
+		}
 	} else {
+		// exec resume inherits the runner's working directory.
 		spec.Args = append(spec.Args, "resume", "--json", "--dangerously-bypass-approvals-and-sandbox")
 	}
 	if in.Turn.Effort != "" {
@@ -47,7 +52,7 @@ func (Codex) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
 		spec.Env["CODEX_MCP_TOKEN"] = in.Lease.Token
 		spec.Args = append(spec.Args, "-c", "mcp_servers.yumibot.url="+strconv.Quote(in.DelegateURL),
 			"-c", `mcp_servers.yumibot.bearer_token_env_var="CODEX_MCP_TOKEN"`,
-			"-c", "developer_instructions="+strconv.Quote(delegationGuidance))
+			"-c", "developer_instructions="+strconv.Quote(mcpGuidance))
 	}
 	if in.SessionID != "" {
 		spec.Args = append(spec.Args, in.SessionID)

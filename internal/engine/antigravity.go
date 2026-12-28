@@ -28,6 +28,7 @@ await pipeline(response.body, process.stdout);
 `
 
 func (Antigravity) BuildRunSpec(in contract.RunBuildInput) (contract.RunSpec, error) {
+	in.WorkDir = "" // Text-only gateway requests have no Cloud Workspace.
 	spec, err := runSpec(in, "node", "--input-type=module", "-e", antigravityRequest)
 	if err != nil {
 		return spec, err

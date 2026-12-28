@@ -67,6 +67,7 @@ func runSpec(in contract.RunBuildInput, command string, args ...string) (contrac
 	}
 	return contract.RunSpec{
 		TurnID: in.Turn.ID, RootTurnID: in.Turn.RootTurnID, ParentTurnID: in.Turn.ParentTurnID,
+		WorkDir: in.WorkDir, Ephemeral: in.Ephemeral,
 		Command: command, Args: args, Env: make(map[string]string),
 	}, nil
 }
