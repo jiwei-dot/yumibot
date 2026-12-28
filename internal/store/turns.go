@@ -39,6 +39,12 @@ func (s *Store) CreateTurn(ctx context.Context, t contract.Turn, prompt string, 
 		return control.ErrInvalidRequest
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
+		// Serialize admission with workspace deletion and device revocation.
+		if t.Workspace != nil {
+			if err := checkWorkspace(ctx, tx, t.UserID, *t.Workspace); err != nil {
+				return err
+			}
+		}
 		if t.ResumeOfTurnID != "" || t.ReviewOfTurnID != "" {
 			// Recheck the source under the writer lock after provisioning.
 			var valid bool

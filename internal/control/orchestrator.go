@@ -45,7 +45,9 @@ type Config struct {
 	Resolve func(hint contract.EngineKind, mode string) (contract.EngineRunner, string, error)
 	// ResolveReview selects a healthy alternate engine without enabling manual selection.
 	ResolveReview func(context.Context, contract.EngineKind, string) (contract.EngineRunner, string, error)
-	Workspace     func(userID string) (*fsroot.Root, error)
+	// ResolveAuto optionally filters auto and review candidates by workspace.
+	ResolveAuto func(context.Context, contract.EngineKind, contract.WorkspaceKind) (contract.EngineRunner, string, error)
+	Workspace   func(userID string) (*fsroot.Root, error)
 	// History loads the target engine's checkpoint before inserting the new prompt.
 	History func(context.Context, contract.Turn) (Handoff, error)
 	// Emit receives only C5 projections. It must be safe for concurrent turns.
@@ -60,11 +62,12 @@ type rootSlot struct {
 }
 
 type Orchestrator struct {
-	cfg       Config
-	rootsMu   sync.Mutex
-	snapshots map[*task]bool                 // true if another root overlapped in this sandbox
-	roots     map[string]map[string]rootSlot // user -> root
-	tasks     sync.Map                       // turn ID -> *task, including completed children until root exit
+	localBridge contract.LocalBridge
+	cfg         Config
+	rootsMu     sync.Mutex
+	snapshots   map[*task]bool                 // true if another root overlapped in this sandbox
+	roots       map[string]map[string]rootSlot // user -> root
+	tasks       sync.Map                       // turn ID -> *task, including completed children until root exit
 }
 
 func NewOrchestrator(cfg Config) *Orchestrator {
@@ -101,6 +104,8 @@ type turnPrompt struct {
 }
 
 var (
+	ErrDeviceOffline       = policy.ErrDeviceOffline
+	ErrWorkspaceEngine     = policy.ErrWorkspaceEngine
 	ErrConcurrencyExceeded = policy.ErrConcurrencyExceeded
 	ErrUserDisabled        = policy.ErrUserDisabled
 	ErrForbidden           = errors.New("turn access denied")
@@ -203,6 +208,7 @@ type task struct {
 	stopOnce    sync.Once
 	stopping    bool // guarded by tree.mu
 	grace       *time.Timer
+	cloudDir    string
 	workspace   *fsroot.Root
 	baseline    fsroot.Snapshot
 	done        chan struct{}
@@ -278,7 +284,13 @@ func (o *Orchestrator) StartRootTurn(ctx context.Context, req RootRequest) (cont
 	if err := o.start(ctx, t, prompt); err != nil {
 		return contract.Turn{}, err
 	}
-	return t.turn, nil
+	// The copy returned to callers must not alias a live MCP binding.
+	turn := t.turn
+	if turn.Workspace != nil {
+		ref := *turn.Workspace
+		turn.Workspace = &ref
+	}
+	return turn, nil
 }
 
 func (o *Orchestrator) start(ctx context.Context, t *task, prompt turnPrompt) error {
@@ -338,22 +350,39 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	} else if _, err := o.validateSelection(ctx, p, t.turn.RequestedMode, t.turn.Effort); err != nil {
 		return nil, err
 	}
+	if err := o.resolveWorkspace(ctx, t); err != nil {
+		return nil, err
+	}
+	kind := t.workspaceKind()
 	var engine contract.EngineRunner
 	var model string
 	var err error
+	var exclude contract.EngineKind
 	if t.turn.ReviewOfTurnID != "" {
-		if o.cfg.ResolveReview == nil || prompt.reviewSource == "" {
+		if prompt.reviewSource == "" {
 			return nil, ErrInvalidRequest
 		}
-		engine, model, err = o.cfg.ResolveReview(ctx, prompt.reviewSource, t.turn.RequestedMode)
-		if err == nil && engine.Kind() == prompt.reviewSource {
+		exclude = prompt.reviewSource
+	}
+	switch {
+	case t.turn.RequestedMode == "auto" && o.cfg.ResolveAuto != nil && (kind == contract.WorkspaceCloud || kind == contract.WorkspaceLocal):
+		engine, model, err = o.cfg.ResolveAuto(ctx, exclude, kind)
+	case exclude != "":
+		if o.cfg.ResolveReview == nil {
 			return nil, ErrInvalidRequest
 		}
-	} else {
+		engine, model, err = o.cfg.ResolveReview(ctx, exclude, t.turn.RequestedMode)
+	default:
 		engine, model, err = o.cfg.Resolve("", t.turn.RequestedMode)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if exclude != "" && engine.Kind() == exclude {
+		return nil, ErrInvalidRequest
+	}
+	if !SupportsWorkspace(engine.Kind(), kind) {
+		return nil, ErrWorkspaceEngine
 	}
 	t.turn.Engine, t.turn.Model, t.turn.Status = engine.Kind(), model, contract.TurnRunning
 	t.turn.CreatedAt = time.Now().UTC()
@@ -390,6 +419,10 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	var delegateURL string
 	if t.parent == nil {
 		scopes = append(scopes, contract.ScopeHumanHandoff)
+		if kind == contract.WorkspaceLocal {
+			scopes = append(scopes, contract.ScopeLocalWorkspace)
+			prompt.engine = localGuidance(turn.Workspace) + prompt.engine
+		}
 		delegateURL = o.cfg.DelegateURL
 	}
 	if p.AllowMultiAgent {
@@ -410,12 +443,20 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	}
 	t.leaseToken = lease.Token
 	session, input := BuildHandoff(history, prompt.engine)
-	spec, err := engine.BuildRunSpec(contract.RunBuildInput{
+	build := contract.RunBuildInput{
 		Turn: turn, Prompt: input, SessionID: session,
 		GatewayURL: o.cfg.GatewayURL, DelegateURL: delegateURL, Lease: lease,
-	})
+		Ephemeral: kind == contract.WorkspaceNone || kind == contract.WorkspaceLocal,
+	}
+	if t.cloudDir != "" {
+		build.WorkDir = "/workspace/" + t.cloudDir
+	}
+	spec, err := engine.BuildRunSpec(build)
 	if err != nil {
 		return nil, err
+	}
+	if kind != "" {
+		spec.WorkDir, spec.Ephemeral = build.WorkDir, build.Ephemeral
 	}
 	spec.TurnID, spec.ParentTurnID, spec.RootTurnID = turn.ID, turn.ParentTurnID, turn.RootTurnID
 	if t.parent != nil {
@@ -428,8 +469,10 @@ func (o *Orchestrator) launch(ctx context.Context, t *task, prompt turnPrompt) (
 	defer cancelStart()
 	stop := context.AfterFunc(t.ctx, cancelStart)
 	defer stop()
-	if t.parent == nil && o.cfg.Workspace != nil {
-		o.beginSnapshot(startCtx, t)
+	if t.parent == nil && !build.Ephemeral && o.cfg.Workspace != nil {
+		if err := o.beginSnapshot(startCtx, t); err != nil {
+			return nil, err
+		}
 	}
 	o.tasks.Store(turn.ID, t)
 	if err := startCtx.Err(); err != nil {
@@ -651,7 +694,7 @@ func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string
 		}
 	}
 	terminal.Status = t.result.Status
-	if t.parent == nil && o.cfg.Workspace != nil {
+	if t.workspace != nil {
 		terminal.Deliverables = o.finishSnapshot(ctx, t, token)
 	}
 	t.err = errors.Join(t.err, o.record(ctx, t, terminal))
@@ -740,30 +783,39 @@ func (o *Orchestrator) cancelRoots(ctx context.Context, userID, threadID string)
 
 // Track the whole interval, including both walks. Even if a shorter run
 // finishes first, neither root can claim files from the shared workspace.
-func (o *Orchestrator) beginSnapshot(ctx context.Context, t *task) {
+func (o *Orchestrator) beginSnapshot(ctx context.Context, t *task) error {
+	workspace, err := o.cfg.Workspace(t.turn.UserID)
+	if err != nil {
+		if t.cloudDir != "" {
+			return err
+		}
+		return nil
+	}
+	if t.cloudDir != "" {
+		if err := workspace.MkdirAll(t.cloudDir); err != nil {
+			workspace.Close()
+			return err
+		}
+	}
+	t.workspace = workspace
 	o.rootsMu.Lock()
 	o.snapshots[t] = false
 	for other := range o.snapshots {
-		if other != t && other.turn.SandboxID == t.turn.SandboxID {
+		if other != t && other.turn.SandboxID == t.turn.SandboxID && other.cloudDir == t.cloudDir {
 			o.snapshots[t], o.snapshots[other] = true, true
 		}
 	}
 	o.rootsMu.Unlock()
-	workspace, err := o.cfg.Workspace(t.turn.UserID)
-	if err == nil {
-		t.workspace = workspace
-		t.baseline, _ = workspace.Snapshot(ctx)
-	}
+	t.baseline = t.snapshot(ctx)
+	return nil
 }
 
 func (o *Orchestrator) finishSnapshot(ctx context.Context, t *task, token string) []contract.DeliverableFile {
 	var after fsroot.Snapshot
-	if t.workspace != nil {
-		if t.baseline != nil {
-			after, _ = t.workspace.Snapshot(ctx)
-		}
-		t.workspace.Close()
+	if t.baseline != nil {
+		after = t.snapshot(ctx)
 	}
+	t.workspace.Close()
 	o.rootsMu.Lock()
 	overlap := o.snapshots[t]
 	delete(o.snapshots, t)

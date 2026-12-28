@@ -24,6 +24,8 @@ func (Projector) Project(p contract.ProductPolicy, in contract.ProjectionInput) 
 }
 
 var (
+	ErrDeviceOffline       = errors.New("local device is offline or the selected root is not mounted")
+	ErrWorkspaceEngine     = errors.New("selected engine does not support this workspace")
 	ErrModelNotAllowed     = errors.New("model selection not allowed")
 	ErrUserDisabled        = errors.New("user disabled")
 	ErrConcurrencyExceeded = errors.New("active root limit reached")
@@ -221,6 +223,10 @@ func projectError(p contract.ProductPolicy, err error) *contract.ProjectedError 
 		}
 	}
 	switch {
+	case errors.Is(err, ErrDeviceOffline):
+		return &contract.ProjectedError{Code: "device_offline", Message: "The local device is offline or the selected folder is no longer mounted."}
+	case errors.Is(err, ErrWorkspaceEngine):
+		return &contract.ProjectedError{Code: "workspace_unsupported", Message: "Choose an available model that supports this workspace."}
 	case errors.Is(err, ErrUserDisabled):
 		return projectDenial(&contract.TurnDenial{Code: contract.ErrCodeUserDisabled})
 	case errors.Is(err, ErrConcurrencyExceeded):

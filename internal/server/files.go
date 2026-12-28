@@ -1,13 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"io"
+	"io/fs"
+	"mime"
 	"net/http"
 	"path"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/google/uuid"
@@ -42,69 +46,142 @@ func (s *Server) workspace(id string) (*fsroot.Root, error) {
 }
 
 func (s *Server) files(w http.ResponseWriter, r *http.Request, u store.User) error {
-	root, err := s.workspace(u.ID)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	name := r.URL.Query().Get("path")
-	if name == "" {
+	q := r.URL.Query()
+	action := path.Base(r.URL.Path)
+	name := q.Get("path")
+	if action == "files" && name == "" {
 		name = "."
 	}
-	files, err := root.ListDir(name)
-	if err != nil {
-		return control.ErrInvalidRequest
+	kind := contract.WorkspaceKind(q.Get("workspace_kind"))
+	if kind == contract.WorkspaceNone {
+		if action != "files" {
+			return sql.ErrNoRows
+		}
+		reply(w, 200, object{"path": name, "entries": []contract.LocalEntry{}})
+		return nil
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Name() < files[j].Name() })
-	entries := make([]object, 0, len(files))
-	for _, file := range files {
-		info, err := file.Info()
+	// Validate before prefixing. Cleaning a traversal after joining could move
+	// a lookup into a sibling project or back into the legacy workspace.
+	if !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00") {
+		if action == "files" {
+			return control.ErrInvalidRequest
+		}
+		return sql.ErrNoRows
+	}
+	rel := name
+	var prefix string
+	switch kind {
+	case "":
+		if q.Has("workspace_id") || q.Has("device_id") || q.Has("root_id") {
+			return control.ErrInvalidRequest
+		}
+	case contract.WorkspaceLocal:
+		return s.localFiles(w, r, u.ID, q.Get("device_id"), q.Get("root_id"), action, name)
+	case contract.WorkspaceCloud:
+		ws, err := s.db.GetCloudWorkspace(r.Context(), u.ID, q.Get("workspace_id"))
 		if err != nil {
 			return err
 		}
-		entries = append(entries, object{"name": file.Name(), "is_dir": file.IsDir(), "size_bytes": info.Size()})
+		prefix = ".workspaces/" + ws.DirName
+		rel = prefix
+		if name != "." {
+			rel += "/" + name
+		}
+	default:
+		return control.ErrInvalidRequest
 	}
+	root, err := s.workspace(u.ID)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	switch action {
+	case "files":
+		if prefix != "" && name == "." {
+			if err := root.MkdirAll(prefix); err != nil {
+				return control.ErrInvalidRequest
+			}
+		}
+		files, err := root.ListDir(rel)
+		if err != nil {
+			return control.ErrInvalidRequest
+		}
+		entries := make([]contract.LocalEntry, 0, len(files))
+		for _, file := range files {
+			info, err := file.Info()
+			if err != nil {
+				return err
+			}
+			entries = append(entries, contract.LocalEntry{Name: file.Name(), IsDir: file.IsDir(), SizeBytes: info.Size()})
+		}
+		replyDirectory(w, name, entries)
+	case "download":
+		fsroot.SafeDownload(w, root, rel)
+	case "preview":
+		fsroot.SafeImagePreview(w, root, rel)
+	case "media":
+		fsroot.SafeMedia(w, r, root, rel)
+	case "source":
+		fsroot.SafeSource(w, root, rel)
+	}
+	return nil
+}
+
+func replyDirectory(w http.ResponseWriter, name string, entries []contract.LocalEntry) {
+	if entries == nil {
+		entries = []contract.LocalEntry{}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	reply(w, 200, object{"path": name, "entries": entries})
-	return nil
 }
 
-func (s *Server) download(w http.ResponseWriter, r *http.Request, u store.User) error {
-	root, err := s.workspace(u.ID)
-	if err != nil {
+func (s *Server) localFiles(w http.ResponseWriter, r *http.Request, user, device, root, action, name string) error {
+	ctx := r.Context()
+	if _, err := s.db.GetLocalDevice(ctx, user, device); err != nil {
 		return err
 	}
-	defer root.Close()
-	fsroot.SafeDownload(w, root, r.URL.Query().Get("path"))
-	return nil
-}
-
-func (s *Server) preview(w http.ResponseWriter, r *http.Request, u store.User) error {
-	root, err := s.workspace(u.ID)
-	if err != nil {
+	if _, err := control.MountedRoot(s.localBridge, user, device, root); err != nil {
 		return err
 	}
-	defer root.Close()
-	fsroot.SafeImagePreview(w, root, r.URL.Query().Get("path"))
-	return nil
-}
-
-func (s *Server) media(w http.ResponseWriter, r *http.Request, u store.User) error {
-	root, err := s.workspace(u.ID)
-	if err != nil {
-		return err
+	if action == "files" {
+		entries, err := s.localBridge.ListDir(ctx, user, device, root, name)
+		if err != nil {
+			return sql.ErrNoRows
+		}
+		replyDirectory(w, name, entries)
+		return nil
 	}
-	defer root.Close()
-	fsroot.SafeMedia(w, r, root, r.URL.Query().Get("path"))
-	return nil
-}
-
-func (s *Server) source(w http.ResponseWriter, r *http.Request, u store.User) error {
-	root, err := s.workspace(u.ID)
-	if err != nil {
-		return err
+	var limit int64 = 128 << 20
+	switch action {
+	case "preview":
+		limit = 16 << 20
+	case "source":
+		limit = 2 << 20
 	}
-	defer root.Close()
-	fsroot.SafeSource(w, root, r.URL.Query().Get("path"))
+	data, _, err := s.localBridge.ReadFile(ctx, user, device, root, name, limit)
+	if err != nil {
+		return sql.ErrNoRows
+	}
+	if int64(len(data)) > limit {
+		return errLarge
+	}
+	// Neither the extension nor a device-supplied MIME type can opt a file
+	// into active content on the application origin.
+	contentType := "application/octet-stream"
+	if action == "source" {
+		contentType = "text/plain; charset=utf-8"
+	} else if action == "preview" || action == "media" {
+		detected := http.DetectContentType(data)
+		switch detected {
+		case "image/png", "image/jpeg", "image/gif", "image/webp", "video/mp4", "video/webm", "audio/mpeg", "audio/ogg", "audio/wave":
+			contentType = detected
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(name)}))
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, path.Base(name), time.Time{}, bytes.NewReader(data))
 	return nil
 }
 

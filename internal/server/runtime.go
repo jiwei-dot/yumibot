@@ -95,13 +95,13 @@ func (s *Server) withAutoOrder(resolve resolver) resolver {
 		if hint != "" || mode != "auto" {
 			return resolve(hint, mode)
 		}
-		return s.resolveAuto(context.Background(), resolve, "")
+		return s.resolveAuto(context.Background(), resolve, "", "")
 	}
 }
 
 // Review auto-routing requires positive health information. Ordinary auto
 // routing retains the configured fallback when discovery is unavailable.
-func (s *Server) resolveAuto(ctx context.Context, resolve resolver, exclude contract.EngineKind) (contract.EngineRunner, string, error) {
+func (s *Server) resolveAuto(ctx context.Context, resolve resolver, exclude contract.EngineKind, workspace contract.WorkspaceKind) (contract.EngineRunner, string, error) {
 	cfg, err := s.db.RuntimeSettings(ctx)
 	if err != nil {
 		return nil, "", err
@@ -109,12 +109,15 @@ func (s *Server) resolveAuto(ctx context.Context, resolve resolver, exclude cont
 	available := s.admin.availableEngines(ctx)
 	for _, name := range cfg.AutoEngineOrder {
 		kind := contract.EngineKind(name)
-		if kind == exclude || (available != nil || exclude != "") && !slices.Contains(available, kind) {
+		if !control.SupportsWorkspace(kind, workspace) || kind == exclude || (available != nil || exclude != "") && !slices.Contains(available, kind) {
 			continue
 		}
-		if runner, model, err := resolve("", name); err == nil && (exclude == "" || runner.Kind() == kind) {
+		if runner, model, err := resolve("", name); err == nil && control.SupportsWorkspace(runner.Kind(), workspace) && (exclude == "" || runner.Kind() == kind) {
 			return runner, model, nil
 		}
+	}
+	if workspace == contract.WorkspaceLocal || workspace == contract.WorkspaceCloud {
+		return nil, "", control.ErrWorkspaceEngine
 	}
 	if exclude != "" {
 		return nil, "", control.ErrInvalidRequest
@@ -125,7 +128,7 @@ func (s *Server) resolveAuto(ctx context.Context, resolve resolver, exclude cont
 func (s *Server) reviewResolver(resolve resolver) func(context.Context, contract.EngineKind, string) (contract.EngineRunner, string, error) {
 	return func(ctx context.Context, source contract.EngineKind, mode string) (contract.EngineRunner, string, error) {
 		if mode == "auto" {
-			return s.resolveAuto(ctx, resolve, source)
+			return s.resolveAuto(ctx, resolve, source, "")
 		}
 		// The orchestrator already checked the exact model and effort against
 		// the live catalog. Also verify the engine returned by the registry.

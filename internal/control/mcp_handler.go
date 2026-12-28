@@ -33,7 +33,13 @@ var tools = json.RawMessage(`[
  {"name":"task_status","description":"Check a delegated subagent without waiting. Returns child agent status, engine, model, effort and finished summary or error.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}},
  {"name":"wait_task","description":"Wait for all selected async subagents and return each child agent answer or error.","inputSchema":{"type":"object","required":["task_ids"],"properties":{"task_ids":{"type":"array","items":{"type":"string"},"minItems":1}}}},
  {"name":"cancel_task","description":"Cancel a delegated subagent and all its descendant child agents, including cross-model work.","inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}},
- {"name":"request_human_handoff","description":"Ask the user to perform a desktop action or confirm a step. Conclude the turn immediately after acknowledgement.","inputSchema":{"type":"object","required":["reason","instruction"],"properties":{"reason":{"type":"string","minLength":1,"maxLength":160},"instruction":{"type":"string","minLength":1,"maxLength":800},"open_desktop":{"type":"boolean","default":true}}}}
+ {"name":"request_human_handoff","description":"Ask the user to perform a desktop action or confirm a step. Conclude the turn immediately after acknowledgement.","inputSchema":{"type":"object","required":["reason","instruction"],"properties":{"reason":{"type":"string","minLength":1,"maxLength":160},"instruction":{"type":"string","minLength":1,"maxLength":800},"open_desktop":{"type":"boolean","default":true}}}},
+ {"name":"local_list","description":"List entries relative to the mounted local root.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}},
+ {"name":"local_read","description":"Read local text and its SHA-256 digest.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"integer"}},"additionalProperties":false,"required":["path"]}},
+ {"name":"local_search","description":"Find matching lines in local files.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"max_results":{"type":"integer"}},"additionalProperties":false,"required":["query"]}},
+ {"name":"local_write","description":"Create or replace local text. Supply expected_sha256 to guard against concurrent changes.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_sha256":{"type":"string"},"create_dirs":{"type":"boolean"}},"additionalProperties":false,"required":["path","content"]}},
+ {"name":"local_patch","description":"Replace matching local text. Supply expected_sha256 to guard against concurrent changes.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"expected_sha256":{"type":"string"}},"additionalProperties":false,"required":["path","old_text","new_text"]}},
+ {"name":"local_mkdir","description":"Create a directory in the local root.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false,"required":["path"]}}
 ]`)
 
 type object = map[string]any
@@ -85,12 +91,34 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 		scope = contract.ScopeDelegateTask
 		if req.Params.Name == "request_human_handoff" {
 			scope = contract.ScopeHumanHandoff
+		} else if strings.HasPrefix(req.Params.Name, "local_") {
+			scope = contract.ScopeLocalWorkspace
 		}
 	}
 	parent, claims, err := o.liveLease(ctx, token, scope)
+	if err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	delegate := o.cfg.Policy().AllowMultiAgent && slices.Contains(claims.Scopes, contract.ScopeDelegateTask)
-	handoff := err == nil && parent.parent == nil && slices.Contains(claims.Scopes, contract.ScopeHumanHandoff)
-	if err != nil || (!handoff && !delegate) || (scope == contract.ScopeHumanHandoff && !handoff) || (scope == contract.ScopeDelegateTask && !delegate) {
+	handoff := parent.parent == nil && slices.Contains(claims.Scopes, contract.ScopeHumanHandoff)
+	var local contract.WorkspaceAccessMode
+	if (req.Method == "tools/list" || scope == contract.ScopeLocalWorkspace) && parent.parent == nil && parent.workspaceKind() == contract.WorkspaceLocal && slices.Contains(claims.Scopes, contract.ScopeLocalWorkspace) {
+		local = o.localAccess(ctx, claims.UserID, parent.turn.Workspace)
+	}
+	allowed := func(name string) bool {
+		switch name {
+		case "request_human_handoff":
+			return handoff
+		case "local_list", "local_read", "local_search":
+			return local != ""
+		case "local_write", "local_patch", "local_mkdir":
+			return local == contract.WorkspaceReadWrite
+		default:
+			return delegate && !strings.HasPrefix(name, "local_")
+		}
+	}
+	if (!handoff && !delegate && local == "") || (req.Method == "tools/call" && !allowed(req.Params.Name)) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -122,7 +150,7 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 			if json.Unmarshal(raw, &tool) != nil {
 				continue
 			}
-			if tool.Name == "request_human_handoff" && handoff || tool.Name != "request_human_handoff" && delegate {
+			if allowed(tool.Name) {
 				visible = append(visible, raw)
 			}
 		}
@@ -131,6 +159,8 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 		var result any
 		args := req.Params.Arguments
 		switch req.Params.Name {
+		case "local_list", "local_read", "local_search", "local_write", "local_patch", "local_mkdir":
+			result, err = o.callLocal(ctx, parent, claims.UserID, req.Params.Name, args)
 		case "request_human_handoff":
 			err = o.requestHandoff(parent, args)
 			result = object{"accepted": true, "message": "Handoff accepted. Conclude this turn immediately and wait for the user."}
@@ -167,6 +197,10 @@ func (o *Orchestrator) serveMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			var typeErr *json.UnmarshalTypeError
+			if errors.Is(err, ErrWorkspaceEngine) {
+				fail(-32602, ErrWorkspaceEngine.Error())
+				return
+			}
 			if errors.Is(err, policy.ErrModelNotAllowed) {
 				fail(-32602, policy.ErrModelNotAllowed.Error())
 				return
