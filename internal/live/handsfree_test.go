@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -37,12 +38,17 @@ type speechServer struct {
 	starts   chan speechPeer
 	controls chan contract.LiveClientEvent
 	samples  atomic.Int64
+	offline  atomic.Bool
 }
 
 func serveSpeech(t *testing.T) *speechServer {
 	t.Helper()
 	a := &speechServer{starts: make(chan speechPeer, 8), controls: make(chan contract.LiveClientEvent, 16)}
 	a.addr = proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if a.offline.Load() {
+			http.Error(w, "ASR offline", http.StatusServiceUnavailable)
+			return
+		}
 		up := websocket.Upgrader{}
 		c, err := up.Upgrade(w, r, nil)
 		if err != nil {
@@ -180,6 +186,83 @@ listen:
 	}
 }
 
+func TestHandsFreeIgnoredFinalKeepsActiveVision(t *testing.T) {
+	a := serveSpeech(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		prompt, _ := modelInput(t, r)
+		if strings.HasSuffix(prompt, "背景音") {
+			tool(w, `{"action":"ignore"}`)
+			return
+		}
+		close(entered)
+		select {
+		case <-release:
+			tool(w, `{"action":"click","x":5,"y":6,"done":true}`)
+		case <-r.Context().Done():
+			t.Error("ambient speech canceled the original task")
+		}
+	})
+	f := newFixture(t, Config{ASRURL: a.addr, ProxyURL: model}, "")
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	peer := a.start(t, c, "continuous", "active")
+	send(t, c, "utterance", "打开文件")
+	receive(t, entered)
+	epoch := receive(t, f.resets)
+	peer.result(t, "背景音", true)
+	if ev := readUntil(t, c, "transcript"); !ev.Final || ev.ControlEpoch != epoch || len(f.resets) != 0 {
+		t.Fatal(ev)
+	}
+	close(release)
+	if act := receive(t, f.actions); act.ControlEpoch != epoch {
+		t.Fatal(act)
+	}
+	readUntil(t, c, "idle")
+}
+
+func TestHandsFreeSteeringRechecksDesktopAfterBargeIn(t *testing.T) {
+	a := serveSpeech(t)
+	entered, canceled := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int64
+	model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		prompt, _ := modelInput(t, r)
+		switch calls.Add(1) {
+		case 1:
+			close(entered)
+			<-r.Context().Done()
+			close(canceled)
+		case 2:
+			// A plan captured while the first turn still owns the desktop
+			// must never be executed after it is interrupted.
+			tool(w, `{"action":"click","x":7,"y":8,"done":true}`)
+		case 3:
+			if !strings.Contains(prompt, `"steeringHistory":["换成杭州"]`) {
+				t.Error("missing or duplicated steering")
+			}
+			tool(w, `{"action":"scroll","delta_y":4,"done":true}`)
+		default:
+			t.Error("unexpected decision")
+		}
+	})
+	f := newFixture(t, Config{ASRURL: a.addr, ProxyURL: model}, "")
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	peer := a.start(t, c, "continuous", "active")
+	send(t, c, "utterance", "搜索上海天气")
+	receive(t, entered)
+	epoch := receive(t, f.resets)
+	peer.result(t, "换成杭州", true)
+	receive(t, canceled)
+	if ev := readUntil(t, c, "transcript"); !ev.Final || ev.Text != "换成杭州" || ev.ControlEpoch != epoch+1 {
+		t.Fatal(ev)
+	}
+	if act := receive(t, f.actions); act.DeltaY != 4 || act.ControlEpoch != epoch+1 {
+		t.Fatal(act)
+	}
+	readUntil(t, c, "idle")
+}
+
 func TestHandsFreeMultipleFinalsAndBargeIn(t *testing.T) {
 	a := serveSpeech(t)
 	entered, canceled := make(chan struct{}), make(chan struct{})
@@ -287,6 +370,63 @@ func TestHandsFreeConfirmationOnceAndCancel(t *testing.T) {
 	}
 }
 
+func TestHandsFreeRecoverySurvivesAudioStop(t *testing.T) {
+	a := serveSpeech(t)
+	a.offline.Store(true)
+	f := newFixture(t, Config{ASRURL: a.addr}, "")
+	c := f.dial(t)
+	check := func(available bool, listen string) contract.LiveServerEvent {
+		t.Helper()
+		ev := readUntil(t, c, "state")
+		if ev.ASRAvailable == nil || *ev.ASRAvailable != available || ev.ListenState != listen {
+			t.Fatal(ev)
+		}
+		return ev
+	}
+	epoch := check(false, "unavailable").ControlEpoch
+	a.offline.Store(false)
+	check(true, "off")
+	peer := a.start(t, c, "continuous", "original")
+	if ev := readUntil(t, c, "state"); ev.ListenState != "listening" {
+		t.Fatal(ev)
+	}
+	a.offline.Store(true)
+	peer.Close()
+	check(false, "unavailable")
+	send(t, c, "audio_stop", "")
+	if ev := readUntil(t, c, "state"); ev.ListenState != "off" || ev.ControlEpoch != epoch {
+		t.Fatal(ev)
+	}
+	a.offline.Store(false)
+	check(true, "off")
+	peer = a.start(t, c, "continuous", "resumed")
+	if err := c.WriteMessage(websocket.BinaryMessage, make([]byte, 1280)); err != nil {
+		t.Fatal(err)
+	}
+	send(t, c, "audio_commit", "")
+	if ev := receive(t, a.controls); ev.Type != "commit" || ev.UtteranceID != peer.id || a.samples.Load() != 640 {
+		t.Fatal(ev, a.samples.Load())
+	}
+	peer.result(t, "往下滚", true)
+	if act := receive(t, f.actions); act.DeltaY != 5 || act.ControlEpoch != epoch+1 {
+		t.Fatal(act)
+	}
+}
+
+func TestHandsFreeRetryBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mic := listener{session: &session{out: make(chan contract.LiveServerEvent, 8)}}
+		for _, seconds := range []time.Duration{1, 2, 4, 8, 10, 10} {
+			start := time.Now()
+			mic.disconnected()
+			mic.reset()
+			if elapsed := (<-mic.retry).Sub(start); elapsed != seconds*time.Second {
+				t.Fatal(elapsed)
+			}
+		}
+	})
+}
+
 func TestHandsFreeSingleTimeoutAndReconnect(t *testing.T) {
 	a := serveSpeech(t)
 	f := newFixture(t, Config{ASRURL: a.addr}, "")
@@ -387,22 +527,66 @@ func TestHandsFreeIgnoreRestoresMemoryAndPresentation(t *testing.T) {
 		t.Fatal("ignore changed session state")
 	}
 	var state contract.LiveState
+	var restored bool
 	close(s.out)
 	for ev := range s.out {
 		switch ev.Type {
 		case "state":
 			state = ev.State
+		case "ask":
+			if restored || ev.ActionID != q.id || ev.AskKind != q.kind || ev.Text != q.text || ev.ControlEpoch != s.epoch.Load() {
+				t.Fatal(ev)
+			}
+			restored = true
 		case "transcript":
 		default:
 			t.Fatal("ignore leaked presentation or completion", ev)
 		}
 	}
-	if state != contract.LiveWaiting || lastTurn(t).DoneReason != "ignored" {
+	if !restored || state != contract.LiveWaiting || lastTurn(t).DoneReason != "ignored" {
 		t.Fatal(state)
 	}
 	history := recentUtterances.snapshot()
 	if history[len(history)-1].Outcome != "ignored" {
 		t.Fatal(history[len(history)-1])
+	}
+}
+
+func TestHandsFreeIgnoreKeepsConfirmationUsable(t *testing.T) {
+	a := serveSpeech(t)
+	var calls atomic.Int64
+	model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		prompt, _ := modelInput(t, r)
+		switch calls.Add(1) {
+		case 1:
+			tool(w, `{"action":"ask_user","text":"确认发送吗？","ask_kind":"confirm"}`)
+		case 2:
+			tool(w, `{"action":"ignore"}`)
+		case 3:
+			if !strings.Contains(prompt, `"approvedQuestion":"确认发送吗？"`) || strings.Contains(prompt, "背景音") {
+				t.Error("confirmation context changed")
+			}
+			tool(w, `{"action":"click","x":5,"y":6,"done":true}`)
+		default:
+			t.Error("unexpected decision")
+		}
+	})
+	f := newFixture(t, Config{ASRURL: a.addr, ProxyURL: model}, "")
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	peer := a.start(t, c, "continuous", "confirm")
+	send(t, c, "utterance", "发送草稿")
+	q := readUntil(t, c, "ask")
+	peer.result(t, "天气预报背景音", true)
+	readUntil(t, c, "transcript")
+	readUntil(t, c, "waiting")
+	restored := readUntil(t, c, "ask")
+	if restored.ActionID != q.ActionID || restored.AskKind != "confirm" || restored.Text != q.Text {
+		t.Fatal(restored)
+	}
+	writeEvent(t, c, contract.LiveClientEvent{Type: "confirm", ActionID: restored.ActionID, Approved: new(true)})
+	if act := receive(t, f.actions); act.Kind != contract.DesktopClick {
+		t.Fatal(act)
 	}
 }
 

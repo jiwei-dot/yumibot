@@ -19,6 +19,8 @@ type asrClient struct {
 	cancel      context.CancelFunc
 }
 
+const asrPingInterval = 5 * time.Second
+
 // Queue the first recording while dialing. A slow handshake must never
 // delay an interrupt on the browser socket.
 func connectASR(parent context.Context, addr string, workers *sync.WaitGroup) *asrClient {
@@ -68,10 +70,16 @@ func connectASR(parent context.Context, addr string, workers *sync.WaitGroup) *a
 
 func (a *asrClient) write(ctx context.Context, conn *websocket.Conn, starts chan<- string) {
 	defer conn.Close()
+	ping := time.NewTicker(asrPingInterval)
+	defer ping.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ping.C:
+			if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
+				return
+			}
 		case msg := <-a.audio:
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if msg.pcm != nil {
@@ -109,6 +117,10 @@ func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-cha
 		}
 	}
 	var current string
+	renew := func() error { return conn.SetReadDeadline(time.Now().Add(3 * asrPingInterval)) }
+	if renew() != nil {
+		return
+	}
 	conn.SetPongHandler(func(marker string) error {
 		if marker == "start" {
 			select {
@@ -116,7 +128,7 @@ func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-cha
 			default:
 			}
 		}
-		return nil
+		return renew()
 	})
 	available := true
 	if deliver(contract.LiveServerEvent{Type: "state", ASRAvailable: &available}) != nil {
@@ -159,6 +171,8 @@ type listener struct {
 	client           *asrClient
 	results          <-chan contract.LiveServerEvent
 	retry, finalWait <-chan time.Time
+	backoff          time.Duration
+	modeProbe        bool
 	stream           contract.LiveClientEvent
 	recording        bool
 	stateName        string
@@ -191,7 +205,7 @@ func (l *listener) reset() {
 		l.client.send(input{event: contract.LiveClientEvent{Type: "reset", UtteranceID: l.stream.UtteranceID}})
 	}
 	l.stream = contract.LiveClientEvent{}
-	l.recording, l.finalWait, l.retry = false, nil, nil
+	l.recording, l.finalWait = false, nil
 }
 
 func (l *listener) start(ctx context.Context, ev contract.LiveClientEvent) {
@@ -236,13 +250,13 @@ func (l *listener) empty() {
 
 func (l *listener) disconnected() {
 	l.client, l.results, l.finalWait = nil, nil, nil
-	if l.recording {
-		if l.stream.Mode == "continuous" {
-			l.retry = time.After(2 * time.Second)
-		} else {
-			l.empty()
-			l.reset()
-		}
+	if l.recording && l.stream.Mode == "single" {
+		l.empty()
+		l.reset()
 	}
+	// Even a failed initial dial closes results. Recording changes must
+	// never disarm recovery of the session's ASR connection.
+	l.backoff = min(10*time.Second, max(time.Second, 2*l.backoff))
+	l.retry = time.After(l.backoff)
 	l.state("unavailable", new(false))
 }

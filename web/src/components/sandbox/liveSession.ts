@@ -59,7 +59,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     if (typed && busy()) interrupt("barge_in")
     if (socket.readyState === 0) pending.push(text)
     else send({ type: "utterance", text })
-    update(command(text))
+    update(typed ? command(text) : liveEvent(view, { type: "transcript", final: true, text }))
   }
   function onError(error: string) {
     handsFree(false)
@@ -76,7 +76,14 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     update({ listenState: "listening", browserASR: asr === false })
   }
   const browser = browserRecognition({
-    onReady: ready, onError,
+    onReady: ready,
+    onError(error) {
+      if (view.muted || error !== "Speech recognition unavailable") return onError(error)
+      // Keep hands-free enabled while waiting for local ASR without browser dictation.
+      browser.setEnabled(false)
+      update({ error, browserASR: false, listenState: "unavailable", level: 0 })
+      if (asr) listen()
+    },
     onSpeechStart() {
       if (!suppress()) update({ listenState: "speech" })
     },
@@ -160,8 +167,10 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     if (available !== undefined && available !== asr) {
       asr = available
       if (!asr) update({ transcript: "", listenState: "unavailable" })
+      else if (view.error === "Speech recognition unavailable") update({ error: "" })
       // Finish the current browser phrase before handing the microphone back to local ASR.
       if (!browser.speaking) listen()
+      if (asr && !view.muted) event = { ...event, listen_state: undefined }
     }
     if (suspended) return
     // Ignore delayed frames from an interrupted action, even if the next turn hasn't started.

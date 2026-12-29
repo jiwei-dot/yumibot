@@ -41,8 +41,10 @@ export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snaps
     case "transcript": {
       const ready = view.muted && !view.pushing ? "off" : "listening"
       if (event.empty || event.final) {
-        const result = !event.empty && text.trim() ? command(text.trim()) : { transcript: "" }
-        return { ...result, listenState: listen_state ?? ready }
+        // A final can still be background speech. Even thinking precedes the
+        // model's decision, so leave overlay replacement to the server.
+        const result = !event.empty && text.trim() ? { goal: text.trim(), error: "" } : {}
+        return { ...result, transcript: "", listenState: listen_state ?? ready }
       }
       return { transcript: text, listenState: listen_state ?? "speech", error: "" }
     }
@@ -56,6 +58,7 @@ export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snaps
       return { annotations, delivery: event.done === false || view.error ? null : "canvas", notice: null }
     }
     case "reply":
+      if (event.mode === "clear") return { reply: null, delivery: view.delivery === "reply" ? null : view.delivery }
       if (!text.trim() && !event.title?.trim()) return {}
       if (event.status === "blocked" || event.done === false || view.error) return { reply: event, delivery: "blocked" }
       if (view.delivery === "complete") return { reply: event }

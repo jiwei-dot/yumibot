@@ -312,6 +312,8 @@ test("Live Voice in Desktop Theater", async t => {
     await socket.receive({ type: "transcript", text: "文" })
     assert.ok(byName("Clarification"))
     await socket.receive({ type: "transcript", final: true, text: "文档" })
+    assert.ok(byName("Clarification"))
+    await socket.receive({ type: "state", state: "thinking" })
     assert.equal(byName("Clarification"), null)
     assert.equal(socket.sent.some(e => e.type === "interrupt" || e.type === "confirm"), false)
     await socket.receive(ask)
@@ -330,6 +332,29 @@ test("Live Voice in Desktop Theater", async t => {
   const answer = { type: "reply", text: "这是屏幕上的回复", anchor: [100, 200, 500, 350], status: "answer" }
   const annotations = () => slot("desktop-annotations")
   const reply = () => byName("Desktop reply")
+
+  await t.test("ignored ambient speech preserves overlays and restores usable confirmation buttons", async t => {
+    const { start } = await mount(t)
+    const socket = await start()
+    const ask = { type: "ask", ask_kind: "confirm", action_id: "send", text: "确认发送吗？" }
+    await socket.receive(drawing)
+    await socket.receive(answer)
+    await socket.receive(ask)
+    await socket.receive({ type: "transcript", final: true, text: "天气预报背景音" })
+    assert.match(byName("Confirm action").textContent, /确认发送吗？/)
+    assert.ok(action("确认") && action("取消"))
+    await socket.receive({ type: "state", state: "thinking" })
+    assert.equal(byName("Confirm action"), null)
+    await socket.receive({ type: "state", state: "waiting" })
+    await socket.receive(ask)
+    phase("waiting")
+    assert.match(byName("Confirm action").textContent, /确认发送吗？/)
+    assert.match(annotations().textContent, /两个重点/)
+    assert.equal(reply().textContent, answer.text)
+    await press(action("确认"))
+    assert.deepEqual(socket.sent.at(-1), { type: "confirm", action_id: "send", approved: true })
+    assert.equal(byName("Confirm action"), null)
+  })
 
   await t.test("idle, silence and time preserve both layers, with independent dismiss, Escape and new command", async t => {
     const { start, exit, resize } = await mount(t)
@@ -383,6 +408,13 @@ test("Live Voice in Desktop Theater", async t => {
     cleared()
     await deliver()
     await socket.receive({ type: "transcript", text: "下一步", final: true })
+    assert.ok(annotations() && reply())
+    await socket.receive({ type: "state", state: "thinking" })
+    await socket.receive({ type: "state", state: "idle" }) // ignored
+    assert.ok(annotations() && reply())
+    phase("ready")
+    await socket.receive({ type: "canvas", mode: "clear" })
+    await socket.receive({ type: "reply", mode: "clear" })
     cleared()
   })
 
@@ -731,6 +763,34 @@ test("Live Voice in Desktop Theater", async t => {
     await recognition.result("stale", true)
     assert.equal(socket.sent.at(-1).reason, "disconnect")
   })
+
+  for (const fallback of [true, false]) {
+    await t.test(`continuous PCM resumes after audio_stop with browser recognition ${fallback ? "available" : "missing"}`, async t => {
+      const { start, tracks, feed, recognizers, sockets } = await mount(t)
+      if (!fallback) delete window.webkitSpeechRecognition
+      const socket = await start()
+      await feed(40, 0.25)
+      assert.equal(socket.sent.at(-1).byteLength, 1280)
+      await socket.receive({ type: "state", state: "idle", listen_state: "unavailable", asr_available: false })
+      assert.deepEqual(socket.sent.at(-1), { type: "audio_stop" })
+      assert.equal(tracks[0].enabled, false)
+      const stopped = socket.sent.length
+      await socket.receive({ type: "state", state: "idle", listen_state: "off" })
+      await feed(40, 0.25)
+      assert.equal(socket.sent.length, stopped)
+      if (fallback) assert.equal(recognizers.length, 1)
+      else assert.match(bar().textContent, /Speech recognition unavailable/)
+      await socket.receive({ type: "state", state: "idle", listen_state: "off", asr_available: true })
+      await socket.receive({ type: "state", state: "idle", listen_state: "listening", asr_available: true })
+      assert.deepEqual(socket.sent.slice(stopped), [continuous])
+      if (fallback) assert.equal(recognizers[0].abort.mock.callCount(), 1)
+      assert.equal(tracks[0].enabled, true)
+      assert.equal(sockets.length, 1)
+      assert.doesNotMatch(bar().textContent, /unavailable/)
+      await feed(40, 0.25)
+      assert.equal(socket.sent.at(-1).byteLength, 1280)
+    })
+  }
 
   await t.test("ASR recovery checks only reassert mode when idle and wait for the current browser phrase", async t => {
     const { start, recognizers, tracks, feed } = await mount(t)
