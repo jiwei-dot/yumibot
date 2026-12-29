@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
 import type RFB from "@novnc/novnc"
 import { socketURL } from "@/api/events"
 
@@ -8,6 +8,16 @@ const backoff = [1000, 2000, 4000, 8000, 10000]
 function release(rfb: RFB) {
   rfb.resizeSession = false
   rfb.viewOnly = true
+}
+
+function snapshot(canvas: HTMLCanvasElement | null) {
+  if (!canvas || !canvas.width || !canvas.height) return null
+  try {
+    const frame = canvas.toDataURL("image/jpeg", 0.8)
+    return frame?.startsWith("data:image/") ? frame : null
+  } catch {
+    return null
+  }
 }
 
 export function useVnc(active: boolean, enabled: boolean, control: (enabled: boolean) => void) {
@@ -20,6 +30,7 @@ export function useVnc(active: boolean, enabled: boolean, control: (enabled: boo
     return element
   })
   const [connection, setConnection] = useState<Connection>("connecting")
+  const [frozenFrame, setFrozenFrame] = useState<string | null>(null)
   const interactive = active && enabled && connection === "connected"
   const [attempt, setAttempt] = useState(0)
 
@@ -37,21 +48,45 @@ export function useVnc(active: boolean, enabled: boolean, control: (enabled: boo
     setAttempt(n => n + 1)
   }, [])
 
+  const freeze = useEffectEvent((canvas: HTMLCanvasElement | null, backup: string | null) => {
+    if (!active || !screen.isConnected) return
+    // noVNC detaches its screen before dispatching disconnect.
+    setFrozenFrame(snapshot(screen.querySelector("canvas") ?? canvas) ?? backup)
+  })
+
   useEffect(() => {
     setConnection("connecting")
     if (!active) {
+      setFrozenFrame(null)
       retries.current = 0
       return
     }
     let disposed = false
     let timer: number | undefined
     let instance: RFB | undefined
+    let frameTimer: number | undefined
+    let canvas: HTMLCanvasElement | null = null
+    let lastFrame: string | null = null
     function connected() {
       retries.current = 0
+      setFrozenFrame(null)
       setConnection("connected")
+      canvas = screen.querySelector("canvas")
+      frameTimer = window.setInterval(() => {
+        if (document.visibilityState === "visible") lastFrame = snapshot(canvas) ?? lastFrame
+      }, 2000)
+    }
+    function stopCapture() {
+      if (frameTimer === undefined) return
+      window.clearInterval(frameTimer)
+      frameTimer = undefined
+      freeze(canvas, lastFrame)
+      canvas = null
+      lastFrame = null
     }
     function disconnected() {
       if (disposed || timer !== undefined) return
+      stopCapture()
       if (client.current) release(client.current)
       client.current = null
       setConnection("disconnected")
@@ -84,6 +119,7 @@ export function useVnc(active: boolean, enabled: boolean, control: (enabled: boo
       document.removeEventListener("visibilitychange", visible)
       window.removeEventListener("online", reconnect)
       window.clearTimeout(timer)
+      stopCapture()
       const rfb = instance
       if (!rfb) return
       rfb.removeEventListener("connect", connected)
@@ -116,7 +152,7 @@ export function useVnc(active: boolean, enabled: boolean, control: (enabled: boo
   }
 
   return {
-    setHost, getCanvas: () => screen.querySelector("canvas"), connection, interactive,
+    setHost, getCanvas: () => screen.querySelector("canvas"), connection, interactive, frozenFrame,
     control, reconnect, whenDisconnected,
   }
 }

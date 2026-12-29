@@ -19,6 +19,10 @@ test("mounted cloud computer", async t => {
   const item = text => [...document.querySelectorAll('[role="menuitem"]')].find(el => el.textContent.trim() === text)
   const settleFocus = () => act(async () => { await delay(10) })
   const connect = client => act(async () => client.connect())
+  const frozenImage = () => stage().querySelector('img[src^="data:image/"]')
+  const curtain = () => stage().querySelector('[role="status"].inset-0.bg-muted')
+  const jpeg = "data:image/jpeg;base64,/9j/2Q=="
+  t.mock.method(window.HTMLCanvasElement.prototype, "toDataURL", () => null)
 
   await t.test("VNC ignores passive pointermove and yields only on deliberate desktop input", async t => {
     const { VncCanvas } = await server.ssrLoadModule("/src/components/sandbox/VncCanvas.tsx")
@@ -114,11 +118,13 @@ test("mounted cloud computer", async t => {
 
   await t.test("reset confirms, restores menu focus, and drops VNC before resetting", async t => {
     const { client } = await mount(t)
+    client.canvas.toDataURL = () => jpeg
     await connect(client)
     await press(byName("Reconnect"))
     assert.equal(client.viewOnly, true)
     assert.equal(client.disconnects, 1)
     assert.equal(RFB.clients.length, 2)
+    assert.equal(frozenImage().src, jpeg)
     const pending = Promise.withResolvers()
     const reset = t.mock.method(api, "reset", () => {
       assert.equal(RFB.clients[1].disconnects, 1)
@@ -137,19 +143,90 @@ test("mounted cloud computer", async t => {
     await press(item("Reset computer"))
     await press(action("Reset"))
     assert.equal(reset.mock.callCount(), 1)
-    assert.equal(stage().textContent, "Resetting…")
+    assert.equal(curtain().textContent, "Resetting…")
+    assert.equal(frozenImage(), null)
     await act(async () => pending.resolve())
-    assert.equal(stage().textContent, "Connecting…")
+    assert.equal(curtain().textContent, "Connecting…")
+    assert.equal(frozenImage(), null)
     assert.equal(RFB.clients.length, 3)
+  })
+
+  await t.test("a lost desktop stays visible through Reconnect and failed retries until connected", async t => {
+    const { client } = await mount(t)
+    assert.equal(curtain().textContent, "Connecting…")
+    client.canvas.toDataURL = t.mock.fn(() => jpeg)
+    await connect(client)
+    await act(async () => client.disconnect())
+    assert.deepEqual(client.canvas.toDataURL.mock.calls.at(-1).arguments, ["image/jpeg", 0.8])
+    assert.equal(frozenImage().src, jpeg)
+    assert.ok(frozenImage().classList.contains("object-contain"))
+    assert.equal(curtain(), null)
+    const retry = stage().querySelector('[role="status"] button')
+    assert.equal(retry.textContent.trim(), "Reconnect")
+    await press(retry)
+    assert.equal(RFB.clients.length, 2)
+    assert.equal(frozenImage().src, jpeg)
+    assert.equal(curtain(), null)
+    assert.equal(stage().textContent, "正在重连…")
+    await act(async () => RFB.clients[1].disconnect())
+    assert.equal(frozenImage().src, jpeg)
+    await press(action("Reconnect"))
+    await connect(RFB.clients[2])
+    assert.equal(frozenImage(), null)
+    assert.equal(stage().querySelector('[role="status"]'), null)
+    assert.ok(stage().contains(RFB.clients[2].canvas))
+  })
+
+  await t.test("visible snapshots survive a cleared canvas and are forgotten on exit", async t => {
+    const { client, bridge } = await mount(t)
+    const interval = window.setInterval.bind(window)
+    let sample
+    t.mock.method(window, "setInterval", (callback, ms, ...args) => {
+      if (ms !== 2000) return interval(callback, ms, ...args)
+      sample = callback
+      return 54321
+    })
+    const clear = t.mock.method(window, "clearInterval")
+    client.canvas.toDataURL = t.mock.fn(() => jpeg)
+    await connect(client)
+    const visibility = t.mock.getter(document, "visibilityState", () => "hidden")
+    sample()
+    assert.equal(client.canvas.toDataURL.mock.callCount(), 0)
+    visibility.mock.restore()
+    sample()
+    client.canvas.width = 0
+    sample()
+    await act(async () => client.disconnect())
+    assert.equal(client.canvas.toDataURL.mock.callCount(), 1)
+    assert.ok(clear.mock.calls.some(call => call.arguments[0] === 54321))
+    assert.equal(frozenImage().src, jpeg)
+    await press(byName("Exit desktop"))
+    await act(async () => bridge().openDesktop())
+    assert.equal(frozenImage(), null)
+    assert.equal(curtain().textContent, "Connecting…")
+  })
+
+  await t.test("sleep and busy states cover even a supplied frozen desktop", async t => {
+    const { VncCanvas } = await server.ssrLoadModule("/src/components/sandbox/VncCanvas.tsx")
+    const app = createRoot(find("#root"))
+    t.after(() => act(async () => app.unmount()))
+    const vnc = { connection: "disconnected", frozenFrame: jpeg }
+    for (const [running, busy, label] of [[false, undefined, "Wake"], [false, "wake", "Waking…"], [true, "reset", "Resetting…"]]) {
+      await act(async () => app.render(createElement(VncCanvas, { vnc, running, busy })))
+      assert.equal(curtain().textContent.trim(), label)
+      assert.equal(frozenImage(), null)
+    }
   })
 
   await t.test("disconnect releases control, visibility retries, and Escape disconnects", async t => {
     const { client } = await mount(t)
+    client.canvas.toDataURL = () => { throw new Error("Tainted canvas") }
     await connect(client)
     await act(async () => client.disconnect())
     assert.equal(client.viewOnly, true)
     assert.equal(client.resizeSession, false)
-    assert.match(stage().textContent, /Desktop disconnected/)
+    assert.match(curtain().textContent, /Desktop disconnected/)
+    assert.equal(frozenImage(), null)
     await act(async () => document.dispatchEvent(new Event("visibilitychange")))
     assert.equal(RFB.clients.length, 2)
     await connect(RFB.clients[1])
