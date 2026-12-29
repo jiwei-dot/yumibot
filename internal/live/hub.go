@@ -47,6 +47,8 @@ type session struct {
 	out      chan contract.LiveServerEvent
 	cancel   context.CancelFunc
 
+	audioStart time.Time // input loop only, carried through the final transcript
+
 	mu      sync.Mutex
 	memory  workingMemory
 	pending question
@@ -301,6 +303,12 @@ func (s *session) reset(ctx context.Context, epoch int64) {
 // Only the input loop advances the epoch. No model request, desktop RPC or
 // socket write runs on that loop.
 func (s *session) begin(parent context.Context, stop context.CancelFunc, ev contract.LiveClientEvent) context.CancelFunc {
+	start := time.Now()
+	if ev.Type == "audio_start" {
+		s.audioStart = start
+	} else if ev.Type == "transcript" && !s.audioStart.IsZero() {
+		start = s.audioStart
+	}
 	epoch := s.epoch.Add(1)
 	stop()
 	ctx, cancel := context.WithTimeout(parent, turnTimeout)
@@ -349,18 +357,24 @@ func (s *session) begin(parent context.Context, stop context.CancelFunc, ev cont
 	s.workers.Go(func() {
 		defer cancel()
 		s.reset(ctx, epoch)
+		if text == "" {
+			return
+		}
+		metrics := newTurnRecorder(start, local)
 		if paused || ctx.Err() != nil {
+			metrics.finish(ctx, ctx.Err())
 			return
 		}
 		var err error
 		if local {
-			_, err = s.perform(ctx, epoch, action, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label})
+			_, err = s.perform(ctx, epoch, action, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label}, metrics)
 			if err == nil {
 				s.notice(epoch, label, 1, 1, true)
 			}
 		} else {
-			err = s.vision(ctx, epoch, text)
+			err = s.vision(ctx, epoch, text, metrics)
 		}
+		metrics.finish(ctx, err)
 		if errors.Is(err, errWaiting) {
 			return
 		}
@@ -387,12 +401,14 @@ func (s *session) begin(parent context.Context, stop context.CancelFunc, ev cont
 
 var errScreenChanged = errors.New("desktop screen changed")
 
-func (s *session) perform(ctx context.Context, epoch int64, action contract.DesktopAction, hud contract.LiveServerEvent) (contract.DesktopActionResult, error) {
+func (s *session) perform(ctx context.Context, epoch int64, action contract.DesktopAction, hud contract.LiveServerEvent, metrics *turnRecorder) (contract.DesktopActionResult, error) {
 	if ctx.Err() != nil || epoch != s.epoch.Load() {
 		return contract.DesktopActionResult{}, context.Canceled
 	}
 	action.ControlEpoch = epoch
+	start := time.Now()
 	result, err := s.desktop.PerformDesktopAction(ctx, action)
+	metrics.ActMS += time.Since(start).Milliseconds()
 	if err != nil {
 		return result, err
 	}
@@ -407,6 +423,7 @@ func (s *session) perform(ctx context.Context, epoch int64, action contract.Desk
 	if !result.Applied {
 		return result, errors.New("desktop action rejected")
 	}
+	metrics.applied()
 	s.remember(epoch, action, hud)
 	s.emit(epoch, hud)
 	return result, nil

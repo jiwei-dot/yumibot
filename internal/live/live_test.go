@@ -14,10 +14,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -74,7 +76,7 @@ type gatewayStub struct {
 
 func (g *gatewayStub) IssueLease(_ context.Context, req contract.LeaseRequest) (contract.Lease, error) {
 	g.issued <- req
-	return contract.Lease{Token: "ticket-" + string(req.Engine)}, nil
+	return contract.Lease{Token: "ticket-" + req.Model}, nil
 }
 func (g *gatewayStub) RevokeTree(ctx context.Context, id string) error {
 	if ctx.Err() != nil {
@@ -172,6 +174,11 @@ func proxy(t *testing.T, handler http.HandlerFunc) string {
 }
 
 func tool(w http.ResponseWriter, args string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"desktop_step\",\"arguments\":%q}}\n\n", args)
+}
+
+func dshTool(w http.ResponseWriter, args string) {
 	fmt.Fprintf(w, `{"content":[{"type":"tool_use","name":"desktop_step","input":%s}]}`, args)
 }
 
@@ -237,70 +244,87 @@ func TestASRDownLocalAndSingleSession(t *testing.T) {
 }
 
 func TestVisionPrimaryAndFallback(t *testing.T) {
-	var requests atomic.Int64
-	addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
-		n := requests.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		body := string(raw)
-		if r.Method != "POST" || !strings.Contains(body, `"name":"desktop_step"`) {
-			t.Error(body)
-		}
-		if n == 2 || n == 5 {
-			tool(w, `{"action":"done","done":true}`)
-			return
-		}
-		if n <= 3 {
-			if r.URL.Path != "/deepseek/anthropic/v1/messages" || r.Header.Get("Authorization") != "Bearer ticket-dsh" ||
-				!strings.Contains(body, `"thinking":{"type":"disabled"}`) || !strings.Contains(body, `"model":"deepseek-flash"`) ||
-				!strings.Contains(body, `"media_type":"image/jpeg"`) {
-				t.Error(body)
+	const terra, sol, flash = "gpt-6.1-terra", "gpt-6.2-sol", "deepseek-flash"
+	for _, tc := range []struct {
+		name     string
+		models   []string
+		failures []int
+	}{
+		{"primary", []string{terra}, nil},
+		{"secondary", []string{terra, sol}, []int{502}},
+		{"fallback", []string{terra, sol, flash}, []int{502, 503}},
+		{"without_tier", []string{terra, terra}, []int{400}},
+		{"tier_rejected_twice", []string{terra, terra, sol, sol, flash}, []int{400, 400, 400, 400}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int64
+			addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				i := int(requests.Add(1)) - 1
+				if i >= len(tc.models) {
+					t.Error("extra model request")
+					w.WriteHeader(500)
+					return
+				}
+				model := tc.models[i]
+				raw, _ := io.ReadAll(r.Body)
+				body := string(raw)
+				if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer ticket-"+model ||
+					!strings.Contains(body, `"name":"desktop_step"`) || !strings.Contains(body, `"model":"`+model+`"`) || !strings.Contains(body, "选择目标") {
+					t.Error("incorrect model request", body)
+				}
+				if model == flash {
+					if r.URL.Path != "/deepseek/anthropic/v1/messages" || !strings.Contains(body, `"thinking":{"type":"disabled"}`) ||
+						!strings.Contains(body, `"media_type":"image/jpeg"`) || strings.Contains(body, "service_tier") {
+						t.Error(body)
+					}
+					dshTool(w, `{"action":"done"}`)
+					return
+				}
+				if r.URL.Path != "/openai/v1/responses" || r.Header.Get("Accept") != "text/event-stream" {
+					t.Error(r.URL)
+				}
+				for _, part := range []string{`"store":false`, `"stream":true`, `"reasoning":{"effort":"low"}`, "data:image/jpeg;base64,AQ=="} {
+					if !strings.Contains(body, part) {
+						t.Errorf("missing %q", part)
+					}
+				}
+				retry := i > 0 && model == tc.models[i-1]
+				if retry && strings.Contains(body, "service_tier") || !retry && !strings.Contains(body, `"service_tier":"priority"`) {
+					t.Error("wrong service tier", body)
+				}
+				if i < len(tc.failures) {
+					http.Error(w, "private", tc.failures[i])
+					return
+				}
+				tool(w, `{"action":"done"}`)
+			})
+			f := newFixture(t, Config{ProxyURL: addr}, "")
+			c := f.dial(t)
+			readUntil(t, c, "idle")
+			send(t, c, "utterance", "选择目标")
+			readUntil(t, c, "idle")
+			models := slices.Compact(slices.Clone(tc.models))
+			if int(requests.Load()) != len(tc.models) || len(f.issued) != len(models) || len(f.actions) != 0 || f.captures.Load() != 1 {
+				t.Fatal(requests.Load(), len(f.issued), len(f.actions), f.captures.Load())
 			}
-			if n == 1 {
-				tool(w, `{"action":"click","x":111,"y":222,"done":true,"label":"导出","say":"已点击"}`)
-			} else {
-				http.Error(w, "private", 502)
+			root := receive(t, f.revoked)
+			for i, model := range models {
+				req := receive(t, f.issued)
+				if req.UserID != "alice" || req.UserRole != "user" || req.PolicyRevision != 9 || req.TTLSeconds != 120 ||
+					req.Model != model || req.RootTurnID != root || i == 0 && (req.TurnID != root || req.ParentTurnID != "") ||
+					i > 0 && (req.TurnID == root || req.ParentTurnID != root) ||
+					!slices.Equal(req.Scopes, []contract.LeaseScope{contract.ScopeGatewayProxy}) ||
+					model == flash && (req.Engine != contract.EngineDSH || req.Effort != "") ||
+					model != flash && (req.Engine != contract.EngineCodex || req.Effort != "low") {
+					t.Fatal(req)
+				}
 			}
-			return
-		}
-		if r.URL.Path != "/openai/v1/responses" || r.Header.Get("Authorization") != "Bearer ticket-codex" {
-			t.Error(r.URL)
-		}
-		for _, s := range []string{`"model":"gpt-6.1-terra"`, `"store":false`, `"stream":true`, `"reasoning":{"effort":"low"}`, "data:image/jpeg;base64,Aw==", "导出"} {
-			if !strings.Contains(body, s) {
-				t.Errorf("missing %q", s)
+			m := lastTurn(t)
+			if m.VisionCalls != len(tc.models) || m.FallbackCount != len(models)-1 || m.Model != models[len(models)-1] ||
+				m.DoneReason != "done" || m.AppliedActions != 0 || m.TTFA_MS != 0 || m.GoalMS != 0 {
+				t.Fatal(m)
 			}
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"desktop_step\",\"arguments\":%q}}\n\n", `{"action":"press_key","keys":["ctrl+l"],"label":"地址栏","say":"已选中","done":true}`)
-	})
-	f := newFixture(t, Config{ProxyURL: addr}, "")
-	c := f.dial(t)
-	readUntil(t, c, "idle")
-	for i := 1; i <= 2; i++ {
-		send(t, c, "utterance", "选择目标")
-		readUntil(t, c, "clear")
-		a := receive(t, f.actions)
-		if a.ControlEpoch != receive(t, f.resets) || a.ScreenEpoch != int64(i*2-1) || i == 1 && (a.X != 111 || a.Y != 222 || a.Kind != contract.DesktopClick) ||
-			i == 2 && !slices.Equal(a.Keys, []string{"ctrl+l"}) {
-			t.Fatal(a)
-		}
-		readUntil(t, c, "idle")
-		req := receive(t, f.issued)
-		if req.UserID != "alice" || req.UserRole != "user" || req.PolicyRevision != 9 || req.TTLSeconds != 120 ||
-			req.Engine != contract.EngineDSH || req.Model != "deepseek-flash" || req.TurnID != req.RootTurnID ||
-			!slices.Equal(req.Scopes, []contract.LeaseScope{contract.ScopeGatewayProxy}) || receive(t, f.revoked) != req.TurnID {
-			t.Fatal(req)
-		}
-		if i == 2 {
-			fallback := receive(t, f.issued)
-			if fallback.ParentTurnID != req.TurnID || fallback.RootTurnID != req.TurnID || fallback.Engine != contract.EngineCodex ||
-				fallback.Model != "gpt-6.1-terra" || fallback.Effort != "low" {
-				t.Fatal(fallback)
-			}
-		}
-	}
-	if requests.Load() != 5 {
-		t.Fatal(requests.Load())
+		})
 	}
 }
 
@@ -314,7 +338,7 @@ func TestVisionScreenshotPixels(t *testing.T) {
 		t.Run(string(engine), func(t *testing.T) {
 			var calls atomic.Int64
 			addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
-				if engine == contract.EngineCodex && r.URL.Path == providers[0].path {
+				if engine == contract.EngineDSH && r.URL.Path == providers[0].path {
 					http.Error(w, "try fallback", http.StatusBadGateway)
 					return
 				}
@@ -345,10 +369,10 @@ func TestVisionScreenshotPixels(t *testing.T) {
 					reply = `{"action":"done"}`
 				}
 				if engine == contract.EngineCodex {
-					fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"desktop_step\",\"arguments\":%q}}\n\n", reply)
+					tool(w, reply)
 					return
 				}
-				tool(w, reply)
+				dshTool(w, reply)
 			})
 			f := newFixture(t, Config{ProxyURL: addr}, "")
 			f.imageJPEG = buf.Bytes() // Capture metadata reports the larger desktop.
@@ -443,10 +467,6 @@ func TestStaleEpochs(t *testing.T) {
 			var calls atomic.Int64
 			addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
-				if n == 3 {
-					tool(w, `{"action":"done"}`)
-					return
-				}
 				tool(w, fmt.Sprintf(`{"action":"click","x":%d,"y":100,"done":true}`, n*100))
 			})
 			f := newFixture(t, Config{ProxyURL: addr}, reason)
@@ -457,11 +477,15 @@ func TestStaleEpochs(t *testing.T) {
 			if reason == "screen_epoch" {
 				second := receive(t, f.actions)
 				readUntil(t, c, "idle")
-				if first.ControlEpoch != second.ControlEpoch || second.X != 200 || second.ScreenEpoch != 2 || calls.Load() != 3 {
+				if first.ControlEpoch != second.ControlEpoch || second.X != 200 || second.ScreenEpoch != 2 || calls.Load() != 2 {
 					t.Fatal(first, second)
 				}
 			} else {
 				receive(t, f.revoked)
+				readUntil(t, c, "paused")
+				if m := lastTurn(t); m.DoneReason != "canceled" || m.AppliedActions != 0 {
+					t.Fatal(m)
+				}
 				if f.captures.Load() != 1 || calls.Load() != 1 || len(f.actions) != 0 {
 					t.Fatal("retried lost control")
 				}
@@ -474,15 +498,15 @@ func TestRateGuardIncludesFallback(t *testing.T) {
 	var calls atomic.Int64
 	addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		http.Error(w, "private provider response", 502)
+		http.Error(w, "private provider response", 400)
 	})
 	f := newFixture(t, Config{ProxyURL: addr}, "")
 	c := f.dial(t)
 	readUntil(t, c, "idle")
-	for i := 0; i <= 20; i++ {
+	for i := 0; i <= 8; i++ { // Two attempts per Codex model, then DeepSeek.
 		send(t, c, "utterance", "找到设置")
 		ev := readUntil(t, c, "error")
-		if (i == 20) != (ev.Code == contract.ErrCodeRateLimited) || strings.Contains(ev.Message, "private") {
+		if (i == 8) != (ev.Code == contract.ErrCodeRateLimited) || strings.Contains(ev.Message, "private") {
 			t.Fatal(i, ev)
 		}
 		readUntil(t, c, "idle")
@@ -526,6 +550,9 @@ func TestStepExhaustion(t *testing.T) {
 	readUntil(t, c, "idle")
 	if calls.Load() != 20 || len(f.actions) != 20 || len(f.issued) != 1 || len(f.revoked) != 1 {
 		t.Fatal("step or lease bound")
+	}
+	if m := lastTurn(t); m.DoneReason != "max_steps" || m.AppliedActions != maxSteps || m.RoutineSayCount != maxSteps {
+		t.Fatal(m)
 	}
 }
 
@@ -640,7 +667,7 @@ func TestInvalidStepAndFailedStream(t *testing.T) {
 
 data: {"type":"response.failed"}
 `
-	if _, err := readResponses(strings.NewReader(stream), screenshotSize{1000, 1000}); err == nil {
+	if _, err := readResponses(strings.NewReader(stream), screenshotSize{1000, 1000}, &modelTiming{}); err == nil {
 		t.Fatal("executed a failed response")
 	}
 }
@@ -657,8 +684,9 @@ func modelInput(t *testing.T, r *http.Request) (string, string) {
 	var req struct {
 		Messages, Input []struct {
 			Content []struct {
-				Text   string
-				Source struct{ Data string }
+				Text     string
+				ImageURL string `json:"image_url"`
+				Source   struct{ Data string }
 			}
 		}
 	}
@@ -671,6 +699,9 @@ func modelInput(t *testing.T, r *http.Request) (string, string) {
 		return "", ""
 	}
 	c := req.Messages[0].Content
+	if c[1].ImageURL != "" {
+		return c[0].Text, strings.TrimPrefix(c[1].ImageURL, "data:image/jpeg;base64,")
+	}
 	return c[0].Text, c[1].Source.Data
 }
 
@@ -865,6 +896,12 @@ func TestAskMutedConfirmAndReject(t *testing.T) {
 		}
 	})
 	f := newFixture(t, Config{ProxyURL: addr}, "")
+	// Check after the socket cleanup waits for the final ask worker.
+	t.Cleanup(func() {
+		if m := lastTurn(t); m.DoneReason != "ask_user" || m.AskCount != 1 || m.RoutineSayCount != 0 || m.AppliedActions != 0 {
+			t.Fatal(m)
+		}
+	})
 	c := f.dial(t)
 	readUntil(t, c, "idle")
 	yes, no := true, false
@@ -1175,6 +1212,9 @@ func TestHUDCoordinatesAndRejectedClick(t *testing.T) {
 			t.Fatal("false success", ev)
 		}
 	}
+	if m := lastTurn(t); m.DoneReason != "error" || m.AppliedActions != 0 || m.TTFA_MS != 0 || m.GoalMS != 0 {
+		t.Fatal(m)
+	}
 }
 
 func TestASRHandshakeDoesNotBlockInterrupt(t *testing.T) {
@@ -1198,5 +1238,186 @@ func TestASRHandshakeDoesNotBlockInterrupt(t *testing.T) {
 		if err := c.ReadJSON(&ev); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func lastTurn(t *testing.T) TurnMetrics {
+	t.Helper()
+	turns := recentTurns.snapshot()
+	if len(turns) == 0 {
+		t.Fatal("missing turn metrics")
+	}
+	return turns[len(turns)-1]
+}
+
+func TestVerifiedFinal(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		calls, captures, applied, unchanged int
+	}{
+		{"changed", 1, 2, 2, 0},
+		{"unchanged", 2, 5, 3, 1},
+		{"partial", 2, 3, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				prompt, _ := modelInput(t, r)
+				switch calls.Add(1) {
+				case 1:
+					tool(w, `{"actions":[{"action":"click","x":111,"y":222},{"action":"press_key","keys":["Return"]}],"label":"搜索","done":true}`)
+				case 2:
+					if tc.name == "unchanged" && strings.Count(prompt, `"screenChanged":false`) != 2 {
+						t.Error("missing unchanged observation", prompt)
+					}
+					if tc.name == "partial" && (!strings.Contains(prompt, `"screenChanged":true`) || strings.Contains(prompt, "press_key")) {
+						t.Error("stale batch recorded as applied", prompt)
+					}
+					tool(w, `{"action":"click","x":333,"y":444,"label":"重试","done":true}`)
+				default:
+					t.Error("unnecessary verification")
+					tool(w, `{"action":"done"}`)
+				}
+			})
+			f := newFixture(t, Config{ProxyURL: addr}, "")
+			f.hash = func(n int64) string {
+				if tc.name == "unchanged" && n <= 4 {
+					return "same"
+				}
+				return fmt.Sprint(n)
+			}
+			if tc.name == "partial" {
+				f.apply = func(_ context.Context, a contract.DesktopAction) (contract.DesktopActionResult, error) {
+					if a.Kind == contract.DesktopPressKey {
+						return contract.DesktopActionResult{Stale: true, Reason: "screen_epoch"}, nil
+					}
+					return contract.DesktopActionResult{Applied: true}, nil
+				}
+			}
+			c := f.dial(t)
+			readUntil(t, c, "idle")
+			send(t, c, "utterance", "搜索天气")
+			for i := 0; i <= tc.applied; i++ {
+				ev := readUntil(t, c, "notice")
+				if ev.Done != (i == tc.applied) || ev.Done && (ev.Step != tc.calls || ev.MaxSteps != maxSteps) {
+					t.Fatal(ev)
+				}
+			}
+			readUntil(t, c, "idle")
+			m := lastTurn(t)
+			if int(calls.Load()) != tc.calls || int(f.captures.Load()) != tc.captures || m.VisionCalls != tc.calls ||
+				m.DoneReason != "verified_final" || m.UnchangedBatches != tc.unchanged || m.AppliedActions != tc.applied {
+				t.Fatal(calls.Load(), f.captures.Load(), m)
+			}
+		})
+	}
+}
+
+func TestProgressiveSettle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for changeAt := 1; changeAt <= 4; changeAt++ {
+			start := time.Now()
+			d := &desktopStub{hash: func(n int64) string {
+				want := []int64{60, 150, 300}[n-1]
+				if elapsed := time.Since(start).Milliseconds(); elapsed != want {
+					t.Errorf("sample %d at %d ms, want %d", n, elapsed, want)
+				}
+				if int(n) == changeAt {
+					return "changed"
+				}
+				return "initial"
+			}}
+			turn := visionTurn{session: &session{desktop: d}, metrics: &turnRecorder{}}
+			frame, err := turn.settle(t.Context(), contract.DesktopFrame{FrameHash: "initial"})
+			if err != nil || int(frame.ScreenEpoch) != min(changeAt, 3) || turn.metrics.SettleMS != time.Since(start).Milliseconds() {
+				t.Fatal(frame, err, turn.metrics)
+			}
+		}
+	})
+}
+
+func TestResponseTimingAndDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		go func() {
+			defer w.Close()
+			fmt.Fprintln(w, ": keepalive")
+			time.Sleep(10 * time.Millisecond)
+			fmt.Fprintln(w, `data: {"type":"response.output_item.added","item":{"type":"function_call","name":"desktop_step"}}`)
+			time.Sleep(20 * time.Millisecond)
+			fmt.Fprintln(w, `data: {"type":"response.function_call_arguments.done","arguments":"{\"action\":\"done\"}"}`)
+			time.Sleep(40 * time.Millisecond)
+			fmt.Fprintln(w, `data: {"type":"response.completed","response":{"usage":{}}}`)
+		}()
+		timing := modelTiming{start: time.Now()}
+		v, err := readResponses(r, screenshotSize{1000, 1000}, &timing)
+		m := &turnRecorder{}
+		m.modelCall(providers[0], timing)
+		if err != nil || !v.Done || m.ModelTTFBMS != 10 || m.DecisionReadyMS != 30 || m.ModelTotalMS != 70 {
+			t.Fatal(err, v, m)
+		}
+	})
+}
+
+func TestTurnMetricsPrivacyAndLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "turns.jsonl")
+	t.Setenv("LIVE_METRICS_LOG", path)
+	addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		tool(w, `{"actions":[{"action":"click","x":100,"y":200},{"action":"type_text","text":"clipboard-secret"}],"done":true,"label":"label-secret","say":"say-secret"}`)
+	})
+	f := newFixture(t, Config{ProxyURL: addr}, "")
+	f.imageJPEG = []byte("frame-secret")
+	f.apply = func(context.Context, contract.DesktopAction) (contract.DesktopActionResult, error) {
+		time.Sleep(5 * time.Millisecond)
+		return contract.DesktopActionResult{Applied: true}, nil
+	}
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	send(t, c, "utterance", "refresh")
+	readUntil(t, c, "idle")
+	local := lastTurn(t)
+	if local.TraceID == "" || local.Kind != "local" || local.DoneReason != "done" || local.VisionCalls != 0 || local.AppliedActions != 1 || local.TTFA_MS != local.GoalMS || local.TTFA_MS < 5 {
+		t.Fatal(local)
+	}
+	writeEvent(t, c, contract.LiveClientEvent{Type: "utterance", UtteranceID: "id-secret", Text: "transcript-secret"})
+	readUntil(t, c, "idle")
+	vision := lastTurn(t)
+	if vision.TraceID == "" || vision.TraceID == local.TraceID || vision.Kind != "vision" || vision.Engine != contract.EngineCodex || vision.Model != "gpt-6.1-terra" ||
+		vision.RoutineSayCount != 1 || vision.AskCount != 0 || vision.AppliedActions != 2 || vision.ActMS < 10 || vision.SettleMS < 60 ||
+		vision.TTFA_MS < 5 || vision.GoalMS <= vision.TTFA_MS || vision.FinishedMS < vision.GoalMS+vision.SettleMS {
+		t.Fatal(vision)
+	}
+	var data []byte
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		data, _ = os.ReadFile(path)
+		if bytes.Count(data, []byte("\n")) >= 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for _, secret := range []string{"secret", "refresh", "alice", "ticket-", "Latest user instruction", base64.StdEncoding.EncodeToString(f.imageJPEG)} {
+		if bytes.Contains(data, []byte(secret)) {
+			t.Fatal("private data in metrics")
+		}
+	}
+	var want bytes.Buffer
+	for _, m := range []TurnMetrics{local, vision} {
+		if err := json.NewEncoder(&want).Encode(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(data, want.Bytes()) {
+		t.Fatal("unexpected JSON lines", string(data))
+	}
+}
+
+func TestTurnHistoryBounded(t *testing.T) {
+	var h turnHistory
+	for i := 0; i < 150; i++ {
+		h.add(TurnMetrics{VisionCalls: i})
+	}
+	turns := h.snapshot()
+	if len(turns) != 64 || turns[0].VisionCalls != 86 || turns[63].VisionCalls != 149 {
+		t.Fatal("expected last 64 turns in order")
 	}
 }
