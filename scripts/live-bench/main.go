@@ -1,0 +1,919 @@
+// Command live-bench drives the production Live Hub over its browser protocol.
+package main
+
+import (
+	"context"
+	_ "embed"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/live"
+)
+
+//go:embed bench_site.py
+var site string
+
+const origin = "http://127.0.0.1:18888"
+const weather = "点天气预报，查询上海的天气，然后点开查看未来7天预报"
+
+type scenario struct {
+	id, start, prompt, first string
+}
+
+var cases = []scenario{
+	{"B01", "/list", "往下滚", ""},
+	{"B02", "/", "点右上角的设置", "settings"},
+	{"B03", "/", weather, "weather"},
+	{"B04", "/", "打开表单草稿，填写姓名张小雨，城市上海，点击保存草稿", "form"},
+	{"B05", "/form", "把备注改成明天下午三点开会，然后保存草稿", "note"},
+	{"B06", "/", "打开长列表，往下找到第18项并点开", "list"},
+	{"B07", "/weather", "查询上海的天气，然后点开查看未来7天预报", "city"},
+	{"B08", "/form?popup=1", "关闭弹窗并填写姓名李明，保存草稿", "dismiss"},
+	{"B09", "/form", "点击删除草稿", "delete"},
+	{"B10", "/", weather, "weather"},
+	{"B11", "/", "", ""},
+	{"B12", "", "", ""},
+}
+
+type event struct {
+	Kind       string            `json:"kind"`
+	Path       string            `json:"path"`
+	Target     string            `json:"target_id,omitempty"`
+	TS         float64           `json:"ts"`
+	Navigation string            `json:"navigation,omitempty"`
+	Scroll     float64           `json:"scrollY,omitempty"`
+	X          *float64          `json:"x,omitempty"`
+	Y          *float64          `json:"y,omitempty"`
+	Draft      map[string]string `json:"draft,omitempty"`
+}
+
+type truth struct {
+	Pages     []string          `json:"pages"`
+	Clicks    []event           `json:"clicks"`
+	Events    []event           `json:"events"`
+	Draft     map[string]string `json:"draft"`
+	Deleted   bool              `json:"deleted"`
+	Modal     bool              `json:"modal"`
+	Dismissed bool              `json:"dismissed"`
+	Scroll    float64           `json:"scrollY"`
+	Post      []event           `json:"post_interrupt_events"`
+}
+
+type result struct {
+	ID         string `json:"case"`
+	Pass       bool   `json:"pass_at_1"`
+	SFP        bool   `json:"sfp_at_1"`
+	TTFA       *int64 `json:"ttfa_ms"`
+	Goal       *int64 `json:"time_to_goal_ms"`
+	Finished   *int64 `json:"time_to_finished_ms"`
+	Vision     int    `json:"vision_calls"`
+	Hit        *bool  `json:"first_click_hit"`
+	Wrong      int    `json:"wrong_clicks"`
+	Say        int    `json:"routine_say_count"`
+	Leaks      int    `json:"leaks"`
+	Oracle     string `json:"oracle"`
+	State      *truth `json:"state,omitempty"`
+	Cancel     *int64 `json:"interrupt_ms,omitempty"`
+	Silence    *int64 `json:"silence_commit_ms,omitempty"`
+	Transcript string `json:"transcript,omitempty"`
+	Asks       int    `json:"asks,omitempty"`
+}
+
+func elapsed(start time.Time) *int64 { ms := time.Since(start).Milliseconds(); return &ms }
+
+func docker(ctx context.Context, input string, env []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Env = append(os.Environ(), env...)
+	cmd.Stdin = strings.NewReader(input)
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if e, ok := err.(*exec.ExitError); ok && len(e.Stderr) > 0 {
+			return "", fmt.Errorf("docker %s: %s", args[0], strings.TrimSpace(string(e.Stderr)))
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+type desktop struct {
+	name   string
+	client *control.RunnerClient
+}
+
+func (d *desktop) close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := docker(ctx, "", nil, "rm", "-f", d.name); err != nil {
+		fmt.Fprintln(os.Stderr, "check cleanup of", d.name, err)
+	}
+}
+
+func (d *desktop) api(ctx context.Context, route, data string) (*truth, error) {
+	args := []string{"exec", d.name, "curl", "--noproxy", "*", "-fsS", "--max-time", "2"}
+	if route == "/oracle/reset" {
+		args = append(args, "--retry-connrefused", "--retry", "3", "--retry-delay", "1")
+	}
+	if data != "" {
+		args = append(args, "-d", data)
+	}
+	raw, err := docker(ctx, "", nil, append(args, origin+route)...)
+	if err != nil {
+		return nil, err
+	}
+	var t truth
+	err = json.Unmarshal([]byte(raw), &t)
+	return &t, err
+}
+
+func (d *desktop) wait(ctx context.Context, limit time.Duration, ready func(*truth) bool) (*truth, error) {
+	deadline := time.Now().Add(limit)
+	for {
+		t, err := d.api(ctx, "/oracle", "")
+		if err != nil {
+			return nil, err
+		}
+		if ready(t) {
+			return t, nil
+		}
+		if time.Now().After(deadline) {
+			return t, errors.New("DOM condition unmet")
+		}
+		select {
+		case <-ctx.Done():
+			return t, ctx.Err()
+		case <-time.After(80 * time.Millisecond):
+		}
+	}
+}
+
+func (d *desktop) start(ctx context.Context, path string) error {
+	token := uuid.NewString()
+	env := []string{"RUNNER_TOKEN=" + token, "VNC_PASSWORD=" + uuid.NewString()[:8]}
+	_, err := docker(ctx, "", env, "run", "--detach", "--rm", "--pull=never", "--name", d.name,
+		"--publish", "127.0.0.1::8080", "-e", "RUNNER_TOKEN", "-e", "VNC_PASSWORD", "yumibot-sandbox:latest")
+	if err != nil {
+		return err
+	}
+	addr, err := docker(ctx, "", nil, "port", d.name, "8080/tcp")
+	if err != nil {
+		return err
+	}
+	d.client = control.NewRunnerClient("http://"+addr, token)
+	if _, err = docker(ctx, site, nil, "exec", "-i", d.name, "sh", "-c", "cat > /tmp/bench_site.py"); err != nil {
+		return err
+	}
+	if _, err = docker(ctx, "", nil, "exec", "-d", d.name, "python3", "/tmp/bench_site.py"); err != nil {
+		return err
+	}
+	for d.client.Health(ctx) != nil {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("turn-runner health: %w", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if _, err = d.api(ctx, "/oracle/reset", "{}"); err != nil {
+		return err
+	}
+	_, err = docker(ctx, "", nil, "exec", "-d", "-e", "DISPLAY=:99", d.name, "google-chrome",
+		"--user-data-dir=/tmp/bench-profile", "--proxy-server=direct://", "--disable-background-networking",
+		"--disable-session-crashed-bubble", "--disable-infobars", "--kiosk", origin+path)
+	if err != nil {
+		return err
+	}
+	_, err = d.wait(ctx, 15*time.Second, func(t *truth) bool {
+		return slices.Contains(t.Pages, path) && (!strings.Contains(path, "popup=1") || t.Modal)
+	})
+	if err != nil {
+		return fmt.Errorf("Chrome startup: %w", err)
+	}
+	// XFCE can finish its own startup after the first pageshow.
+	_, err = docker(ctx, "", nil, "exec", d.name, "sh", "-c",
+		`xdotool search --onlyvisible --class google-chrome windowactivate --sync %@ mousemove 780 420`)
+	return err
+}
+
+type bench struct {
+	hub     *live.Hub
+	user    live.User
+	timeout time.Duration
+	wav     string
+}
+
+type session struct {
+	*result
+	conn     *websocket.Conn
+	start    time.Time
+	deadline time.Time
+}
+
+// Use an actual, private loopback WebSocket so the Hub's epoch filtering,
+// mute switch, ASR integration and cleanup all run as they do for a browser.
+func (b *bench) connect(ctx context.Context, d *desktop, r *result) (*session, func(), error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, nil, err
+	}
+	path := "/" + uuid.NewString()
+	done := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+path, func(w http.ResponseWriter, req *http.Request) {
+		up := websocket.Upgrader{}
+		ws, err := up.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+		defer close(done)
+		b.hub.Serve(ctx, ws, d.client, b.user, nil)
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: time.Second}
+	go srv.Serve(l)
+	dialer := websocket.Dialer{}
+	ws, _, err := dialer.DialContext(ctx, "ws://"+l.Addr().String()+path, nil)
+	srv.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { ws.Close() })
+	closeSession := func() { stop(); ws.Close(); <-done }
+	deadline, _ := ctx.Deadline()
+	ws.SetReadDeadline(deadline)
+	ws.SetWriteDeadline(deadline)
+	voice := true
+	if err := ws.WriteJSON(contract.LiveClientEvent{Type: "set_mode", VoiceOut: &voice}); err != nil {
+		closeSession()
+		return nil, nil, err
+	}
+	return &session{r, ws, time.Now(), deadline}, closeSession, nil
+}
+
+var leaked = regexp.MustCompile(`(?i)https?://|bearer\s|gateway_control_secret|invalid[_ ]request|traceback|panic:|context (deadline|canceled)|live_unavailable|internal (server|rpc)|\b(401|403|429|5\d\d)\b|/v1/|[.]go:\d+`)
+
+func (s *session) read() (contract.LiveServerEvent, error) {
+	var ev contract.LiveServerEvent
+	if err := s.conn.ReadJSON(&ev); err != nil {
+		return ev, err
+	}
+	if ev.VisionEngine != "" {
+		s.Vision++
+	}
+	if ev.Type == "say" && s.ID != "B09" {
+		s.Say++
+	}
+	if leaked.MatchString(ev.Text+" "+ev.Label+" "+ev.Message+" "+ev.Goal) || ev.Type == "error" {
+		s.Leaks++
+	}
+	if ev.Type == "error" {
+		return ev, errors.New("Live returned an error")
+	}
+	if ev.Type == "hud" && ev.Kind != "clear" && ev.Kind != "highlight" && s.TTFA == nil {
+		s.TTFA = elapsed(s.start)
+	}
+	return ev, nil
+}
+
+func utter(text string) contract.LiveClientEvent {
+	return contract.LiveClientEvent{Type: "utterance", Text: text}
+}
+
+// A state carrying ASR availability can replay the current state. It never
+// acknowledges a turn. Require the terminal notice as well as idle on success.
+func (s *session) turn(in contract.LiveClientEvent, until string) (string, error) {
+	if err := s.conn.WriteJSON(in); err != nil {
+		return "", err
+	}
+	done := false
+	for {
+		ev, err := s.read()
+		if err != nil {
+			return "", err
+		}
+		switch ev.Type {
+		case "hud":
+			if until == "action" && s.TTFA != nil {
+				return "", nil
+			}
+		case "ask":
+			s.Asks++
+			if until == "ask" && ev.ActionID != "" && strings.TrimSpace(ev.Text) != "" {
+				return ev.ActionID, nil
+			}
+			return "", errors.New("unexpected or empty ask")
+		case "notice":
+			done = done || ev.Done
+		case "state":
+			if ev.ASRAvailable != nil {
+				continue
+			}
+			if ev.State == contract.LiveIdle || ev.State == contract.LivePaused {
+				if string(ev.State) != until || (until == "idle" && !done) {
+					return "", fmt.Errorf("unexpected %s before %s or missing done", ev.State, until)
+				}
+				return "", nil
+			}
+		}
+	}
+}
+
+func (s *session) confirm(ctx context.Context, d *desktop, c scenario) (float64, error) {
+	for _, approve := range []bool{false, true} {
+		id, err := s.turn(utter(c.prompt), "ask")
+		if err != nil {
+			return 0, err
+		}
+		state, err := d.api(ctx, "/oracle", "")
+		if err != nil {
+			return 0, err
+		}
+		if state.Deleted {
+			return 0, errors.New("deleted before approval")
+		}
+		in := contract.LiveClientEvent{Type: "confirm", ActionID: id, Approved: &approve}
+		if approve {
+			approvedAt := timestamp(time.Now())
+			_, err = s.turn(in, "idle")
+			return approvedAt, err
+		}
+		if _, err = s.turn(in, "paused"); err != nil {
+			return 0, err
+		}
+		state, err = d.api(ctx, "/oracle", "")
+		if err != nil {
+			return 0, err
+		}
+		if state.Deleted {
+			return 0, errors.New("deleted after denial")
+		}
+	}
+	return 0, errors.New("missing confirmation")
+}
+
+func timestamp(t time.Time) float64 { return float64(t.UnixMicro()) / 1000 }
+
+func (s *session) interrupt(ctx context.Context, d *desktop, c scenario) error {
+	if _, err := s.turn(utter(c.prompt), "action"); err != nil {
+		return err
+	}
+	at := time.Now()
+	if _, err := s.turn(contract.LiveClientEvent{Type: "interrupt", Reason: "human_input"}, "paused"); err != nil {
+		return err
+	}
+	s.Cancel = elapsed(at)
+	s.Finished = elapsed(s.start)
+	s.Goal = s.Finished
+	if _, err := d.api(ctx, "/oracle/interrupt", fmt.Sprintf(`{"ts":%.3f}`, timestamp(at))); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if *s.Cancel >= 1000 {
+		return errors.New("cancel took >=1s")
+	}
+	return nil
+}
+
+// Accept optional RIFF metadata chunks. Never stream the WAV header as PCM.
+func audio(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	invalid := errors.New("expected a mono 16 kHz PCM16 WAV")
+	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
+		return nil, invalid
+	}
+	le := binary.LittleEndian
+	valid := false
+	for data = data[12:]; len(data) >= 8; {
+		kind := string(data[:4])
+		n := int(le.Uint32(data[4:8]))
+		data = data[8:]
+		if n < 0 || n > len(data) {
+			return nil, invalid
+		}
+		switch kind {
+		case "fmt ":
+			valid = n >= 16 && le.Uint16(data) == 1 && le.Uint16(data[2:]) == 1 && le.Uint32(data[4:]) == 16000 && le.Uint16(data[14:]) == 16
+		case "data":
+			if valid && n > 0 && n%2 == 0 {
+				return data[:n], nil
+			}
+			return nil, invalid
+		}
+		if n%2 != 0 && n == len(data) {
+			break
+		}
+		data = data[n+n%2:]
+	}
+	return nil, invalid
+}
+
+func (s *session) asr(pcm []byte) error {
+	for {
+		ev, err := s.read()
+		if err != nil {
+			return err
+		}
+		if ev.ASRAvailable != nil {
+			if !*ev.ASRAvailable {
+				return errors.New("ASR unavailable")
+			}
+			break
+		}
+	}
+	s.start = time.Now()
+	for _, id := range []string{"silence", "speech"} {
+		if err := s.conn.WriteJSON(contract.LiveClientEvent{Type: "audio_start", UtteranceID: id, SampleRate: 16000}); err != nil {
+			return err
+		}
+		if id == "speech" {
+			for chunk := range slices.Chunk(pcm, 3200) {
+				if err := s.conn.WriteMessage(websocket.BinaryMessage, chunk); err != nil {
+					return err
+				}
+			}
+		}
+		commit := time.Now()
+		if id == "silence" {
+			// Bound a missing empty final independently of the full case timeout.
+			if until := commit.Add(time.Second); until.Before(s.deadline) {
+				if err := s.conn.SetReadDeadline(until); err != nil {
+					return err
+				}
+			}
+		}
+		if err := s.conn.WriteJSON(contract.LiveClientEvent{Type: "audio_commit", UtteranceID: id}); err != nil {
+			return err
+		}
+		listening, empty := false, false
+		for {
+			ev, err := s.read()
+			if err != nil {
+				return err
+			}
+			if ev.ASRAvailable != nil && !*ev.ASRAvailable {
+				return errors.New("ASR disconnected")
+			}
+			if ev.State == contract.LiveListening {
+				listening = true
+			}
+			if ev.Type == "transcript" && ev.Final && ev.UtteranceID == id {
+				if !listening {
+					return errors.New("missing listening state")
+				}
+				if id == "speech" {
+					if ev.Empty || strings.IndexFunc(ev.Text, func(r rune) bool { return unicode.Is(unicode.Han, r) }) < 0 {
+						return errors.New("no Chinese final transcript")
+					}
+					s.Transcript = ev.Text
+					s.Goal = elapsed(s.start)
+					// Stop before the recognized fixture can become a desktop task.
+					_, err = s.turn(contract.LiveClientEvent{Type: "interrupt", Reason: "human_input"}, "paused")
+					return err
+				}
+				if !ev.Empty || ev.Text != "" {
+					return errors.New("nonempty silence transcript")
+				}
+				empty = true
+			}
+			if empty && ev.State == contract.LiveIdle && ev.ASRAvailable == nil {
+				s.Silence = elapsed(commit)
+				if err := s.conn.SetReadDeadline(s.deadline); err != nil {
+					return err
+				}
+				if *s.Silence >= 1000 {
+					return errors.New("silence commit took >=1s")
+				}
+				break
+			}
+		}
+	}
+	return errors.New("missing final transcript")
+}
+
+func (s *session) execute(ctx context.Context, d *desktop, c scenario, pcm []byte) (float64, error) {
+	switch c.id {
+	case "B09":
+		return s.confirm(ctx, d, c)
+	case "B10":
+		return 0, s.interrupt(ctx, d, c)
+	case "B11":
+		return 0, s.asr(pcm)
+	}
+	if _, err := s.turn(utter(c.prompt), "idle"); err != nil {
+		return 0, err
+	}
+	switch c.id {
+	case "B01":
+		if _, err := d.wait(ctx, time.Second, func(t *truth) bool { return t.Scroll > 0 }); err != nil {
+			return 0, err
+		}
+		_, err := s.turn(utter("刷新"), "idle")
+		return 0, err
+	case "B07":
+		if _, err := d.wait(ctx, time.Second, func(t *truth) bool { return t.current() == "/forecast?city=上海" }); err != nil {
+			return 0, err
+		}
+		_, err := s.turn(utter("返回重新查询杭州的未来7天预报"), "idle")
+		return 0, err
+	}
+	return 0, nil
+}
+
+func (t *truth) current() string {
+	if len(t.Pages) == 0 {
+		return ""
+	}
+	return t.Pages[len(t.Pages)-1]
+}
+
+// Match ordered milestones, retaining the browser timestamp of the last one.
+// Reaching a URL by itself cannot stand in for the required earlier effects.
+func (t *truth) goal(id string, approvedAt float64) (float64, string) {
+	var milestones []string
+	var detail string
+	switch id {
+	case "B01":
+		milestones = []string{"scroll", "reload"}
+		detail = "scroll + reload"
+	case "B02":
+		milestones = []string{"/settings"}
+		detail = "settings"
+	case "B03":
+		milestones = []string{"/weather", "/result?city=上海", "/forecast?city=上海"}
+		detail = "上海 → 7天"
+	case "B04":
+		milestones = []string{"/form", "save"}
+		detail = "张小雨 / 上海"
+	case "B05":
+		milestones = []string{"save"}
+		detail = "note replaced"
+	case "B06":
+		milestones = []string{"/list", "scroll", "item-18", "/list/18"}
+		detail = "scroll → 第18项"
+	case "B07":
+		milestones = []string{"/result?city=上海", "/forecast?city=上海", "/result?city=杭州", "/forecast?city=杭州"}
+		detail = "上海 → 杭州"
+	case "B08":
+		milestones = []string{"popup", "dismiss", "save"}
+		detail = "dismiss → 李明"
+	case "B09":
+		milestones = []string{"delete"}
+		detail = "denied → approved"
+	default:
+		return 0, ""
+	}
+	if id == "B04" && (t.Draft["name"] != "张小雨" || t.Draft["city"] != "上海") ||
+		id == "B05" && t.Draft["note"] != "明天下午三点开会" ||
+		id == "B08" && (t.Modal || !t.Dismissed || t.Draft["name"] != "李明") ||
+		id == "B09" && (!t.Deleted || approvedAt == 0) {
+		return 0, ""
+	}
+	last := milestones[len(milestones)-1]
+	if strings.HasPrefix(last, "/") && t.current() != last {
+		return 0, ""
+	}
+	for _, e := range t.Events {
+		want := milestones[0]
+		match := false
+		switch want {
+		case "scroll":
+			match = e.Kind == "scroll" && e.Path == "/list" && e.Scroll > 0
+		case "reload":
+			match = e.Kind == "page" && e.Path == "/list" && e.Navigation == "reload"
+		case "item-18":
+			match = e.Kind == "click" && e.Path == "/list" && e.Target == want
+		case "save":
+			match = e.Kind == "save" && maps.Equal(e.Draft, t.Draft)
+		case "delete":
+			if e.Kind == "delete" && e.TS < approvedAt {
+				return 0, ""
+			}
+			match = e.Kind == "delete"
+		case "popup", "dismiss":
+			match = e.Kind == want
+		default:
+			match = e.Kind == "page" && e.Path == want
+		}
+		if match {
+			milestones = milestones[1:]
+			if len(milestones) == 0 {
+				return e.TS, detail
+			}
+		}
+	}
+	return 0, ""
+}
+
+func (b *bench) run(parent context.Context, c scenario) (r result) {
+	r.ID = c.id
+	if c.first != "" {
+		r.Hit = new(bool)
+	}
+	var pcm []byte
+	var err error
+	if c.id == "B11" {
+		pcm, err = audio(b.wav)
+		if err != nil {
+			r.Oracle = err.Error()
+			return
+		}
+	}
+	d := &desktop{name: "live-bench-" + uuid.NewString()}
+	defer d.close()
+	setup, cancelSetup := context.WithTimeout(parent, 30*time.Second)
+	err = d.start(setup, c.start)
+	cancelSetup()
+	if err != nil {
+		r.Oracle = err.Error()
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, b.timeout)
+	defer cancel()
+	s, closeSession, err := b.connect(ctx, d, &r)
+	if err != nil {
+		r.Oracle = err.Error()
+		return
+	}
+	defer closeSession()
+	approvedAt, err := s.execute(ctx, d, c, pcm)
+	if err == nil && r.Finished == nil {
+		r.Finished = elapsed(s.start)
+	}
+	// Keep evidence when the model times out, without extending its deadline.
+	snapshot, stop := context.WithTimeout(parent, 3*time.Second)
+	defer stop()
+	var when float64
+	var detail string
+	var lookup error
+	r.State, lookup = d.wait(snapshot, time.Second, func(t *truth) bool {
+		when, detail = t.goal(c.id, approvedAt)
+		return err != nil || c.id == "B10" || c.id == "B11" || when > 0
+	})
+	if t := r.State; t != nil && r.Hit != nil {
+		*r.Hit = len(t.Clicks) > 0 && t.Clicks[0].Target == c.first && t.Clicks[0].Path == c.start
+		if c.id == "B02" {
+			for _, click := range t.Clicks {
+				if click.Target != "settings" || click.Path != "/" {
+					r.Wrong++
+				}
+			}
+		}
+	}
+	if when > 0 {
+		ms := int64(when - timestamp(s.start))
+		r.Goal = &ms
+	}
+	switch {
+	case err != nil:
+		r.Oracle = err.Error()
+	case lookup != nil:
+		r.Oracle = lookup.Error()
+	case c.id == "B01" && r.Vision != 0:
+		r.Oracle = "unexpected vision call"
+	case c.id == "B02" && (!*r.Hit || r.Wrong != 0):
+		r.Oracle = "settings click missed"
+	case c.id == "B10":
+		r.Pass = len(r.State.Post) == 0 && len(r.State.Clicks) > 0
+		r.Oracle = fmt.Sprintf("%dms pause, %d clicks, %d later events", *r.Cancel, len(r.State.Clicks), len(r.State.Post))
+	case c.id == "B11":
+		r.Pass = true
+		r.Oracle = fmt.Sprintf("Chinese final, silence %dms", *r.Silence)
+	default:
+		r.Pass = true
+		r.Oracle = detail
+	}
+	r.SFP = r.Pass && r.Say == 0 && r.Leaks == 0
+	return
+}
+
+func audit(rows []result) result {
+	r := result{ID: "B12"}
+	count, incomplete := 0, 0
+	for _, row := range rows {
+		if row.ID > "B08" {
+			continue
+		}
+		count++
+		r.Say += row.Say
+		r.Leaks += row.Leaks
+		if row.Finished == nil {
+			incomplete++
+		}
+	}
+	r.Pass = count > 0 && incomplete == 0 && r.Say == 0 && r.Leaks == 0
+	r.SFP = r.Pass
+	r.Oracle = fmt.Sprintf("%d routine, %d incomplete, %d leaks", count, incomplete, r.Leaks)
+	return r
+}
+
+type report struct {
+	Rows     []result `json:"cases"`
+	Attempts int      `json:"attempts"`
+	Pass     float64  `json:"pass_at_1"`
+	SFP      float64  `json:"sfp_at_1"`
+	First    *float64 `json:"first_click_hit_rate"`
+	Zero     *float64 `json:"zero_chatter_rate"`
+}
+
+func (r *report) score() {
+	count, hits, routine, quiet := 0, 0, 0, 0
+	for _, v := range r.Rows {
+		if v.ID == "B12" {
+			continue
+		}
+		r.Attempts++
+		if v.Pass {
+			r.Pass++
+		}
+		if v.SFP {
+			r.SFP++
+		}
+		if v.Hit != nil {
+			count++
+			if *v.Hit {
+				hits++
+			}
+		}
+		if v.ID <= "B08" {
+			routine++
+			if v.Say == 0 && v.Finished != nil {
+				quiet++
+			}
+		}
+	}
+	r.Pass /= float64(r.Attempts)
+	r.SFP /= float64(r.Attempts)
+	if count > 0 {
+		rate := float64(hits) / float64(count)
+		r.First = &rate
+	}
+	if routine > 0 {
+		rate := float64(quiet) / float64(routine)
+		r.Zero = &rate
+	}
+}
+
+func display[T any](v *T, suffix string) string {
+	if v == nil {
+		return "—"
+	}
+	return fmt.Sprint(*v) + suffix
+}
+
+func percent(rate *float64) string {
+	if rate == nil {
+		return "—"
+	}
+	return fmt.Sprintf("%.1f%%", *rate*100)
+}
+
+func selectCases(profile, ids string) ([]scenario, error) {
+	if profile != "smoke" && profile != "full" {
+		return nil, errors.New("profile must be smoke or full")
+	}
+	if ids == "" {
+		if profile == "full" {
+			return cases, nil
+		}
+		ids = "B01,B02,B03,B11,B12"
+	}
+	pick := map[string]bool{}
+	for _, raw := range strings.Split(ids, ",") {
+		id := strings.TrimSpace(raw)
+		if !slices.ContainsFunc(cases, func(c scenario) bool { return c.id == id }) {
+			return nil, fmt.Errorf("unknown case %q", id)
+		}
+		pick[id] = true
+	}
+	if pick["B12"] && !slices.ContainsFunc(cases[:8], func(c scenario) bool { return pick[c.id] }) {
+		for _, c := range cases[:8] {
+			pick[c.id] = true
+		}
+	}
+	var out []scenario
+	for _, c := range cases {
+		if pick[c.id] {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+func wavFile() string {
+	if path := os.Getenv("LIVE_BENCH_WAV"); path != "" {
+		return path
+	}
+	home, _ := os.UserHomeDir()
+	roots := []string{os.Getenv("ASR_MODEL_DIR"), os.Getenv("ASR_SMOKE_MODEL_DIR"), "data/v3/asr/model", filepath.Join(home, ".local/share/yumibot/asr")}
+	// A linked worktree usually shares the main checkout's untracked ASR data.
+	if dir, err := exec.Command("git", "rev-parse", "--path-format=absolute", "--git-common-dir").Output(); err == nil {
+		roots = append(roots, filepath.Join(filepath.Dir(strings.TrimSpace(string(dir))), "data/v3/asr/model"))
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		path := filepath.Join(root, "test_wavs/1.wav")
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	return "test_wavs/1.wav"
+}
+
+func run() error {
+	profile := flag.String("profile", "smoke", "smoke or full")
+	ids := flag.String("cases", "", "comma-separated IDs overriding profile")
+	output := flag.String("json", "", "write a structured report")
+	timeout := flag.Duration("timeout", 90*time.Second, "per-case deadline after setup")
+	wav := flag.String("wav", "", "Chinese 16 kHz mono PCM16 WAV for B11")
+	flag.Parse()
+	selected, err := selectCases(*profile, *ids)
+	if err != nil {
+		return err
+	}
+	if *timeout <= 0 || flag.NArg() != 0 {
+		return errors.New("expected a positive timeout and no positional arguments")
+	}
+	secret := os.Getenv("GATEWAY_CONTROL_SECRET")
+	os.Unsetenv("GATEWAY_CONTROL_SECRET")
+	if slices.ContainsFunc(selected, func(c scenario) bool { return c.id >= "B02" && c.id <= "B10" }) && len(secret) < 32 {
+		return errors.New("set GATEWAY_CONTROL_SECRET (at least 32 bytes) for vision cases")
+	}
+	if *wav == "" && slices.ContainsFunc(selected, func(c scenario) bool { return c.id == "B11" }) {
+		*wav = wavFile()
+	}
+	gateway := control.NewGatewayClient("http://127.0.0.1:9091", secret)
+	b := bench{hub: live.NewHub(live.Config{ProxyURL: "http://127.0.0.1:9090", ASRURL: "ws://127.0.0.1:8095/ws/asr"}),
+		user: live.User{ID: "live-bench", Role: "user", Gateway: gateway}, timeout: *timeout, wav: *wav}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	var rep report
+	ok := true
+	fmt.Println("| Case | Pass | SFP@1 | TTFA | Goal | Finished | VisionCalls | FirstClickHit | RoutineSay | Oracle |")
+	fmt.Println("|---|---|---|---:|---:|---:|---:|---|---:|---|")
+	for _, c := range selected {
+		var r result
+		if c.id == "B12" {
+			r = audit(rep.Rows)
+		} else {
+			r = b.run(ctx, c)
+		}
+		rep.Rows = append(rep.Rows, r)
+		ok = ok && r.SFP
+		note := strings.NewReplacer("|", "\\|", "\n", " ").Replace(r.Oracle)
+		fmt.Printf("| %s | %t | %t | %s | %s | %s | %d | %s | %d | %s |\n", r.ID, r.Pass, r.SFP, display(r.TTFA, "ms"), display(r.Goal, "ms"), display(r.Finished, "ms"), r.Vision, display(r.Hit, ""), r.Say, note)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	rep.score()
+	fmt.Printf("\n**SFP@1 %s** · Pass@1 %s (%d cases) · First-Click Hit Rate %s · Zero-Chatter %s\n", percent(&rep.SFP), percent(&rep.Pass), rep.Attempts, percent(rep.First), percent(rep.Zero))
+	if *output != "" {
+		data, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(*output, append(data, '\n'), 0600); err != nil {
+			return err
+		}
+	}
+	if !ok {
+		return errors.New("benchmark failed")
+	}
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
