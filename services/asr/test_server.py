@@ -1,15 +1,19 @@
 """Exercise the actual HTTP/WebSocket listener with a deterministic recognizer."""
 
 import asyncio
+import io
 import json
 import os
 import struct
 import tempfile
+import threading
 import unittest
 import wave
 import weakref
+from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -101,6 +105,35 @@ class FakeRecognizer:
 
 
 class ConfigTests(unittest.TestCase):
+    def test_sense_voice_discovery_threads_and_opt_out(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            root = Path(directory)
+            os.environ.update(ASR_MODEL_DIR=str(root / "model"), ASR_NUM_THREADS="3",
+                              ASR_SILENCE_ENDPOINT_SECONDS="0.38", ASR_VAD_MIN_SILENCE_DURATION="1")
+            sibling = root / "sense-voice"
+            sibling.mkdir()
+            (sibling / "model.onnx").touch()
+            self.assertIsNone(server.load_sense_voice(server.Config.from_env()))
+            (sibling / "tokens.txt").touch()
+            config = server.Config.from_env()
+            self.assertEqual(config.sense_voice_dir, sibling)
+            self.assertEqual(config.final_num_threads, 3)
+            self.assertEqual(config.min_silence_duration, 0.38)
+            fake = Mock()
+            with patch.dict("sys.modules", sherpa_onnx=fake):
+                server.load_sense_voice(config)
+                factory = fake.OfflineRecognizer.from_sense_voice
+                self.assertEqual(factory.call_args.kwargs["model"], str(sibling / "model.onnx"))
+                os.environ["ASR_SENSE_VOICE_DIR"] = "off"
+                self.assertIsNone(server.load_sense_voice(server.Config.from_env()))
+                override = sibling.rename(root / "override")
+                (override / "model.int8.onnx").touch()
+                os.environ.update(ASR_SENSE_VOICE_DIR=str(override), ASR_FINAL_NUM_THREADS="4")
+                server.load_sense_voice(server.Config.from_env())
+                factory.assert_called_with(model=str(override / "model.int8.onnx"),
+                                           tokens=str(override / "tokens.txt"), language="auto",
+                                           use_itn=True, num_threads=4, provider="cpu")
+
     def test_vad_discovery_override_and_disable(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
                 os.environ, {"ASR_MODEL_DIR": directory}, clear=True):
@@ -144,7 +177,7 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             config = server.Config.from_env()
             self.assertEqual((config.min_speech_duration, config.min_silence_duration,
-                              config.max_speech_seconds), (0.096, 0.35, 12.0))
+                              config.max_speech_seconds), (0.096, 0.45, 12.0))
             os.environ.update(ASR_VAD_MIN_SPEECH_DURATION="0.13",
                               ASR_VAD_MIN_SILENCE_DURATION="0.42",
                               ASR_MAX_SPEECH_SECONDS="8")
@@ -213,6 +246,7 @@ class ServerTests(ListenerTests):
     async def test_health_and_invalid_handshakes(self):
         self.assertEqual(await self.health(), {
             "status": "ok", "model_dir": "/mock", "active_sessions": 0, "max_sessions": 8,
+            "sense_voice_enabled": False,
         })
         await self.connect(UPGRADE.replace(b"/ws/asr", b"/unknown"), 404)
         await self.connect(UPGRADE.replace(b"13\r\n", b"12\r\n"), 426)
@@ -432,7 +466,7 @@ class VadTests(ListenerTests):
         await self.transcript(reader, "hello", False)
         await self.transcript(reader, "hello!", True)
         decoded = np.concatenate([samples for _, samples in self.rec.decoded])
-        expected = self.noise * 12 + self.speech + bytes(len(stop) + 2 * 6400)
+        expected = self.noise * 12 + self.speech + stop + bytes(2 * 6400)
         np.testing.assert_array_equal(decoded, np.frombuffer(expected, "<i2") / 32768.0)
 
     async def test_isolation_start_reset_and_commit_clear_state(self):
@@ -499,19 +533,20 @@ class VadTests(ListenerTests):
                       "chars", "empty", "reason", "decode_ms"):
             self.assertIn(field + "=", data)
 
-    async def test_max_length_counts_rejected_windows_and_preserves_next_tail(self):
-        session = server.Session(self.rec, FakeVad())
-        stop = struct.pack("<h", -8192) * server.VAD_WINDOW
-        phrase = self.noise + self.speech + stop + self.noise * 373
-        with self.assertLogs(level="INFO") as logs:
-            events = session.process(2, phrase + self.noise[:24])
-            self.assertEqual(session.received, len(phrase) // 2 + 12)
-            self.assertEqual(session.pending.size, 12)
-            self.assertEqual([e["text"] for e in events if e["final"]], ["hello!"])
-            self.assertIn("reason=max_len", logs.output[-1])
-            events = session.process(2, self.noise[24:] + self.speech * 375)
-            self.assertEqual([e["text"] for e in events if e["final"]], ["hello!"])
-            self.assertIn("speech_ms=12000", logs.output[-1])
+    async def test_max_length_caps_preroll_and_preserves_next_tail(self):
+        session = server.Session(self.rec, FakeVad(), capture=True)
+        phrase = self.noise * 12 + self.speech * 375
+        events = session.process(2, phrase + self.noise[:24])
+        self.assertEqual(session.received, len(phrase) // 2 + 12)
+        self.assertEqual(session.pending.size, 12)
+        final, = [e for e in events if isinstance(e, server.Final)]
+        self.assertEqual(final.reason, "max_len")
+        self.assertEqual(final.audio.size, 12 * server.SAMPLE_RATE)
+        self.assertEqual(final.resolve()["text"], "hello!")
+        events = session.process(2, self.noise[24:] + self.speech * 375)
+        final, = [e for e in events if isinstance(e, server.Final)]
+        self.assertEqual(final.speech_ms, 12000)
+        self.assertEqual(final.resolve()["text"], "hello!")
 
     async def test_short_fillers_punctuation_and_real_commands(self):
         reader, writer = await self.connect()
@@ -526,15 +561,201 @@ class VadTests(ListenerTests):
                 await self.transcript(reader, expected, True, **({} if expected else {"empty": True}))
 
 
+class FakeSenseVoice:
+    def __init__(self, *texts):
+        self.texts = iter(texts)
+        self.inputs = []
+
+    def create_stream(self):
+        return FakeStream()
+
+    def decode_stream(self, stream):
+        self.inputs.append(stream.pending.pop())
+        stream.result = SimpleNamespace(text=next(self.texts))
+
+
+class TwoPassTests(ListenerTests):
+    speech = VadTests.speech
+    noise = VadTests.noise
+    stop = struct.pack("<h", -8192) * server.VAD_WINDOW
+
+    async def start_two_pass(self, *texts, **env):
+        self.online = FakeRecognizer()
+        self.offline = FakeSenseVoice(*texts)
+        with patch.dict(os.environ, dict(ASR_MODEL_DIR="/mock", ASR_LISTEN_PORT="0", **env), clear=True):
+            config = server.Config.from_env()
+        await self.launch(server.ASRServer(config, lambda _: self.online, lambda _: FakeVad(),
+                                           lambda _: self.offline))
+        self.assertTrue((await self.health())["sense_voice_enabled"])
+        return await self.connect()
+
+    async def test_fast_silence_final_replaces_partial_and_preserves_raw_preroll(self):
+        reader, writer = await self.start_two_pass(
+            "<|zh|><|NEUTRAL|><|Speech|><|withitn|> 打开git hub、chrome、EXCEL、p d f和b 站。 ")
+        writer.write(command("start", utterance_id="voice") + frame(2, self.noise * 16 + self.speech))
+        await self.transcript(reader, "hello", False, utterance_id="voice")
+        # No Zipformer endpoint, commit, timer, or extra PCM after the falling VAD edge.
+        writer.write(frame(2, self.stop))
+        await self.transcript(reader, "打开GitHub、Chrome、Excel、PDF和B站。", True, utterance_id="voice")
+        rate, samples = self.offline.inputs[0]
+        self.assertEqual((rate, samples.dtype), (16000, np.float32))
+        expected = self.noise * 12 + self.speech + self.stop
+        np.testing.assert_array_equal(samples, np.frombuffer(expected, "<i2") / 32768)
+        writer.write(command("commit", utterance_id="voice") + frame(9))
+        self.assertEqual(await receive(reader), (10, b""))
+
+    async def test_slow_final_allows_live_ingestion_and_orders_continuous_results(self):
+        reader, writer = await self.start_two_pass("第一句", "第二句")
+        entered, release, second = threading.Event(), threading.Event(), threading.Event()
+        offline_decode = self.offline.decode_stream
+        online_decode = self.online.decode_stream
+
+        def blocked(stream):
+            entered.set()
+            release.wait(5)
+            offline_decode(stream)
+
+        def observe(stream):
+            online_decode(stream)
+            if entered.is_set():
+                second.set()
+
+        self.offline.decode_stream = blocked
+        self.online.decode_stream = observe
+        uid = "mic"
+        try:
+            writer.write(command("start", mode="continuous", utterance_id=uid)
+                         + frame(2, self.noise * 63 + self.speech + self.stop))
+            await self.transcript(reader, "hello", False, utterance_id=uid)
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            writer.write(frame(9, b"ping") + frame(2, self.noise * 20 + self.speech * 2 + self.stop))
+            self.assertTrue(await asyncio.to_thread(second.wait, 2))
+        finally:
+            release.set()
+        await self.transcript(reader, "第一句", True, utterance_id=uid)
+        self.assertEqual(await receive(reader), (10, b"ping"))
+        await self.transcript(reader, "hello", False, utterance_id=uid)
+        await self.transcript(reader, "第二句", True, utterance_id=uid)
+        self.assertEqual([len(samples) for _, samples in self.offline.inputs],
+                         [14 * server.VAD_WINDOW, 15 * server.VAD_WINDOW])
+
+    async def test_commit_short_commands_filters_and_zipformer_endpoint(self):
+        reader, writer = await self.start_two_pass("停", "好", "确认", "取消", "嗯。", "…", "excellent")
+        writer.write(frame(2, self.noise) + command("commit"))
+        await self.transcript(reader, "", True, empty=True)
+        self.assertFalse(self.offline.inputs)
+        for text in ("停", "好", "确认", "取消", "", ""):
+            writer.write(frame(2, self.speech[:400]) + command("commit"))
+            await self.transcript(reader, text, True, **({} if text else {"empty": True}))
+            self.assertEqual(len(self.offline.inputs[-1][1]), 200)
+        writer.write(frame(2, self.speech + b"\xff\x7f" * server.VAD_WINDOW))
+        await self.transcript(reader, "excellent", True)
+
+    async def test_debug_disabled_and_decode_failure_is_private(self):
+        reader, writer = await self.start_two_pass("好")
+        self.assertIsNone(self.service.debug)
+        with patch.object(server.DebugRing, "save") as save, self.assertLogs(level="INFO") as logs:
+            writer.write(frame(2, self.speech + self.stop))
+            await self.transcript(reader, "好", True)
+            with patch.object(self.offline, "decode_stream", side_effect=RuntimeError("sensitive")):
+                writer.write(frame(2, self.noise + self.speech + self.stop))
+                await self.transcript(reader, "hello", False)
+                await self.transcript(reader, "hello!", True)
+            save.assert_not_called()
+        data = " ".join(logs.output)
+        self.assertIn("engine=zipformer", data)
+        self.assertNotIn("sensitive", data)
+        self.assertNotIn("hello", data)
+
+    def test_debug_long_recordings_stay_under_byte_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            other = directory / "unrelated.wav"
+            other.touch()
+            ring = server.DebugRing(directory, 30)
+            audio = np.zeros(12 * server.SAMPLE_RATE, dtype=np.float32)
+            for _ in range(30):
+                ring.save(audio, server.SAMPLE_RATE, {})
+            self.assertTrue(other.exists())
+            self.assertLess(sum(p.stat().st_size for p in directory.iterdir()), 10_000_000)
+            self.assertEqual(len(list(directory.glob("*.json"))), 26)
+
+    async def test_debug_rotation_pcm_metadata_privacy_and_write_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "private"
+            texts = [f"私密内容{i}" for i in range(5)]
+            reader, writer = await self.start_two_pass(
+                *texts, ASR_DEBUG_DIR=str(directory), ASR_DEBUG_MAX_FILES="3")
+            audio = self.noise + self.speech + self.stop
+            with self.assertLogs(level="INFO") as logs, redirect_stdout(io.StringIO()) as output:
+                for text in texts[:4]:
+                    writer.write(frame(2, audio))
+                    await self.transcript(reader, "hello", False)
+                    await self.transcript(reader, text, True)
+                with patch.object(Path, "open", side_effect=OSError("disk full")):
+                    writer.write(frame(2, audio))
+                    await self.transcript(reader, "hello", False)
+                    await self.transcript(reader, texts[-1], True)
+            data = " ".join(logs.output) + output.getvalue()
+            for private in ("私密内容", "hello"):
+                self.assertNotIn(private, data)
+            for field in ("engine=sense_voice", "final_ms=", "decode_ms=", "reason=silence"):
+                self.assertIn(field, data)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(len(list(directory.iterdir())), 6)
+            for path, text in zip(sorted(directory.glob("*.json")), texts[1:4], strict=True):
+                metadata = json.loads(path.read_text())
+                self.assertEqual(set(metadata), {"timestamp", "mode", "reason", "audio_ms", "speech_ms",
+                                                 "decode_ms", "final_ms", "zipformer_text", "final_text", "empty"})
+                self.assertEqual(metadata["final_text"], text)
+                self.assertEqual(metadata["zipformer_text"], "hello!")
+                self.assertEqual(metadata["audio_ms"], 96)
+                self.assertEqual(metadata["speech_ms"], 32)
+                self.assertFalse(metadata["empty"])
+                with wave.open(str(path.with_suffix(".wav"))) as wav:
+                    self.assertEqual(wav.getparams()[:3], (1, 2, 16000))
+                    self.assertEqual(wav.readframes(wav.getnframes()), audio)
+
+
 SMOKE_DIR = os.getenv("ASR_SMOKE_MODEL_DIR") or os.getenv("ASR_MODEL_DIR")
 
 
 @unittest.skipUnless(SMOKE_DIR and (Path(SMOKE_DIR) / "test_wavs/1.wav").is_file(),
                      "set ASR_MODEL_DIR with bilingual test WAVs for real Zipformer")
 class ZipformerSmokeTest(ListenerTests):
+    async def test_real_two_pass_wav(self):
+        root = Path(SMOKE_DIR)
+        with patch.dict(os.environ, {"ASR_MODEL_DIR": str(root), "ASR_LISTEN_PORT": "0",
+                                     "ASR_DEBUG_DIR": ""}):
+            config = server.Config.from_env()
+        if config.sense_voice_dir is None:
+            self.skipTest("optional SenseVoice model unavailable")
+        await self.launch(await asyncio.to_thread(server.ASRServer, config))
+        self.assertTrue((await self.health())["sense_voice_enabled"])
+        reader, writer = await self.connect()
+        with wave.open(str(root / "test_wavs/1.wav")) as wav:
+            audio = wav.readframes(wav.getnframes())
+        with self.assertLogs(level="INFO") as logs:
+            writer.write(command("start", utterance_id="two-pass"))
+            for offset in range(0, len(audio), 3200):
+                writer.write(frame(2, audio[offset:offset + 3200]))
+            writer.write(frame(2, bytes(32000)) if config.vad_model else command("commit"))
+            partial = False
+            while True:
+                opcode, payload = await receive(reader)
+                self.assertEqual(opcode, 1)
+                event = json.loads(payload)
+                self.assertEqual(event["utterance_id"], "two-pass")
+                if event["final"]:
+                    self.assertTrue(partial)
+                    self.assertIn("意思", event["text"])
+                    break
+                partial = True
+        self.assertIn("engine=sense_voice", " ".join(logs.output))
+
     async def test_real_streaming_wav(self):
         root = Path(SMOKE_DIR)
-        config = server.Config(root, port=0)
+        config = server.Config(root, port=0, sense_voice_dir=Path("off"))
         await self.launch(await asyncio.to_thread(server.ASRServer, config))
         reader, writer = await self.connect()
         with wave.open(str(root / "test_wavs/1.wav")) as wav:
