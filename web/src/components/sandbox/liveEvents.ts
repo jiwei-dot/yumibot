@@ -1,0 +1,69 @@
+import type { LiveAnnotation, LiveInterruptReason, LiveServerEvent, LiveState } from "@/api/liveTypes"
+
+type Delivery = "reply" | "canvas" | "blocked" | "complete" | null
+
+export const initial = {
+  active: false, state: "idle" as LiveState, transcript: "", goal: "", spoken: "", speaking: false,
+  hud: null as LiveServerEvent | null, notice: null as LiveServerEvent | null, ask: null as LiveServerEvent | null,
+  voiceOut: false, muted: true, micActivated: false, pushing: false, level: 0, error: "", completion: 0,
+  annotations: [] as LiveAnnotation[], reply: null as LiveServerEvent | null, delivery: null as Delivery,
+}
+export type Snapshot = typeof initial
+export const working = (state: LiveState) => state === "thinking" || state === "acting"
+
+export function command(goal: string): Partial<Snapshot> {
+  return { goal, error: "", notice: null, transcript: "", spoken: "", ask: null, state: "idle",
+    annotations: [], reply: null, hud: null, delivery: null }
+}
+
+export function interruptedView(view: Snapshot, reason: LiveInterruptReason): Partial<Snapshot> {
+  const clear = reason === "esc" || reason === "disconnect" || reason === "reset"
+  return { state: "idle", hud: null, notice: null, ask: null, goal: "", spoken: "", speaking: false, transcript: "",
+    delivery: null, reply: clear ? null : view.reply,
+    annotations: clear || reason === "snip" || reason === "human_input" ? [] : view.annotations }
+}
+
+// A delivery is provisional until idle. Never infer a new success from a still-visible overlay.
+export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snapshot> {
+  const { state, text = "" } = event
+  switch (event.type) {
+    case "state":
+      if (!state) return {}
+      if (state === "idle" && (view.delivery === "canvas" || view.delivery === "reply") && !view.error) {
+        return { state, ask: null, delivery: "complete", completion: view.completion + 1 }
+      }
+      if (working(state) && !working(view.state)) {
+        return { state, ask: null, error: "", delivery: null, notice: view.notice?.done ? null : view.notice }
+      }
+      return { state, ask: state === "waiting" ? view.ask : null }
+    case "transcript":
+      if (event.empty || event.final) {
+        return !event.empty && text.trim() ? command(text.trim()) : { transcript: "", state: "idle" }
+      }
+      return { transcript: text, error: "" }
+    case "notice":
+      return { notice: event, error: "", goal: event.goal || view.goal, delivery: event.done === true ? "complete" : null,
+        ...(event.done === true ? { state: "idle", ask: null, completion: view.completion + 1 } : {}) }
+    case "canvas": {
+      const annotations = event.mode === "clear" ? [] : event.items?.slice(0, 8) ?? []
+      if (!annotations.length) return { annotations, delivery: view.delivery === "canvas" ? null : view.delivery }
+      if (view.delivery === "blocked" || view.delivery === "complete" || view.delivery === "reply") return { annotations }
+      return { annotations, delivery: event.done === false || view.error ? null : "canvas", notice: null }
+    }
+    case "reply":
+      if (!text.trim() && !event.title?.trim()) return {}
+      if (event.status === "blocked" || event.done === false || view.error) return { reply: event, delivery: "blocked" }
+      if (view.delivery === "complete") return { reply: event }
+      return { reply: event, delivery: "reply", notice: null }
+    case "ask":
+      return { ask: event, state: "waiting", delivery: null, error: "" }
+    case "error":
+      return { error: event.message || "Live unavailable", state: "idle", ask: null, notice: null, transcript: "", delivery: null }
+    case "hud":
+      return { hud: event.kind === "clear" ? null : event }
+    case "say":
+      return text ? { spoken: text, transcript: "", error: "", speaking: view.voiceOut } : {}
+    default:
+      return {}
+  }
+}

@@ -170,7 +170,7 @@ test("Live Voice in Desktop Theater", async t => {
   await t.test("silent by default, typing before socket open and voice share one session, Stop only cancels work", async t => {
     const { start, requests, contexts, tracks, sockets, spoken, unmount } = await mount(t)
     const command = byName("Live command")
-    assert.equal(command.placeholder, "说或输入指令，直接执行…")
+    assert.equal(command.placeholder, "Talk or type")
     phase("ready")
     await act(async () => command.focus())
     phase("focused")
@@ -235,7 +235,7 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(bar().textContent, "")
     await socket.receive({ type: "state", state: "acting" })
     await socket.receive({ type: "state", state: "idle" })
-    phase("completing")
+    phase("ready")
     await socket.receive({ type: "state", state: "thinking" })
     await socket.receive({ type: "error", message: "failed" })
     await socket.receive({ type: "state", state: "idle" })
@@ -255,6 +255,202 @@ test("Live Voice in Desktop Theater", async t => {
     phase("waiting")
   })
 
+  const drawing = { type: "canvas", mode: "replace", items: [
+    { id: "one", kind: "box", color: "green", box: [50, 120, 850, 320] },
+    { id: "two", kind: "circle", color: "orange", box: [100, 350, 780, 470] },
+    { id: "three", kind: "arrow", color: "blue", from: [720, 600], to: [650, 440] },
+    { id: "four", kind: "line", color: "red", from: [550, 260], to: [790, 260] },
+    { id: "five", kind: "callout", anchor: [995, 995], text: "两个重点" },
+  ] }
+  const answer = { type: "reply", text: "这是屏幕上的回复", anchor: [100, 200, 500, 350], status: "answer" }
+  const annotations = () => slot("desktop-annotations")
+  const reply = () => byName("Desktop reply")
+
+  await t.test("idle, silence and time preserve both layers, with independent dismiss, Escape and new command", async t => {
+    const { start, exit, resize } = await mount(t)
+    const socket = await start(true, false)
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const deliver = async () => {
+      await socket.receive({ type: "state", state: "thinking" })
+      await socket.receive(drawing)
+      await socket.receive(answer)
+      await socket.receive({ type: "state", state: "idle" })
+      phase("completing")
+      await act(async () => t.mock.timers.tick(4000))
+      await socket.receive({ type: "state", state: "idle" })
+      phase("ready")
+      assert.equal(reply().textContent, answer.text)
+      assert.match(annotations().textContent, /两个重点/)
+    }
+    const cleared = () => {
+      assert.equal(reply(), null)
+      assert.equal(annotations(), null)
+    }
+    await deliver()
+    const paths = () => [...annotations().querySelectorAll("path[stroke]")].map(node => node.getAttribute("d"))
+    const original = paths()
+    assert.equal(original.length, 4)
+    assert.equal(annotations().querySelectorAll("button").length, 1)
+    await socket.receive({ type: "transcript", final: true, empty: true })
+    await input(byName("Live command"), "  ")
+    await key(byName("Live command"), "Enter")
+    assert.equal(reply().textContent, answer.text)
+    assert.deepEqual(paths(), original)
+    await act(async () => resize(720))
+    for (const layer of [annotations(), slot("desktop-reply")]) {
+      assert.equal(layer.style.width, "720px")
+      assert.equal(layer.style.top, "50px")
+      assert.equal(layer.style.left, "10px")
+    }
+    assert.notDeepEqual(paths(), original)
+    await press(byName("Dismiss annotations"))
+    assert.equal(annotations(), null)
+    assert.ok(reply())
+    await press(byName("Dismiss reply"))
+    cleared()
+    await deliver()
+    await escape()
+    cleared()
+    assert.equal(exit.mock.callCount(), 0)
+    await deliver()
+    await input(byName("Live command"), "继续")
+    await key(byName("Live command"), "Enter")
+    cleared()
+    await deliver()
+    await socket.receive({ type: "transcript", text: "下一步", final: true })
+    cleared()
+  })
+
+  await t.test("a reply beside the bottom-right target flips left and clears the command bar", async t => {
+    const { start, canvas } = await mount(t)
+    const socket = await start(true, false)
+    const original = window.HTMLElement.prototype.getBoundingClientRect
+    t.mock.method(window.HTMLElement.prototype, "getBoundingClientRect", function () {
+      if (this.dataset.slot === "desktop-reply") return canvas.getBoundingClientRect()
+      if (this.contains(bar())) return { top: 570 }
+      return original.call(this)
+    })
+    await socket.receive({ ...answer, anchor: [995, 990] })
+    Object.defineProperties(reply(), { offsetWidth: { value: 210 }, offsetHeight: { value: 48 } })
+    await act(async () => window.dispatchEvent(new Event("resize")))
+    const left = parseFloat(reply().style.left), top = parseFloat(reply().style.top)
+    assert.ok(left > 0 && left + 210 < 900 * 0.995)
+    assert.ok(top > 0 && 50 + top + 48 < 570)
+  })
+
+  await t.test("only a delivered canvas or answer can complete on idle, and only once", async t => {
+    const { start } = await mount(t)
+    const socket = await start(true, false)
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    for (const event of [answer, drawing, { type: "canvas", mode: "clear" }]) {
+      await socket.receive({ type: "state", state: "acting" })
+      await socket.receive(event)
+      await socket.receive({ type: "state", state: "idle" })
+      phase(event.mode === "clear" ? "ready" : "completing")
+      await act(async () => t.mock.timers.tick(3000))
+      await socket.receive({ type: "state", state: "idle" })
+      phase("ready")
+    }
+  })
+
+  await t.test("drawings pass through, reply selection and passive cursor movement never take control", async t => {
+    const { start, canvas } = await mount(t)
+    const socket = await start(true, false)
+    await socket.receive({ type: "state", state: "acting" })
+    await socket.receive(drawing)
+    await socket.receive({ ...answer, title: "示例回复", text: "可在目标旁直接解释\n也可配合箭头指引" })
+    assert.ok(annotations().classList.contains("pointer-events-none"))
+    assert.ok(annotations().querySelector("svg").classList.contains("pointer-events-none"))
+    assert.ok(byName("Dismiss annotations").classList.contains("pointer-events-auto"))
+    assert.ok(reply().classList.contains("pointer-events-auto"))
+    const before = socket.sent.length
+    const writeText = t.mock.fn(async () => {})
+    Object.defineProperty(window.navigator, "clipboard", { value: { writeText }, configurable: true })
+    t.after(() => { delete window.navigator.clipboard })
+    await press(byName("Copy reply"))
+    assert.equal(writeText.mock.calls[0].arguments[0], "示例回复\n可在目标旁直接解释\n也可配合箭头指引")
+    await act(async () => {
+      reply().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))
+      window.getSelection().selectAllChildren(reply())
+      reply().dispatchEvent(new Event("wheel", { bubbles: true }))
+      canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }))
+    })
+    assert.match(window.getSelection().toString(), /也可配合箭头指引/)
+    assert.equal(socket.sent.length, before)
+    await act(async () => canvas.dispatchEvent(new Event("wheel", { bubbles: true })))
+    assert.deepEqual(socket.sent.at(-1), { type: "interrupt", reason: "human_input" })
+    assert.equal(annotations(), null)
+    assert.ok(reply())
+    await socket.receive({ type: "state", state: "idle" })
+    phase("ready")
+    await socket.receive(drawing)
+    await act(async () => canvas.dispatchEvent(new Event("keydown", { bubbles: true })))
+    assert.equal(annotations(), null)
+    assert.ok(reply())
+    await socket.receive(drawing)
+    await press(byName("Snip"))
+    assert.equal(reply(), null)
+    await escape()
+    assert.equal(annotations(), null)
+    assert.ok(reply())
+  })
+
+  await t.test("replace caps at eight, clear only removes drawings, disconnected desktop retains neither layer", async t => {
+    const { start, connection } = await mount(t)
+    const socket = await start(true, false)
+    await socket.receive(answer)
+    await socket.receive(drawing)
+    await socket.receive({ ...drawing, items: Array.from({ length: 9 }, (_, i) => ({ ...drawing.items[0], id: String(i) })) })
+    assert.equal(annotations().querySelectorAll("path[stroke]").length, 8)
+    assert.doesNotMatch(annotations().textContent, /两个重点/)
+    await socket.receive({ type: "canvas", mode: "clear" })
+    assert.equal(annotations(), null)
+    assert.ok(reply())
+    await socket.receive(drawing)
+    await connection("disconnected")
+    assert.equal(reply(), null)
+    assert.equal(annotations(), null)
+  })
+
+  await t.test("incomplete notice, blocked answer, error and cancel cannot celebrate a provisional delivery", async t => {
+    const { start } = await mount(t)
+    const socket = await start(true, false)
+    for (const result of [
+      { type: "notice", done: false, text: "请继续", step: 12, max_steps: 12 },
+      { type: "notice", text: "暂时停在这里", step: 12, max_steps: 12 },
+      { ...answer, status: "blocked" },
+      { type: "error", message: "failed" },
+      null,
+    ]) {
+      await socket.receive({ type: "state", state: "acting" })
+      await socket.receive(drawing)
+      if (result) await socket.receive(result)
+      else await press(byName("Stop action"))
+      await socket.receive({ type: "state", state: "idle" })
+      phase("ready")
+      assert.doesNotMatch(bar().textContent, /已完成|12\/12/)
+      if (result?.type === "notice") assert.equal(bar().textContent, result.text)
+    }
+  })
+
+  await t.test("the draft stays editable across thinking and acting and can steer without a stop click", async t => {
+    const { start } = await mount(t)
+    const socket = await start(true, false)
+    await socket.receive({ type: "state", state: "thinking" })
+    const command = byName("Live command")
+    assert.ok(!command.disabled)
+    await act(async () => command.focus())
+    await input(command, "改为")
+    await socket.receive({ type: "state", state: "acting" })
+    await socket.receive({ type: "notice", step: 2, max_steps: 12, text: "[2/12] 点击天气预报" })
+    assert.equal(document.activeElement, command)
+    assert.match(bar().textContent, /点击天气预报/)
+    assert.doesNotMatch(bar().textContent, /2\/12/)
+    await input(command, command.value + "上海")
+    await key(command, "Enter")
+    assert.deepEqual(socket.sent.slice(-2), [{ type: "interrupt", reason: "barge_in" }, { type: "utterance", text: "改为上海" }])
+  })
+
   await t.test("HUD follows letterboxing and resizes, preserves cursor, hides on Snip and clears", async t => {
     const { start, resize } = await mount(t)
     const socket = await start()
@@ -263,16 +459,15 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(hud().getAttribute("aria-hidden"), "true")
     assert.equal(hud().style.top, "50px")
     assert.equal(hud().style.width, "900px")
-    resize(800)
+    await act(async () => resize(800))
     assert.equal(hud().style.width, "800px")
     const cursor = slot("hud-cursor")
-    assert.equal(cursor.textContent, click.label)
+    assert.equal(cursor.textContent, "")
     for (const node of [cursor, slot("hud-ripple")]) {
       assert.equal(node.style.left, "62.5%")
       assert.equal(node.style.top, "20.1%")
     }
-    const box = slot("hud-box").style
-    assert.deepEqual([box.left, box.top, box.width, box.height], ["50%", "10%", "23%", "18%"])
+    assert.ok(hud().querySelector("svg path[stroke]"))
     await socket.receive({ type: "hud", kind: "cursor", has_coords: true, y: 500 })
     assert.equal(slot("hud-cursor"), cursor)
     assert.equal(cursor.style.left, "0%")
@@ -281,8 +476,11 @@ test("Live Voice in Desktop Theater", async t => {
       await socket.receive({ type: "hud", kind, label: "操作" })
       assert.equal(slot("hud-cursor"), null)
       assert.equal(slot("hud-ripple"), null)
-      assert.equal(slot("hud-badge").textContent, "操作")
+      assert.equal(hud().textContent, "")
     }
+    await socket.receive({ type: "hud", kind: "highlight", has_coords: true, box: click.box })
+    assert.ok(hud().querySelector("svg path"))
+    assert.equal(slot("hud-cursor"), null)
     await socket.receive({ type: "hud", kind: "drag", x: 120, y: 200, to_x: 400, to_y: 600 })
     assert.equal(slot("hud-drag").querySelector("line").getAttribute("x2"), "40%")
     await press(byName("Snip"))

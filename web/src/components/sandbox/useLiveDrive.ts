@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react"
 import type { LiveInterruptReason } from "@/api/liveTypes"
-import { connect, initial } from "./liveSession"
+import { connect } from "./liveSession"
+import { initial } from "./liveEvents"
 
 export function useLiveDrive(connected: boolean, snipping: boolean) {
   const [view, setView] = useState(initial)
@@ -60,6 +61,7 @@ export function useLiveDrive(connected: boolean, snipping: boolean) {
 
   return {
     ...view,
+    dismiss: (layer: "annotations" | "reply") => session.current?.dismiss(layer),
     interrupt: (reason: LiveInterruptReason) => session.current?.interrupt(reason),
     toggleMute: () => session.current?.toggleMute(),
     toggleVoiceOut: () => session.current?.toggleVoiceOut(),
@@ -73,7 +75,7 @@ export function useLiveDrive(connected: boolean, snipping: boolean) {
       return released
     },
     escape() {
-      if (!session.current?.busy() && !view.ask) return false
+      if (!session.current?.busy() && !view.ask && !view.annotations.length && !view.reply) return false
       session.current?.interrupt("esc")
       return true
     },

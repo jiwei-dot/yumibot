@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { phaseDuration, type VisualPhase } from "@/components/ui/iridescent-frame"
-import { working } from "./liveSession"
+import { working } from "./liveEvents"
 import type { LiveDrive } from "./useLiveDrive"
 
 export function useTheaterPhase(live: LiveDrive, chat: VisualPhase) {
@@ -11,6 +11,7 @@ export function useTheaterPhase(live: LiveDrive, chat: VisualPhase) {
   const waiting = !!live.ask || live.state === "waiting" || live.state === "paused"
   const talking = live.level > 0.08 || !!live.transcript
   const completed = useRef(0)
+  const success = live.delivery === "complete"
 
   useLayoutEffect(() => {
     const done = live.completion > completed.current
@@ -20,9 +21,9 @@ export function useTheaterPhase(live: LiveDrive, chat: VisualPhase) {
       setInput(undefined)
     }
     if (acting) setMotion("launching")
-    else if (done) setMotion("completing")
+    else if (success && done) setMotion("completing")
     else setMotion(undefined)
-  }, [acting, waiting, live.active, live.completion])
+  }, [acting, waiting, live.active, live.completion, success])
   useEffect(() => {
     if (!motion) return
     const timer = setTimeout(() => setMotion(undefined), phaseDuration[motion])
@@ -41,7 +42,7 @@ export function useTheaterPhase(live: LiveDrive, chat: VisualPhase) {
     if (acting) return motion === "launching" ? motion : "working"
     if (chat === "working" || chat === "launching" || chat === "waiting") return chat
     if (talking || input === "typing" || live.speaking || live.state === "speaking") return "typing"
-    if (motion === "completing" && !live.error) return motion
+    if (motion === "completing" && success && !live.error) return motion
     if (chat !== "ready") return chat
     return input || !live.muted || live.pushing ? "focused" : "ready"
   }

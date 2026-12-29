@@ -1,14 +1,7 @@
 import { socketURL } from "@/api/events"
-import type { LiveClientEvent, LiveInterruptReason, LiveServerEvent, LiveState } from "@/api/liveTypes"
+import type { LiveClientEvent, LiveInterruptReason, LiveServerEvent } from "@/api/liveTypes"
 import { browserRecognition, cancelSpeech, microphone, speak } from "@/lib/liveAudio"
-
-export const initial = {
-  active: false, state: "idle" as LiveState, transcript: "", goal: "", spoken: "", speaking: false,
-  hud: null as LiveServerEvent | null, notice: null as LiveServerEvent | null, ask: null as LiveServerEvent | null,
-  voiceOut: false, muted: true, micActivated: false, pushing: false, level: 0, error: "", completion: 0,
-}
-type Snapshot = typeof initial
-export const working = (state: LiveState) => state === "thinking" || state === "acting"
+import { command, initial, interruptedView, liveEvent, working, type Snapshot } from "./liveEvents"
 
 // Socket, keyboard and audio callbacks must see interrupts before React renders the next frame.
 export function connect(render: (value: Snapshot) => void, disconnected: () => void) {
@@ -33,14 +26,18 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   const setMode = () => send({ type: "set_mode", hands_free: !view.muted, voice_out: view.voiceOut })
   const busy = () => working(view.state) || view.state === "speaking" || view.speaking
   function interrupt(reason: LiveInterruptReason) {
-    if (closed || (reason === "human_input" && !busy())) return
+    if (closed) return
+    if (reason === "human_input" && !busy()) {
+      if (view.annotations.length) update({ annotations: [] })
+      return
+    }
     send({ type: "interrupt", reason })
     pending.length = 0
     interrupted = epoch
     utterance = ""
     window.clearTimeout(fade)
     const speaking = view.speaking
-    update({ state: "idle", hud: null, notice: null, ask: null, goal: "", spoken: "", speaking: false, transcript: "" })
+    update(interruptedView(view, reason))
     if (speaking) cancelSpeech()
     if (reason !== "barge_in" && reason !== "disconnect" && reason !== "reset") {
       mic?.setEnabled(false)
@@ -59,7 +56,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     }
     if (socket.readyState === 0) pending.push(text)
     else send({ type: "utterance", text })
-    update({ error: "", goal: text, notice: null, transcript: "", spoken: "", ask: null, state: "idle" })
+    update(command(text))
   }
   const startAudio = (utterance_id: string) => send({ type: "audio_start", utterance_id, sample_rate: 16000 })
   function probe() {
@@ -166,55 +163,28 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
       if (event.control_epoch <= interrupted || event.control_epoch < epoch) return
       epoch = event.control_epoch
     }
-    const { state, text = "" } = event
-    switch (event.type) {
-      case "state":
-        if (!state) break
-        if (state === "idle" && working(view.state) && !view.error) {
-          update({ state, completion: view.completion + 1, notice: null })
-        } else if (working(state) && !working(view.state)) {
-          update({ state, ask: null, error: "", notice: view.notice?.done ? null : view.notice })
-        } else update({ state, ask: state === "waiting" ? view.ask : null })
-        break
-      case "transcript":
-        if (event.utterance_id && event.utterance_id !== utterance) return
-        if (event.empty || event.final) {
-          utterance = ""
-          update({ transcript: "", goal: event.empty ? "" : text, error: "", state: "idle" })
-        } else update({ transcript: text, error: "" })
-        break
-      case "notice":
-        update({ notice: event, error: "", goal: event.goal || view.goal,
-          ...(event.done ? { state: "idle", ask: null, completion: view.completion + 1 } : {}) })
-        break
-      case "ask":
-        update({ ask: event, state: "waiting", error: "" })
-        break
-      case "hud":
-        window.clearTimeout(fade)
-        if (event.kind === "clear") update({ hud: null })
-        else {
-          update({ hud: event })
-          fade = window.setTimeout(() => update({ hud: null }), 1800)
-        }
-        break
-      case "say":
-        if (!text) break
-        update({ spoken: text, transcript: "", error: "", speaking: view.voiceOut })
-        if (view.voiceOut) {
-          // Gate both capture paths, including the pre-roll, for the entire synthesis queue.
-          listen()
-          const ended = () => {
-            if (closed || !view.speaking || window.speechSynthesis?.pending) return
-            update({ speaking: false })
-            listen()
-          }
-          if (!speak(text, ended)) { ended(); update({ error: "Voice output unavailable" }) }
-        }
-        break
-      case "error":
-        update({ error: event.message || "Live unavailable", state: "idle", ask: null, notice: null, transcript: "" })
+    if (event.type === "transcript") {
+      if (event.utterance_id && event.utterance_id !== utterance) return
+      if (event.empty || event.final) utterance = ""
     }
+    update(liveEvent(view, event))
+    if (event.type === "hud") {
+      window.clearTimeout(fade)
+      if (view.hud) fade = window.setTimeout(() => update({ hud: null }), 1800)
+    }
+    if (event.type === "say" && event.text && view.voiceOut) {
+      // Gate both capture paths, including the pre-roll, for the entire synthesis queue.
+      listen()
+      const ended = () => {
+        if (closed || !view.speaking || window.speechSynthesis?.pending) return
+        update({ speaking: false })
+        listen()
+      }
+      if (!speak(event.text, ended)) { ended(); update({ error: "Voice output unavailable" }) }
+    }
+  }
+  function dismiss(layer: "annotations" | "reply") {
+    update(layer === "reply" ? { reply: null } : { annotations: [] })
   }
   function close(reason: "disconnect" | "reset") {
     if (closed) return
@@ -245,5 +215,5 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     disconnected()
   }
   render(view)
-  return { close, interrupt, toggleMute, toggleVoiceOut, sendUtterance, push, busy, confirm, suspend }
+  return { close, dismiss, interrupt, toggleMute, toggleVoiceOut, sendUtterance, push, busy, confirm, suspend }
 }
