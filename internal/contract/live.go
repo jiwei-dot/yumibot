@@ -1,0 +1,99 @@
+package contract
+
+import "context"
+
+// DesktopFrame is a resized JPEG snapshot of the sandbox X11 display paired
+// with a monotonically increasing screen_epoch so stale coordinates can be rejected.
+type DesktopFrame struct {
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+	ScreenEpoch int64  `json:"screen_epoch"`
+	ImageJPEG   []byte `json:"image_jpeg"`
+}
+
+type DesktopActionKind string
+
+const (
+	DesktopClick       DesktopActionKind = "click"
+	DesktopDoubleClick DesktopActionKind = "double_click"
+	DesktopRightClick  DesktopActionKind = "right_click"
+	DesktopMove        DesktopActionKind = "move"
+	DesktopDrag        DesktopActionKind = "drag"
+	DesktopScroll      DesktopActionKind = "scroll"
+	DesktopTypeText    DesktopActionKind = "type_text"
+	DesktopPressKey    DesktopActionKind = "press_key"
+	DesktopReleaseAll  DesktopActionKind = "release_all"
+)
+
+// DesktopAction carries normalized [0..1000] coordinates and epoch guards.
+// The sandbox turn-runner validates control_epoch and screen_epoch before applying.
+type DesktopAction struct {
+	Kind         DesktopActionKind `json:"kind"`
+	X            int               `json:"x,omitempty"`
+	Y            int               `json:"y,omitempty"`
+	ToX          int               `json:"to_x,omitempty"`
+	ToY          int               `json:"to_y,omitempty"`
+	DeltaY       int               `json:"delta_y,omitempty"`
+	Text         string            `json:"text,omitempty"`
+	Keys         []string          `json:"keys,omitempty"`
+	ControlEpoch int64             `json:"control_epoch"`
+	ScreenEpoch  int64             `json:"screen_epoch,omitempty"`
+}
+
+type DesktopActionResult struct {
+	Applied     bool   `json:"applied"`
+	Stale       bool   `json:"stale,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	ScreenEpoch int64  `json:"screen_epoch"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+}
+
+// DesktopClient is the authenticated C2 desktop capture and actuation interface
+// served by turn-runner inside a user's isolated sandbox.
+type DesktopClient interface {
+	CaptureDesktop(ctx context.Context, maxWidth int) (DesktopFrame, error)
+	PerformDesktopAction(ctx context.Context, action DesktopAction) (DesktopActionResult, error)
+	ResetDesktopControl(ctx context.Context, controlEpoch int64) error
+}
+
+// LiveState represents the browser-visible Live Drive session state (C5).
+type LiveState string
+
+const (
+	LiveIdle      LiveState = "idle"
+	LiveListening LiveState = "listening"
+	LiveThinking  LiveState = "thinking"
+	LiveActing    LiveState = "acting"
+	LiveSpeaking  LiveState = "speaking"
+	LivePaused    LiveState = "paused"
+)
+
+// LiveClientEvent is a JSON control message sent from the browser over /api/sandbox/live.
+// Binary WebSocket frames on the same socket carry raw 16 kHz mono PCM16 audio chunks.
+type LiveClientEvent struct {
+	Type       string `json:"type"` // audio_start | audio_commit | utterance | interrupt | set_mode
+	SampleRate int    `json:"sample_rate,omitempty"`
+	Text       string `json:"text,omitempty"`
+	Reason     string `json:"reason,omitempty"` // barge_in | esc | take_control | stop
+	HandsFree  *bool  `json:"hands_free,omitempty"`
+	VoiceOut   *bool  `json:"voice_out,omitempty"`
+}
+
+// LiveServerEvent is a sanitized C5 JSON event pushed to the browser over /api/sandbox/live.
+type LiveServerEvent struct {
+	Type         string    `json:"type"` // state | transcript | hud | say | error
+	State        LiveState `json:"state,omitempty"`
+	ControlEpoch int64     `json:"control_epoch,omitempty"`
+	ASRAvailable *bool     `json:"asr_available,omitempty"`
+	VisionEngine string    `json:"vision_engine,omitempty"`
+	Text         string    `json:"text,omitempty"`
+	Final        bool      `json:"final,omitempty"`
+	Kind         string    `json:"kind,omitempty"` // cursor | click | double_click | right_click | scroll | highlight | clear
+	X            int       `json:"x,omitempty"`
+	Y            int       `json:"y,omitempty"`
+	Box          []int     `json:"box,omitempty"` // optional [x1, y1, x2, y2] in [0..1000]
+	Label        string    `json:"label,omitempty"`
+	Code         string    `json:"code,omitempty"`
+	Message      string    `json:"message,omitempty"`
+}
