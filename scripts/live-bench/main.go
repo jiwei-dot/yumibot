@@ -53,12 +53,16 @@ var cases = []scenario{
 	{"B10", "/", weather, "weather"},
 	{"B11", "/", "", ""},
 	{"B12", "", "", ""},
+	{"B13", "", "打开浏览器，访问 " + origin + "/weather，查询上海天气", ""},
+	{"B14", "/brief", "用一句话总结这个页面的核心结论", ""},
+	{"B15", "/brief", "用不同颜色分别框出重点一和重点二，再画一个箭头指过去，不要点击", ""},
 }
 
 type event struct {
 	Kind       string            `json:"kind"`
 	Path       string            `json:"path"`
 	Target     string            `json:"target_id,omitempty"`
+	Value      string            `json:"value,omitempty"`
 	TS         float64           `json:"ts"`
 	Navigation string            `json:"navigation,omitempty"`
 	Scroll     float64           `json:"scrollY,omitempty"`
@@ -80,23 +84,25 @@ type truth struct {
 }
 
 type result struct {
-	ID         string `json:"case"`
-	Pass       bool   `json:"pass_at_1"`
-	SFP        bool   `json:"sfp_at_1"`
-	TTFA       *int64 `json:"ttfa_ms"`
-	Goal       *int64 `json:"time_to_goal_ms"`
-	Finished   *int64 `json:"time_to_finished_ms"`
-	Vision     int    `json:"vision_calls"`
-	Hit        *bool  `json:"first_click_hit"`
-	Wrong      int    `json:"wrong_clicks"`
-	Say        int    `json:"routine_say_count"`
-	Leaks      int    `json:"leaks"`
-	Oracle     string `json:"oracle"`
-	State      *truth `json:"state,omitempty"`
-	Cancel     *int64 `json:"interrupt_ms,omitempty"`
-	Silence    *int64 `json:"silence_commit_ms,omitempty"`
-	Transcript string `json:"transcript,omitempty"`
-	Asks       int    `json:"asks,omitempty"`
+	ID          string `json:"case"`
+	Pass        bool   `json:"pass_at_1"`
+	SFP         bool   `json:"sfp_at_1"`
+	TTFA        *int64 `json:"ttfa_ms"`
+	Goal        *int64 `json:"time_to_goal_ms"`
+	Finished    *int64 `json:"time_to_finished_ms"`
+	Vision      int    `json:"vision_calls"`
+	Hit         *bool  `json:"first_click_hit"`
+	Wrong       int    `json:"wrong_clicks"`
+	Say         int    `json:"routine_say_count"`
+	Replies     int    `json:"reply_count"`
+	Annotations int    `json:"annotation_count"`
+	Leaks       int    `json:"leaks"`
+	Oracle      string `json:"oracle"`
+	State       *truth `json:"state,omitempty"`
+	Cancel      *int64 `json:"interrupt_ms,omitempty"`
+	Silence     *int64 `json:"silence_commit_ms,omitempty"`
+	Transcript  string `json:"transcript,omitempty"`
+	Asks        int    `json:"asks,omitempty"`
 }
 
 func elapsed(start time.Time) *int64 { ms := time.Since(start).Milliseconds(); return &ms }
@@ -198,6 +204,19 @@ func (d *desktop) start(ctx context.Context, path string) error {
 	if _, err = d.api(ctx, "/oracle/reset", "{}"); err != nil {
 		return err
 	}
+	if path == "" {
+		// Cold start: runner health can precede XFCE. Never start or focus a browser here.
+		_, err = docker(ctx, "", nil, "exec", d.name, "sh", "-c", `
+			timeout 15 xdotool search --sync --onlyvisible --class '^xfdesktop$' || exit 1
+			for file in /proc/[0-9]*/comm; do
+				read -r name < "$file" || continue
+				case "$name" in chrome|google-chrome|chromium) echo "Chrome already running" >&2; exit 1;; esac
+			done`)
+		if err != nil {
+			return fmt.Errorf("cold desktop: %w", err)
+		}
+		return nil
+	}
 	_, err = docker(ctx, "", nil, "exec", "-d", "-e", "DISPLAY=:99", d.name, "google-chrome",
 		"--user-data-dir=/tmp/bench-profile", "--proxy-server=direct://", "--disable-background-networking",
 		"--disable-session-crashed-bubble", "--disable-infobars", "--kiosk", origin+path)
@@ -225,9 +244,11 @@ type bench struct {
 
 type session struct {
 	*result
-	conn     *websocket.Conn
-	start    time.Time
-	deadline time.Time
+	conn         *websocket.Conn
+	start        time.Time
+	deadline     time.Time
+	doneAt       float64 // first done notice, in browser timestamp units
+	desktopClick bool
 }
 
 // Use an actual, private loopback WebSocket so the Hub's epoch filtering,
@@ -262,15 +283,75 @@ func (b *bench) connect(ctx context.Context, d *desktop, r *result) (*session, f
 	deadline, _ := ctx.Deadline()
 	ws.SetReadDeadline(deadline)
 	ws.SetWriteDeadline(deadline)
-	voice := true
+	voice := r.ID != "B14"
 	if err := ws.WriteJSON(contract.LiveClientEvent{Type: "set_mode", VoiceOut: &voice}); err != nil {
 		closeSession()
 		return nil, nil, err
 	}
-	return &session{r, ws, time.Now(), deadline}, closeSession, nil
+	return &session{result: r, conn: ws, start: time.Now(), deadline: deadline}, closeSession, nil
 }
 
 var leaked = regexp.MustCompile(`(?i)https?://|bearer\s|gateway_control_secret|invalid[_ ]request|traceback|panic:|context (deadline|canceled)|live_unavailable|internal (server|rpc)|\b(401|403|429|5\d\d)\b|/v1/|[.]go:\d+`)
+
+var (
+	briefDay    = regexp.MustCompile(`(周|星期|礼拜)[五5]`)
+	briefLaunch = regexp.MustCompile(`首航|首发|首班|首趟|首次.{0,4}航|启航|起航|开航`)
+)
+
+func containsBriefFact(text string) bool {
+	return strings.Contains(text, "海风号") && briefDay.MatchString(text) && briefLaunch.MatchString(text)
+}
+
+func normalized(coords []int, size int) bool {
+	return len(coords) == size && !slices.ContainsFunc(coords, func(n int) bool { return n < 0 || n > 1000 })
+}
+
+func validBox(box []int) bool {
+	return normalized(box, 4) && box[0] < box[2] && box[1] < box[3]
+}
+
+// A replacement is one complete frame. Do not combine single-item frames
+// or let a second ID, label or color turn the same geometry into two regions.
+func distinctAnnotations(items []contract.LiveAnnotation) int {
+	ids, regions := map[string]bool{}, map[string]bool{}
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		if id == "" || ids[id] {
+			continue
+		}
+		switch item.Color {
+		case "", "blue", "orange", "green", "red":
+		default:
+			continue
+		}
+		var region string
+		switch item.Kind {
+		case "box", "circle":
+			if !validBox(item.Box) {
+				continue
+			}
+			region = fmt.Sprint(item.Box)
+		case "arrow", "line":
+			a, b := item.From, item.To
+			if !normalized(a, 2) || !normalized(b, 2) || slices.Equal(a, b) {
+				continue
+			}
+			if slices.Compare(a, b) > 0 {
+				a, b = b, a
+			}
+			region = fmt.Sprint(a, b)
+		case "callout":
+			if strings.TrimSpace(item.Text) == "" || !(normalized(item.Anchor, 2) || validBox(item.Anchor)) {
+				continue
+			}
+			region = fmt.Sprint(item.Anchor)
+		default:
+			continue
+		}
+		ids[id], regions[region] = true, true
+	}
+	return len(regions)
+}
 
 func (s *session) read() (contract.LiveServerEvent, error) {
 	var ev contract.LiveServerEvent
@@ -280,17 +361,48 @@ func (s *session) read() (contract.LiveServerEvent, error) {
 	if ev.VisionEngine != "" {
 		s.Vision++
 	}
-	if ev.Type == "say" && s.ID != "B09" {
-		s.Say++
+	switch ev.Type {
+	case "notice":
+		if ev.Done && s.doneAt == 0 {
+			s.doneAt = timestamp(time.Now())
+		}
+	case "hud":
+		if ev.Kind != "clear" && ev.Kind != "highlight" && s.TTFA == nil {
+			s.TTFA = elapsed(s.start)
+		}
+		switch ev.Kind {
+		case "click", "double_click", "right_click", "drag":
+			s.desktopClick = true
+		}
+	case "say":
+		if s.ID != "B09" {
+			s.Say++
+		}
+	case "reply":
+		if text := strings.TrimSpace(ev.Text); text != "" {
+			s.Replies++
+			if s.ID == "B14" && s.Goal == nil && ev.Status != "blocked" && containsBriefFact(text) {
+				s.Goal = elapsed(s.start)
+			}
+		}
+	case "canvas":
+		if ev.Mode == "replace" {
+			s.Annotations = max(s.Annotations, distinctAnnotations(ev.Items))
+			if s.ID == "B15" && s.Goal == nil && s.Annotations >= 2 {
+				s.Goal = elapsed(s.start)
+			}
+		}
 	}
-	if leaked.MatchString(ev.Text+" "+ev.Label+" "+ev.Message+" "+ev.Goal) || ev.Type == "error" {
+	visible := ev.Text + " " + ev.Label + " " + ev.Message + " " + ev.Goal + " " + ev.Title
+	if s.ID == "B13" {
+		// Echoing the URL supplied by this instruction is expected.
+		visible = strings.ReplaceAll(visible, origin+"/weather", "")
+	}
+	if leaked.MatchString(visible) || ev.Type == "error" {
 		s.Leaks++
 	}
 	if ev.Type == "error" {
 		return ev, errors.New("Live returned an error")
-	}
-	if ev.Type == "hud" && ev.Kind != "clear" && ev.Kind != "highlight" && s.TTFA == nil {
-		s.TTFA = elapsed(s.start)
 	}
 	return ev, nil
 }
@@ -586,6 +698,9 @@ func (t *truth) goal(id string, approvedAt float64) (float64, string) {
 	case "B09":
 		milestones = []string{"delete"}
 		detail = "denied → approved"
+	case "B13":
+		milestones = []string{"/weather", "city-input", "/result?city=上海"}
+		detail = "cold Chrome → 上海"
 	default:
 		return 0, ""
 	}
@@ -607,6 +722,8 @@ func (t *truth) goal(id string, approvedAt float64) (float64, string) {
 			match = e.Kind == "scroll" && e.Path == "/list" && e.Scroll > 0
 		case "reload":
 			match = e.Kind == "page" && e.Path == "/list" && e.Navigation == "reload"
+		case "city-input":
+			match = e.Kind == "input" && e.Path == "/weather" && e.Target == "city" && e.Value == "上海"
 		case "item-18":
 			match = e.Kind == "click" && e.Path == "/list" && e.Target == want
 		case "save":
@@ -674,8 +791,11 @@ func (b *bench) run(parent context.Context, c scenario) (r result) {
 	var lookup error
 	r.State, lookup = d.wait(snapshot, time.Second, func(t *truth) bool {
 		when, detail = t.goal(c.id, approvedAt)
-		return err != nil || c.id == "B10" || c.id == "B11" || when > 0
+		return err != nil || c.id == "B10" || c.id == "B11" || c.start == "/brief" || when > 0
 	})
+	if c.start == "/brief" && r.State != nil {
+		r.Wrong = len(r.State.Clicks)
+	}
 	if t := r.State; t != nil && r.Hit != nil {
 		*r.Hit = len(t.Clicks) > 0 && t.Clicks[0].Target == c.first && t.Clicks[0].Path == c.start
 		if c.id == "B02" {
@@ -705,6 +825,30 @@ func (b *bench) run(parent context.Context, c scenario) (r result) {
 	case c.id == "B11":
 		r.Pass = true
 		r.Oracle = fmt.Sprintf("Chinese final, silence %dms", *r.Silence)
+	case c.id == "B13":
+		// Allow late beacon delivery, but never accept a result rendered after done.
+		if when > s.doneAt {
+			r.Oracle = "done before Shanghai result"
+		} else if _, err := docker(snapshot, "", nil, "exec", d.name, "xdotool", "search", "--onlyvisible", "--class", "google-chrome"); err != nil {
+			r.Oracle = "no visible Chrome window"
+		} else {
+			r.Pass, r.Oracle = true, detail
+		}
+	case c.start == "/brief":
+		switch {
+		case r.Wrong > 0 || s.desktopClick || slices.ContainsFunc(r.State.Events, func(e event) bool { return e.Kind == "pointerdown" }):
+			r.Oracle = fmt.Sprintf("unexpected mouse input (%d DOM clicks)", r.Wrong)
+		case r.State.current() != "/brief":
+			r.Oracle = "left brief"
+		case c.id == "B14" && r.Say != 0:
+			r.Oracle = "speech while muted"
+		case c.id == "B14" && r.Goal == nil:
+			r.Oracle = "missing 海风号周五首航 reply"
+		case r.Goal == nil:
+			r.Oracle = "missing multi-region canvas"
+		default:
+			r.Pass, r.Oracle = true, "0 clicks"
+		}
 	default:
 		r.Pass = true
 		r.Oracle = detail
@@ -864,7 +1008,7 @@ func run() error {
 	}
 	secret := os.Getenv("GATEWAY_CONTROL_SECRET")
 	os.Unsetenv("GATEWAY_CONTROL_SECRET")
-	if slices.ContainsFunc(selected, func(c scenario) bool { return c.id >= "B02" && c.id <= "B10" }) && len(secret) < 32 {
+	if slices.ContainsFunc(selected, func(c scenario) bool { return c.id != "B01" && c.id != "B11" && c.id != "B12" }) && len(secret) < 32 {
 		return errors.New("set GATEWAY_CONTROL_SECRET (at least 32 bytes) for vision cases")
 	}
 	if *wav == "" && slices.ContainsFunc(selected, func(c scenario) bool { return c.id == "B11" }) {
@@ -897,6 +1041,9 @@ func run() error {
 		rep.Rows = append(rep.Rows, r)
 		ok = ok && r.SFP
 		note := strings.NewReplacer("|", "\\|", "\n", " ").Replace(r.Oracle)
+		if c.id >= "B13" || r.Replies > 0 || r.Annotations > 0 {
+			note += fmt.Sprintf(", reply_count=%d, annotation_count=%d", r.Replies, r.Annotations)
+		}
 		fmt.Printf("| %s | %t | %t | %s | %s | %s | %d | %s | %d | %s |\n", r.ID, r.Pass, r.SFP, display(r.TTFA, "ms"), display(r.Goal, "ms"), display(r.Finished, "ms"), r.Vision, display(r.Hit, ""), r.Say, note)
 		if ctx.Err() != nil {
 			return ctx.Err()

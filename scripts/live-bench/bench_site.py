@@ -15,6 +15,8 @@ h1{font-size:38px;margin:6px 0 24px}a,button,.card{font:inherit;text-decoration:
 display:inline-block;cursor:pointer;background:#134eb2;color:white;border:none;border-radius:12px;
 padding:15px 32px;text-align:center}a:hover,button:hover{background:#07337d}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}.grid a{padding:56px 10px;font-size:32px}
+.brief{grid-template-columns:1fr 1fr;gap:64px;margin-top:48px}
+.brief h2{margin:0 0 18px;color:#134eb2}
 section,form,dialog{background:white;border:2px solid #bbc9dd;border-radius:16px;padding:28px}
 form{max-width:820px}input,textarea{display:block;border:2px solid #687e9c;border-radius:8px;
 font:inherit;padding:9px;width:100%;margin:4px 0 14px}textarea{height:96px}
@@ -105,6 +107,12 @@ def page(url, draft):
             link("/" + key, key, text) for key, text in cards) + "</div>"
     if path == "/settings":
         return "设置 · Settings", "<section>语言　简体中文</section>"
+    if path == "/brief":
+        return "首航简报", """<p><strong>核心结论：海风号将于周五首航。</strong></p>
+        <div class="grid brief">
+        <section id="point-1"><h2>重点一</h2>海风号已通过安全检查。</section>
+        <section id="point-2"><h2>重点二</h2>周五首航的船票已售罄。</section>
+        </div>"""
     if path == "/weather":
         return "天气预报 · Weather", f"""<form action="/result">
         <label>城市<input required name="city" id="city" value="{escape(city)}" placeholder="输入城市"></label>
