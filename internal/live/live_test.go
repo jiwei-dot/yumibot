@@ -934,7 +934,10 @@ func TestAskMutedConfirmAndReject(t *testing.T) {
 			readUntil(t, c, "idle")
 			receive(t, f.revoked)
 		} else {
-			readUntil(t, c, "paused")
+			if ev := readUntil(t, c, "notice"); ev.Done || ev.Text != "已取消" {
+				t.Fatal(ev)
+			}
+			readUntil(t, c, "idle")
 		}
 	}
 	if calls.Load() != 4 || len(f.actions) != 0 {
@@ -1109,6 +1112,9 @@ except ModuleNotFoundError:
     # Minimal sample operations for Go CI images without NumPy.
     class Samples(list):
         def astype(self, dtype): return self
+        def __getitem__(self, key):
+            v = super().__getitem__(key)
+            return Samples(v) if isinstance(key, slice) else v
         def __truediv__(self, scale): return Samples(x / scale for x in self)
         @property
         def size(self): return len(self)
@@ -1399,7 +1405,7 @@ func TestTurnMetricsPrivacyAndLog(t *testing.T) {
 	var data []byte
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
 		data, _ = os.ReadFile(path)
-		if bytes.Count(data, []byte("\n")) >= 2 {
+		if bytes.Count(data, []byte("\n")) >= 4 {
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -1410,8 +1416,18 @@ func TestTurnMetricsPrivacyAndLog(t *testing.T) {
 		}
 	}
 	var want bytes.Buffer
-	for _, m := range []TurnMetrics{local, vision} {
-		if err := json.NewEncoder(&want).Encode(m); err != nil {
+	utterances := recentUtterances.snapshot()
+	utterances = utterances[len(utterances)-2:]
+	for i, m := range []TurnMetrics{local, vision} {
+		u := utterances[i]
+		if u.TraceID != m.TraceID || u.Source != "text" || !u.SwitchedEpoch || u.Outcome != []string{"local", "done"}[i] {
+			t.Fatal(u)
+		}
+		enc := json.NewEncoder(&want)
+		if err := enc.Encode(m); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Encode(u); err != nil {
 			t.Fatal(err)
 		}
 	}

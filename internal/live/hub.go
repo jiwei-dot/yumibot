@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,7 +49,8 @@ type session struct {
 	out      chan contract.LiveServerEvent
 	cancel   context.CancelFunc
 
-	audioStart time.Time // input loop only, carried through the final transcript
+	audioStart  time.Time // input loop only, carried through the final transcript
+	audioFrames int
 
 	mu             sync.Mutex
 	memory         workingMemory
@@ -56,6 +59,7 @@ type session struct {
 	canvasRevision int
 	hasCanvas      bool
 	replyID        string
+	active         *execution
 }
 
 type input struct {
@@ -103,31 +107,8 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 		}
 	})
 	s.workers.Go(func() { s.write(ctx, conn, ping) })
-	var asr *asrClient
-	var transcripts <-chan contract.LiveServerEvent
-	var retryAfter time.Time
-	var recording, committed, connected bool
-	var utteranceID string
-	availability := func(available bool, state contract.LiveState) {
-		s.emit(s.epoch.Load(), contract.LiveServerEvent{Type: "state", State: state, ASRAvailable: &available})
-	}
-	connect := func() {
-		asr = connectASR(ctx, h.cfg.ASRURL, &s.workers)
-		if asr != nil {
-			transcripts = asr.transcripts
-		}
-	}
-	connect()
-	if asr == nil {
-		availability(false, contract.LiveIdle)
-	}
-	resetASR := func() {
-		recording = false
-		if asr != nil && utteranceID != "" {
-			asr.send(input{event: contract.LiveClientEvent{Type: "reset", UtteranceID: utteranceID}})
-		}
-		utteranceID = ""
-	}
+	mic := listener{session: s}
+	mic.connect(ctx)
 	stop := func() {}
 	for {
 		select {
@@ -137,91 +118,82 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 			s.reset(context.Background(), s.epoch.Add(1))
 			s.workers.Wait()
 			return
-		case ev, ok := <-transcripts:
+		case <-mic.retry:
+			mic.connect(ctx)
+		case <-mic.finalWait:
+			log.Print("live asr reset reason=final_timeout")
+			mic.empty()
+			mic.reset()
+			mic.state("off", nil)
+		case ev, ok := <-mic.results:
 			if !ok {
-				if !connected {
-					retryAfter = time.Now().Add(2 * time.Second)
-				}
-				var state contract.LiveState
-				if recording {
-					state = contract.LiveIdle
-				}
-				transcripts, asr, recording, connected, utteranceID = nil, nil, false, false, ""
-				availability(false, state)
+				mic.disconnected()
 				continue
 			}
 			if ev.ASRAvailable != nil {
-				connected = true
-				availability(true, "")
+				state := "off"
+				if mic.recording {
+					state = "listening"
+					if mic.finalWait != nil {
+						state = "decoding"
+					}
+				}
+				mic.state(state, ev.ASRAvailable)
 				continue
 			}
-			if !recording || ev.UtteranceID != utteranceID {
+			if !mic.recording || ev.UtteranceID != mic.stream.UtteranceID {
 				continue
 			}
 			if !ev.Final && !ev.Empty {
+				if mic.finalWait == nil {
+					mic.state("speech", nil)
+				}
 				s.emit(s.epoch.Load(), ev)
 				continue
 			}
-			recording = false
+			mic.finalWait = nil
 			ev.Text = strings.TrimSpace(ev.Text)
 			if ev.Empty || ev.Text == "" {
-				ev.Final, ev.Empty, ev.Text = true, true, ""
-				s.emit(s.epoch.Load(), ev)
-				s.state(s.epoch.Load(), contract.LiveIdle)
-				continue
+				mic.empty()
+			} else {
+				stop = s.begin(ctx, stop, contract.LiveClientEvent{Type: "transcript", Text: ev.Text, UtteranceID: ev.UtteranceID})
 			}
-			stop = s.begin(ctx, stop, contract.LiveClientEvent{Type: "transcript", Text: ev.Text, UtteranceID: utteranceID})
+			if mic.stream.Mode == "continuous" {
+				s.audioStart, s.audioFrames = time.Now(), 0
+				mic.state("listening", nil)
+			} else {
+				mic.recording = false
+				mic.state("off", nil)
+			}
 		case msg := <-in:
 			ev := msg.event
 			switch {
 			case msg.pcm != nil:
-				if recording && !committed && len(msg.pcm)%2 == 0 {
-					asr.send(msg)
+				if mic.recording && mic.client != nil && mic.finalWait == nil && len(msg.pcm)%2 == 0 {
+					s.audioFrames++
+					mic.client.send(msg)
 				}
 			case ev.Type == "set_mode":
 				if ev.VoiceOut != nil {
 					s.muted.Store(!*ev.VoiceOut)
 				}
 			case ev.Type == "audio_start":
-				if asr == nil && !time.Now().Before(retryAfter) {
-					connect()
-				}
-				if asr == nil {
-					availability(false, "")
+				mic.start(ctx, ev)
+			case ev.Type == "audio_commit" || ev.Type == "audio_stop":
+				if ev.UtteranceID != "" && ev.UtteranceID != mic.stream.UtteranceID {
 					continue
 				}
-				if recording {
-					resetASR()
+				if ev.Type == "audio_commit" {
+					mic.commit()
+				} else {
+					mic.reset()
+					mic.state("off", nil)
 				}
-				utteranceID = ev.UtteranceID
-				if utteranceID == "" {
-					utteranceID = uuid.NewString()
+			case ev.Type == "confirm" || ev.Type == "interrupt" || ev.Type == "reset" || ev.Type == "utterance":
+				if mic.stream.Mode == "single" && (ev.Type == "interrupt" || ev.Type == "reset") {
+					mic.reset()
+					mic.state("off", nil)
 				}
-				rate := ev.SampleRate
-				if rate < 8000 || rate > 48000 {
-					rate = 16000
-				}
-				recording, committed = true, false
-				stop = s.begin(ctx, stop, ev)
-				asr.send(input{event: contract.LiveClientEvent{Type: "start", SampleRate: rate, UtteranceID: utteranceID}})
-			case ev.Type == "audio_commit" && recording && !committed && (ev.UtteranceID == "" || ev.UtteranceID == utteranceID):
-				committed = true
-				asr.send(input{event: contract.LiveClientEvent{Type: "commit", UtteranceID: utteranceID}})
-			case ev.Type == "confirm":
-				s.mu.Lock()
-				q := s.pending
-				s.mu.Unlock()
-				if ev.Approved == nil || q.id == "" || ev.ActionID != q.id {
-					continue
-				}
-				resetASR()
-				ev.Text = ""
-				if *ev.Approved {
-					ev.Text = q.text
-				}
-				stop = s.begin(ctx, stop, ev)
-			case ev.Type == "interrupt" || ev.Type == "reset" || ev.Type == "utterance":
-				resetASR()
 				stop = s.begin(ctx, stop, ev)
 			}
 		}
@@ -233,6 +205,7 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	state := contract.LiveIdle
+	listenState := "off"
 	for {
 		select {
 		case <-ctx.Done():
@@ -244,17 +217,23 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 		case ev := <-s.out:
 			// Transcripts are queued in input order. A final transcript may
 			// advance the epoch before its partial transcript is written.
-			if ev.ControlEpoch != s.epoch.Load() && ev.Type != "transcript" && ev.ASRAvailable == nil {
+			if ev.ControlEpoch != s.epoch.Load() && ev.Type != "transcript" && ev.ListenState == "" {
 				continue
 			}
 			if ev.Type == "say" && s.muted.Load() {
 				continue
 			}
 			if ev.Type == "state" {
-				if ev.State == "" {
-					ev.State = state
+				// Serialize the independent execution and microphone state changes
+				// in wire order. A late ASR update cannot rewind desktop state.
+				if ev.ListenState != "" {
+					listenState = ev.ListenState
+					ev.ControlEpoch = s.epoch.Load()
 				}
-				state = ev.State
+				if ev.State != "" {
+					state = ev.State
+				}
+				ev.State, ev.ListenState = state, listenState
 			}
 			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			// Keep false explicit on the wire for non-terminal notices and
@@ -280,6 +259,23 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 }
 
 func (s *session) emit(epoch int64, ev contract.LiveServerEvent) {
+	// vision emits questions and replies while holding mu. Keep the
+	// legacy untyped question compatible with explicit confirmations.
+	if ev.Type == "ask" {
+		s.acceptPresentation(epoch)
+		if ev.AskKind == "" {
+			ev.AskKind = s.pending.kind
+			if ev.AskKind == "" {
+				ev.AskKind = "confirm"
+			}
+		}
+		if s.active != nil {
+			s.active.askKind = ev.AskKind
+		}
+	}
+	if ev.Type == "reply" && ev.Status == "blocked" && s.active != nil {
+		s.active.blocked = true
+	}
 	ev.ControlEpoch = epoch
 	select {
 	case s.out <- ev:
@@ -288,7 +284,22 @@ func (s *session) emit(epoch int64, ev contract.LiveServerEvent) {
 	}
 }
 
+// Caller holds mu. An ignored utterance never reaches a decision that
+// replaces the old task's presentation.
+func (s *session) acceptPresentation(epoch int64) {
+	if s.active != nil && s.active.replace && s.epoch.Load() == epoch {
+		s.active.replace = false
+		s.clearPresentation(epoch, false)
+		s.emit(epoch, contract.LiveServerEvent{Type: "hud", Kind: "clear"})
+	}
+}
+
 func (s *session) state(epoch int64, state contract.LiveState) {
+	if state == contract.LiveActing {
+		s.mu.Lock()
+		s.acceptPresentation(epoch)
+		s.mu.Unlock()
+	}
 	s.emit(epoch, contract.LiveServerEvent{Type: "state", State: state})
 }
 
@@ -303,57 +314,128 @@ func (s *session) reset(ctx context.Context, epoch int64) {
 	_ = s.desktop.ResetDesktopControl(ctx, epoch)
 }
 
+func (q question) valid() bool {
+	return q.id != "" && (q.expiresAt.IsZero() || time.Now().Before(q.expiresAt))
+}
+
+// The worker owns the snapshot. Feedback from presentation events and
+// cancellation is recorded under session.mu until this turn is detached.
+type execution struct {
+	epoch                 int64
+	before                workingMemory
+	pending               question
+	replace, blocked      bool
+	askKind, cancelSource string
+}
+
 // Only the input loop advances the epoch. No model request, desktop RPC or
 // socket write runs on that loop.
 func (s *session) begin(parent context.Context, stop context.CancelFunc, ev contract.LiveClientEvent) context.CancelFunc {
 	start := time.Now()
-	if ev.Type == "audio_start" {
-		s.audioStart = start
-	} else if ev.Type == "transcript" && !s.audioStart.IsZero() {
-		start = s.audioStart
+	u := UtteranceMetrics{Source: "text"}
+	text := strings.TrimSpace(ev.Text)
+	transcript := text
+	switch ev.Type {
+	case "transcript":
+		u.Source, u.AudioFrames = "asr", s.audioFrames
+		if !s.audioStart.IsZero() {
+			start = s.audioStart
+		}
+	case "confirm":
+		u.Source, text = "confirm", ""
+	case "reset", "interrupt":
+		text = ""
+	case "utterance":
+	default:
+		return stop
+	}
+	u.Chars = utf8.RuneCountInString(text)
+	if (ev.Type == "utterance" || ev.Type == "transcript") && text == "" {
+		u.record(start, "empty")
+		return stop
+	}
+
+	s.mu.Lock()
+	q := s.pending
+	valid := q.valid()
+	confirm := valid && (q.kind == "" || q.kind == "confirm")
+	if ev.Type == "confirm" {
+		if !confirm || ev.Approved == nil || q.id != ev.ActionID {
+			s.mu.Unlock()
+			return stop
+		}
+	} else if text != "" && confirm {
+		if approved, ok := ParseConfirmation(text); ok {
+			ev.Type, ev.Approved = "confirm", &approved
+		}
+	}
+	if ev.Type == "confirm" {
+		s.pending = question{}
+		if !*ev.Approved {
+			epoch := s.epoch.Load()
+			s.memory.ApprovedQuestion = ""
+			s.mu.Unlock()
+			if u.Source == "asr" {
+				s.emit(epoch, contract.LiveServerEvent{Type: "transcript", UtteranceID: ev.UtteranceID, Text: text, Final: true})
+			}
+			u.CancelSource = u.Source
+			u.record(start, "canceled")
+			s.notice(epoch, "已取消", 0, 0, false)
+			s.state(epoch, contract.LiveIdle)
+			return stop
+		}
+		ev.Text = q.text
+		text = "User explicitly approved: " + ev.Text
+		q = question{} // Consumed approvals must never be replayed on ignore.
+	}
+
+	var action contract.DesktopAction
+	var label, hud string
+	var local bool
+	if ev.Type != "confirm" && !(valid && q.kind == "clarify") {
+		action, label, hud, local = ParseCommand(text)
+	}
+	paused := text == "" || local && action.Kind == ""
+	if s.active != nil {
+		s.active.cancelSource = u.Source
+		if ev.Type == "interrupt" || ev.Type == "reset" {
+			s.active.cancelSource = ev.Type
+		}
 	}
 	epoch := s.epoch.Add(1)
 	stop()
 	ctx, cancel := context.WithTimeout(parent, turnTimeout)
-	text := ""
-	switch ev.Type {
-	case "utterance", "transcript":
-		text = strings.TrimSpace(ev.Text)
-	case "confirm":
-		if *ev.Approved {
-			text = "User explicitly approved: " + ev.Text
-		}
-	}
-	action, label, hud, local := ParseCommand(text)
-	paused := text == "" || local && action.Kind == ""
-	s.mu.Lock()
 	s.pending = question{}
-	reset := ev.Type == "reset" || ev.Type == "interrupt" && ev.Reason == "reset"
-	if reset || text != "" && ev.Type != "confirm" && !paused {
+	turn := &execution{epoch: epoch, replace: !paused && ev.Type != "confirm"}
+	s.active = turn
+	if text == "" {
+		s.active = nil
+	}
+	if !local && !paused {
+		turn.before, turn.pending = s.memory, q
+		turn.before.SteeringHistory = slices.Clone(s.memory.SteeringHistory)
+		turn.before.Steps = slices.Clone(s.memory.Steps)
+	}
+	if ev.Type == "reset" || ev.Type == "interrupt" && ev.Reason == "reset" {
+		s.memory = workingMemory{}
 		s.clearPresentation(epoch, false)
 	}
-	if reset {
-		s.memory = workingMemory{}
-	}
-	// Approval is scoped to this continuation and is never replayed
-	// as a standing instruction in steering history.
+	// Approval is scoped to this continuation, never inserted in history.
 	s.memory.ApprovedQuestion = ""
-	if ev.Type == "confirm" && *ev.Approved {
+	if ev.Type == "confirm" {
 		s.memory.ApprovedQuestion = ev.Text
-	} else if !paused && !local && utf8.RuneCountInString(text) <= 2048 {
+	} else if !paused && !local && u.Chars <= 2048 {
 		s.memory.steer(text)
 	}
 	s.mu.Unlock()
-	s.emit(epoch, contract.LiveServerEvent{Type: "hud", Kind: "clear"})
-	if ev.Type == "transcript" {
-		s.emit(epoch, contract.LiveServerEvent{Type: "transcript", UtteranceID: ev.UtteranceID, Text: text, Final: true})
+	if u.Source == "asr" {
+		s.emit(epoch, contract.LiveServerEvent{Type: "transcript", UtteranceID: ev.UtteranceID, Text: transcript, Final: true})
 	}
 	switch {
-	case ev.Type == "audio_start":
-		s.state(epoch, contract.LiveListening)
 	case paused:
+		s.emit(epoch, contract.LiveServerEvent{Type: "hud", Kind: "clear"})
 		if local {
-			s.notice(epoch, label, 1, 1, true)
+			s.notice(epoch, label, 1, 1, false)
 		}
 		s.state(epoch, contract.LivePaused)
 	case local:
@@ -368,42 +450,65 @@ func (s *session) begin(parent context.Context, stop context.CancelFunc, ev cont
 			return
 		}
 		metrics := newTurnRecorder(start, local)
-		if paused || ctx.Err() != nil {
-			metrics.finish(ctx, ctx.Err())
-			return
-		}
-		var err error
-		if local {
-			_, err = s.perform(ctx, epoch, action, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label}, metrics)
-			if err == nil && ctx.Err() == nil && s.epoch.Load() == epoch {
-				s.notice(epoch, label, 1, 1, true)
+		u.TraceID, u.SwitchedEpoch = metrics.TraceID, true
+		err := ctx.Err()
+		if !paused && err == nil {
+			if local {
+				_, err = s.perform(ctx, epoch, action, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label}, metrics)
+				if err == nil && ctx.Err() == nil && s.epoch.Load() == epoch {
+					s.notice(epoch, label, 1, 1, true)
+				}
+			} else {
+				err = s.vision(ctx, epoch, text, metrics)
 			}
-		} else {
-			err = s.vision(ctx, epoch, text, metrics)
 		}
-		metrics.finish(ctx, err)
-		if errors.Is(err, errWaiting) {
-			return
-		}
-		if s.epoch.Load() != epoch || parent.Err() != nil {
-			return
-		}
-		if errors.Is(err, context.Canceled) {
-			s.emit(epoch, contract.LiveServerEvent{Type: "hud", Kind: "clear"})
-			s.state(epoch, contract.LivePaused)
-			return
-		}
-		if err != nil {
-			s.emit(epoch, contract.LiveServerEvent{Type: "hud", Kind: "clear"})
-			ev := contract.LiveServerEvent{Type: "error", Code: "live_unavailable", Message: "暂时无法操作桌面，请稍后再试。"}
-			if errors.Is(err, errRateLimit) {
-				ev.Code, ev.Message = contract.ErrCodeRateLimited, "操作太频繁了，请稍等一分钟再试。"
-			}
-			s.emit(epoch, ev)
-		}
-		s.state(epoch, contract.LiveIdle)
+		s.endTurn(parent, ctx, turn, metrics, u, err, paused)
 	})
 	return cancel
+}
+
+func (s *session) endTurn(parent, ctx context.Context, turn *execution, metrics *turnRecorder, u UtteranceMetrics, err error, paused bool) {
+	// The legacy vision loop reports ignore through DoneReason.
+	if err == nil && metrics.DoneReason == "ignored" {
+		err = errIgnored
+	}
+	metrics.finish(ctx, err)
+	epoch := turn.epoch
+	state := contract.LiveIdle
+	s.mu.Lock()
+	current := s.epoch.Load() == epoch && parent.Err() == nil
+	if current {
+		if errors.Is(err, errIgnored) {
+			s.memory, s.pending = turn.before, turn.pending
+			if s.pending.valid() {
+				state = contract.LiveWaiting
+			}
+		} else if err == nil {
+			s.acceptPresentation(epoch)
+		}
+	}
+	if s.active == turn {
+		s.active = nil
+	}
+	s.mu.Unlock()
+
+	u.finish(metrics, turn, parent.Err(), ctx.Err())
+	if !current || errors.Is(err, errWaiting) || paused {
+		return
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		s.emit(epoch, contract.LiveServerEvent{Type: "hud", Kind: "clear"})
+		state = contract.LivePaused
+	case err != nil && !errors.Is(err, errIgnored):
+		s.emit(epoch, contract.LiveServerEvent{Type: "hud", Kind: "clear"})
+		ev := contract.LiveServerEvent{Type: "error", Code: "live_unavailable", Message: "暂时无法操作桌面，请稍后再试。"}
+		if errors.Is(err, errRateLimit) {
+			ev.Code, ev.Message = contract.ErrCodeRateLimited, "操作太频繁了，请稍等一分钟再试。"
+		}
+		s.emit(epoch, ev)
+	}
+	s.state(epoch, state)
 }
 
 var errScreenChanged = errors.New("desktop screen changed")

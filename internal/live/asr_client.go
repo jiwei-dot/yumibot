@@ -2,11 +2,13 @@ package live
 
 import (
 	"context"
+	"log"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/jiwei-dot/yumibot/internal/contract"
 )
@@ -41,20 +43,22 @@ func connectASR(parent context.Context, addr string, workers *sync.WaitGroup) *a
 		u.Path = "/ws/asr"
 	}
 	ctx, cancel := context.WithCancel(parent)
-	a := &asrClient{audio: make(chan input, 96), transcripts: make(chan contract.LiveServerEvent), cancel: cancel}
+	a := &asrClient{audio: make(chan input, 256), transcripts: make(chan contract.LiveServerEvent), cancel: cancel}
 	workers.Go(func() {
 		defer close(a.transcripts)
 		defer cancel()
 		dialer := websocket.Dialer{HandshakeTimeout: 1500 * time.Millisecond}
 		conn, _, err := dialer.DialContext(ctx, u.String(), nil)
 		if err != nil {
+			if ctx.Err() == nil {
+				log.Print("live asr disconnect reason=dial_failed")
+			}
 			return
 		}
 		defer conn.Close()
 		conn.SetReadLimit(16 << 10)
-		// The legacy Python listener emits untagged transcripts and no
-		// final on silence. It processes messages serially, so a pong after
-		// start/commit delimits the corresponding results on the read side.
+		// A pong after start associates legacy untagged transcripts with
+		// their stream. A commit pong does not guarantee a final result.
 		starts := make(chan string, cap(a.audio))
 		workers.Go(func() { a.write(ctx, conn, starts) })
 		a.read(ctx, conn, starts)
@@ -84,10 +88,9 @@ func (a *asrClient) write(ctx context.Context, conn *websocket.Conn, starts chan
 				select {
 				case starts <- msg.event.UtteranceID:
 				default:
+					log.Print("live asr disconnect reason=start_queue_full")
 					return
 				}
-			}
-			if kind == "start" || kind == "commit" {
 				if conn.WriteMessage(websocket.PingMessage, []byte(kind)) != nil {
 					return
 				}
@@ -107,17 +110,10 @@ func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-cha
 	}
 	var current string
 	conn.SetPongHandler(func(marker string) error {
-		switch marker {
-		case "start":
+		if marker == "start" {
 			select {
 			case current = <-starts:
 			default:
-			}
-		case "commit":
-			if current != "" {
-				id := current
-				current = ""
-				return deliver(contract.LiveServerEvent{Type: "transcript", UtteranceID: id, Final: true, Empty: true})
 			}
 		}
 		return nil
@@ -129,6 +125,9 @@ func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-cha
 	for {
 		var ev contract.LiveServerEvent
 		if conn.ReadJSON(&ev) != nil {
+			if ctx.Err() == nil {
+				log.Print("live asr disconnect reason=read_closed")
+			}
 			return
 		}
 		if ev.Type != "transcript" {
@@ -136,9 +135,6 @@ func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-cha
 		}
 		if ev.UtteranceID == "" {
 			ev.UtteranceID = current
-		}
-		if ev.UtteranceID == current && (ev.Final || ev.Empty) {
-			current = ""
 		}
 		if deliver(contract.LiveServerEvent{Type: "transcript", UtteranceID: ev.UtteranceID, Text: ev.Text, Final: ev.Final, Empty: ev.Empty}) != nil {
 			return
@@ -151,6 +147,102 @@ func (a *asrClient) send(msg input) {
 	select {
 	case a.audio <- msg:
 	default:
+		log.Print("live asr disconnect reason=audio_queue_full")
 		a.cancel()
 	}
+}
+
+// The input loop owns all listening state. Only a non-empty final is
+// eligible for arbitration with the current desktop turn.
+type listener struct {
+	*session
+	client           *asrClient
+	results          <-chan contract.LiveServerEvent
+	retry, finalWait <-chan time.Time
+	stream           contract.LiveClientEvent
+	recording        bool
+	stateName        string
+}
+
+func (l *listener) state(name string, available *bool) {
+	if name == "speech" && name == l.stateName && available == nil {
+		return
+	}
+	l.stateName = name
+	l.emit(l.epoch.Load(), contract.LiveServerEvent{Type: "state", ListenState: name, ASRAvailable: available})
+}
+
+func (l *listener) connect(ctx context.Context) {
+	l.retry = nil
+	l.client = connectASR(ctx, l.cfg.ASRURL, &l.workers)
+	if l.client == nil {
+		l.recording = false
+		l.state("unavailable", new(false))
+		return
+	}
+	l.results = l.client.transcripts
+	if l.recording {
+		l.client.send(input{event: l.stream})
+	}
+}
+
+func (l *listener) reset() {
+	if l.client != nil && l.stream.UtteranceID != "" {
+		l.client.send(input{event: contract.LiveClientEvent{Type: "reset", UtteranceID: l.stream.UtteranceID}})
+	}
+	l.stream = contract.LiveClientEvent{}
+	l.recording, l.finalWait, l.retry = false, nil, nil
+}
+
+func (l *listener) start(ctx context.Context, ev contract.LiveClientEvent) {
+	l.reset()
+	mode := "single"
+	if ev.Mode == "continuous" || ev.UtteranceID == "" {
+		mode = "continuous"
+	}
+	if ev.UtteranceID == "" {
+		ev.UtteranceID = uuid.NewString()
+	}
+	if ev.SampleRate < 8000 || ev.SampleRate > 48000 {
+		ev.SampleRate = 16000
+	}
+	l.stream = contract.LiveClientEvent{Type: "start", Mode: mode, SampleRate: ev.SampleRate, UtteranceID: ev.UtteranceID}
+	l.recording, l.audioStart, l.audioFrames = true, time.Now(), 0
+	if l.client == nil {
+		l.connect(ctx)
+	} else {
+		l.client.send(input{event: l.stream})
+	}
+	if l.recording {
+		l.state("listening", nil)
+	}
+}
+
+func (l *listener) commit() {
+	if !l.recording || l.client == nil || l.finalWait != nil {
+		return
+	}
+	l.client.send(input{event: contract.LiveClientEvent{Type: "commit", UtteranceID: l.stream.UtteranceID}})
+	if l.stream.Mode == "single" {
+		l.finalWait = time.After(2500 * time.Millisecond)
+	}
+	l.state("decoding", nil)
+}
+
+func (l *listener) empty() {
+	l.emit(l.epoch.Load(), contract.LiveServerEvent{Type: "transcript", UtteranceID: l.stream.UtteranceID, Final: true, Empty: true})
+	UtteranceMetrics{Source: "asr", AudioFrames: l.audioFrames}.record(l.audioStart, "empty")
+}
+
+func (l *listener) disconnected() {
+	l.client, l.results, l.finalWait = nil, nil, nil
+	if l.recording {
+		if l.stream.Mode == "continuous" {
+			l.retry = time.After(2 * time.Second)
+		} else {
+			l.empty()
+			l.reset()
+		}
+	}
+	l.state("unavailable", new(false))
 }

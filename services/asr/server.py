@@ -10,7 +10,9 @@ import math
 import os
 import signal
 import struct
+import time
 import unicodedata
+import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -36,10 +38,13 @@ class Config:
     num_threads: int = 2
     max_sessions: int = 8
     rule1: float = 2.4
-    rule2: float = 0.9
-    rule3: float = 20.0
+    rule2: float = 0.7
+    rule3: float = 12.0
     vad_model: Path | None = None
-    vad_threshold: float = 0.55
+    vad_threshold: float = 0.45
+    min_speech_duration: float = 0.096
+    min_silence_duration: float = 0.35
+    max_speech_seconds: float = 12.0
 
     def __post_init__(self):
         if not ipaddress.ip_address(self.host).is_loopback:
@@ -48,7 +53,9 @@ class Config:
             raise ValueError("invalid ASR_LISTEN_PORT")
         if min(self.num_threads, self.max_sessions) < 1:
             raise ValueError("ASR_NUM_THREADS and ASR_MAX_CONCURRENT must be positive")
-        if not all(math.isfinite(x) and x > 0 for x in (self.rule1, self.rule2, self.rule3)):
+        durations = (self.rule1, self.rule2, self.rule3, self.min_speech_duration,
+                     self.min_silence_duration, self.max_speech_seconds)
+        if not all(math.isfinite(x) and x > 0 for x in durations):
             raise ValueError("endpoint durations must be positive and finite")
         if not 0 < self.vad_threshold < 1:
             raise ValueError("ASR_VAD_THRESHOLD must be between 0 and 1")
@@ -72,6 +79,9 @@ class Config:
             rule3=float(env("ASR_RULE3_MIN_UTTERANCE_LENGTH", cls.rule3)),
             vad_model=Path(vad_model).expanduser() if vad_model else None,
             vad_threshold=float(env("ASR_VAD_THRESHOLD", cls.vad_threshold)),
+            min_speech_duration=float(env("ASR_VAD_MIN_SPEECH_DURATION", cls.min_speech_duration)),
+            min_silence_duration=float(env("ASR_VAD_MIN_SILENCE_DURATION", cls.min_silence_duration)),
+            max_speech_seconds=float(env("ASR_MAX_SPEECH_SECONDS", cls.max_speech_seconds)),
         )
 
 
@@ -113,7 +123,8 @@ def load_vad(config):
     model = sherpa_onnx.VadModelConfig(
         silero_vad=sherpa_onnx.SileroVadModelConfig(
             model=str(config.vad_model), threshold=config.vad_threshold,
-            min_silence_duration=0.35, min_speech_duration=0.18, window_size=VAD_WINDOW,
+            min_silence_duration=config.min_silence_duration,
+            min_speech_duration=config.min_speech_duration, window_size=VAD_WINDOW,
         ),
         sample_rate=SAMPLE_RATE, num_threads=1, provider="cpu",
     )
@@ -128,38 +139,52 @@ class WebSocketError(Exception):
 class Session:
     """One connection's state. All recognizer calls run on the inference worker."""
 
-    def __init__(self, recognizer, vad=None):
+    def __init__(self, recognizer, vad=None, max_speech_seconds=12.0):
         self.recognizer = recognizer
         self.vad = vad
-        self.preroll = deque(maxlen=8)  # 256 ms before the first positive window
+        self.max_speech_seconds = max_speech_seconds
+        self.session_id = uuid.uuid4().hex
+        self.preroll = deque(maxlen=12)
         self.rate = SAMPLE_RATE
+        self.received = 0  # Real PCM only, monotonically increasing across endpoints.
         self.restart()
 
-    def restart(self, utterance_id=""):
-        # A finished stream cannot accept more input. A new stream also drops
-        # undecoded features and resampler state on an explicit interruption.
+    def restart(self, utterance_id="", mode=""):
+        self.utterance_id = utterance_id
+        self.mode = "continuous" if not utterance_id or mode == "continuous" else "single"
         self.gated = self.vad is not None and self.rate == SAMPLE_RATE
+        self.limit = max(1, round(self.max_speech_seconds * self.rate))
+        self.pending = np.zeros(0, dtype=np.float32)
+        self.new_segment(self.received)
+
+    def new_segment(self, cursor):
+        # Keep the connection, detector and incomplete next window across endpoints.
         if self.vad is not None:
             self.vad.reset()
         self.preroll.clear()
-        self.pending = np.empty(0, dtype=np.float32)
-        self.speech_samples = 0
-        # None retires a named utterance. An empty ID is an active anonymous one.
-        self.utterance_id = utterance_id
+        self.start_sample = cursor
+        self.active_start = None
+        self.speech_samples = self.vad_windows = self.decode_ns = 0
         self.stream = None
-        if utterance_id is not None and not self.gated:
-            self.stream = self.recognizer.create_stream()
         self.partial = ""
 
     def process(self, opcode, data):
         if opcode == 2:
             if self.utterance_id is None:
-                return []  # PCM already in flight when a named utterance ended.
+                return []  # PCM already in flight when a single utterance ended.
             samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+            base = cursor = self.received
+            self.received += samples.size
             if self.gated:
                 return self.gate(samples)
-            self.speech_samples += samples.size
-            return self.decode(samples, final=False)
+            events = []
+            while cursor < self.received and self.utterance_id is not None:
+                end = min(self.received, self.start_sample + self.limit)
+                self.speech_samples += end - cursor
+                chunk = samples[cursor - base:end - base]
+                events.extend(self.decode(chunk, end))
+                cursor = end
+            return events
 
         try:
             command = json.loads(data.decode("utf-8"))
@@ -178,8 +203,11 @@ class Session:
             rate = command.get("sample_rate", SAMPLE_RATE)
             if type(rate) is not int or not 8000 <= rate <= 48000:
                 raise WebSocketError(1008)
+            mode = command.get("mode", "")
+            if mode not in ("", "single", "continuous"):
+                raise WebSocketError(1008)
             self.rate = rate
-            self.restart(utterance_id)
+            self.restart(utterance_id, mode)
             return []
         if kind not in ("reset", "commit", "audio_commit"):
             raise WebSocketError(1008)
@@ -195,56 +223,66 @@ class Session:
     def commit(self):
         events = []
         if self.gated and self.pending.size:
-            # Complete the last VAD window without losing a short speech tail.
-            events = self.gate(np.zeros(VAD_WINDOW - self.pending.size, dtype=np.float32))
+            tail = np.zeros(VAD_WINDOW, dtype=np.float32)
+            tail_size = self.pending.size
+            tail[:tail_size] = self.pending
+            self.pending = np.zeros(0, dtype=np.float32)
+            events = self.window(tail, self.received, tail_size)
             if events and events[-1]["final"]:
-                if self.utterance_id == "":
-                    self.restart()
                 return events
-        if self.gated and not self.speech_samples:
-            events.append(self.transcript("", True))
-            self.restart(None if self.utterance_id else "")
-            return events
-        silence = np.zeros(round(self.rate * 0.4), dtype=np.float32)
-        return events + self.decode(silence, final=True)
+        if self.gated and self.stream is None:
+            return [self.finish("", "commit", self.received)]
+        return events + self.decode(None, self.received)
 
     def gate(self, samples):
-        # Inspect every window even when a single WebSocket message contains
-        # both speech and silence. Keep incomplete windows across messages.
         if self.pending.size:
             samples = np.concatenate((self.pending, samples))
         end = samples.size - samples.size % VAD_WINDOW
         self.pending = samples[end:].copy()
         events = []
         for offset in range(0, end, VAD_WINDOW):
-            window = samples[offset:offset + VAD_WINDOW]
-            self.vad.accept_waveform(window)
-            # We use the live decision, so discard queued completed segments.
-            while not self.vad.empty():
-                self.vad.pop()
-            if self.vad.is_speech_detected():
-                self.speech_samples += window.size
-                if self.preroll:
-                    window = np.concatenate((*self.preroll, window))
-                    self.preroll.clear()
-            else:
-                # Advance Zipformer's endpoint clock with silence only once
-                # a rejected window ages out of the pre-roll after speech.
-                advance = self.speech_samples and len(self.preroll) == self.preroll.maxlen
-                self.preroll.append(window)
-                if not advance:
-                    continue
-                window = np.zeros_like(window)
-            events.extend(self.decode(window, final=False))
+            cursor = self.received - samples.size + offset + VAD_WINDOW
+            events.extend(self.window(samples[offset:offset + VAD_WINDOW], cursor, VAD_WINDOW))
             if self.utterance_id is None:
                 break
         return events
 
+    def window(self, window, cursor, size):
+        self.vad_windows += 1
+        self.vad.accept_waveform(window)
+        while not self.vad.empty():
+            self.vad.pop()
+        if self.vad.is_speech_detected():
+            if self.active_start is None:
+                self.active_start = cursor - size
+            self.speech_samples += size
+            if self.preroll:
+                window = np.concatenate((*self.preroll, window))
+                self.preroll.clear()
+        elif self.active_start is None:
+            self.preroll.append(window)
+            if self.mode == "continuous" and cursor - self.start_sample >= 2 * self.rate:
+                self.diagnose(cursor, "", "vad_rejected")
+                self.new_segment(cursor)
+            return []
+        else:
+            # Preserve the onset of speech resuming after a short pause.
+            # The length guard uses real PCM time, even while holding this tail.
+            full = len(self.preroll) == self.preroll.maxlen
+            self.preroll.append(window)
+            if not full and cursor - self.active_start < self.limit:
+                return []
+            window = np.zeros_like(window)
+        return self.decode(window, cursor)
+
+    def diagnose(self, cursor, text, reason):
+        logging.info("session_id=%s mode=%s audio_ms=%d speech_ms=%d vad_windows=%d "
+                     "chars=%d empty=%s reason=%s decode_ms=%d",
+                     self.session_id, self.mode, (cursor - self.start_sample) * 1000 // self.rate,
+                     self.speech_samples * 1000 // self.rate, self.vad_windows, len(text),
+                     not text, reason, self.decode_ns // 1_000_000)
+
     def transcript(self, text, final):
-        if final and text:
-            token = "".join(c for c in text if not unicodedata.category(c).startswith("P")).strip()
-            if not token or (self.speech_samples < self.rate * 0.8 and token.casefold() in FILLERS):
-                text = ""
         event = {"type": "transcript", "text": text, "final": final}
         if self.utterance_id:
             event["utterance_id"] = self.utterance_id
@@ -252,38 +290,55 @@ class Session:
             event["empty"] = True
         return event
 
-    def decode(self, samples, final):
+    def finish(self, text, reason, cursor):
+        if text:
+            token = "".join(c for c in text if not unicodedata.category(c).startswith("P")).strip()
+            if not token or (self.speech_samples < self.rate * 0.8 and token.casefold() in FILLERS):
+                text, reason = "", "filler_filtered"
+        self.diagnose(cursor, text, reason)
+        event = self.transcript(text, True)
+        if self.mode == "single":
+            self.utterance_id = None
+        self.new_segment(cursor)
+        return event
+
+    def decode(self, samples, cursor):
+        started = time.perf_counter_ns()
         if self.stream is None:
             self.stream = self.recognizer.create_stream()
         rec, stream = self.recognizer, self.stream
+        start = self.active_start if self.gated else self.start_sample
+        reason = ""
+        if samples is None:
+            reason = "commit"
+        elif cursor - start >= self.limit:
+            reason = "max_len"
+        if reason:
+            pad = np.zeros(round(self.rate * 0.4), dtype=np.float32)
+            samples = pad if samples is None else np.concatenate((samples, pad))
         stream.accept_waveform(self.rate, samples)
-        if final:
+        if reason:
             stream.input_finished()
         events = []
-        endpoint = False
         while rec.is_ready(stream):
             rec.decode_stream(stream)
-            if final:
+            if reason:
                 continue
+            if rec.is_endpoint(stream):
+                reason = "endpoint"
+                break
             text = rec.get_result(stream).strip()
-            endpoint = rec.is_endpoint(stream)
-            if endpoint or (text and text != self.partial):
-                events.append(self.transcript(text, endpoint))
-            if endpoint:
-                if self.utterance_id:
-                    break
-                rec.reset(stream)
-                self.speech_samples = 0
-            self.partial = "" if endpoint else text
-        if final:
+            if text and text != self.partial:
+                events.append(self.transcript(text, False))
+            self.partial = text
+        self.decode_ns += time.perf_counter_ns() - started
+        if reason:
             text = rec.get_result(stream).strip()
-            events.append(self.transcript(text, True))
-        if self.utterance_id and (final or endpoint):
-            # Retire the stream until the next start so in-flight audio and
-            # trailing commits cannot produce a second final for this ID.
-            self.restart(None)
-        elif final:
-            self.restart()
+            # Without Silero, Zipformer can endpoint repeatedly on pure silence.
+            notify = self.gated or self.mode == "single" or reason == "commit" or text or self.partial
+            event = self.finish(text, reason, cursor)
+            if notify:
+                events.append(event)
         return events
 
 
@@ -490,7 +545,7 @@ class ASRServer:
             self.active -= 1
 
     def new_session(self):
-        return Session(self.recognizer, self.vad_factory(self.config))
+        return Session(self.recognizer, self.vad_factory(self.config), self.config.max_speech_seconds)
 
     async def websocket(self, reader, writer):
         run = asyncio.get_running_loop().run_in_executor

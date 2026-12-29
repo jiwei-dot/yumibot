@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -12,7 +13,7 @@ import (
 	"github.com/jiwei-dot/yumibot/internal/contract"
 )
 
-// TurnMetrics is the complete log allowlist. Only generated IDs, fixed
+// TurnMetrics is the turn log allowlist. Only generated IDs, fixed
 // categories, configured provider names, counts and timings belong here.
 type TurnMetrics struct {
 	TraceID          string              `json:"trace_id"`
@@ -83,6 +84,8 @@ func (m *turnRecorder) applied() {
 
 func (m *turnRecorder) finish(ctx context.Context, err error) {
 	switch {
+	case errors.Is(err, errIgnored):
+		m.DoneReason = "ignored"
 	case errors.Is(err, errWaiting):
 		m.DoneReason = "ask_user"
 	case errors.Is(err, context.Canceled) || ctx.Err() != nil:
@@ -94,43 +97,77 @@ func (m *turnRecorder) finish(ctx context.Context, err error) {
 	}
 	m.FinishedMS = time.Since(m.start).Milliseconds()
 	recentTurns.add(m.TurnMetrics)
+	queueMetrics(m.TurnMetrics)
+}
+
+// UtteranceMetrics never carries a client ID, text, action, or error string.
+// A turn and its initiating utterance share a server-generated trace ID.
+type UtteranceMetrics struct {
+	TraceID       string `json:"trace_id"`
+	Source        string `json:"source"`
+	Outcome       string `json:"outcome"`
+	AudioFrames   int    `json:"audio_frames"`
+	Chars         int    `json:"chars"`
+	SwitchedEpoch bool   `json:"switched_epoch"`
+	CancelSource  string `json:"cancel_source"`
+	DurationMS    int64  `json:"duration_ms"`
+}
+
+func (m UtteranceMetrics) record(start time.Time, outcome string) {
+	if m.TraceID == "" {
+		m.TraceID = uuid.NewString()
+	}
+	m.Outcome = outcome
+	m.DurationMS = time.Since(start).Milliseconds()
+	recentUtterances.add(m)
+	queueMetrics(m)
+	log.Printf("live trace_id=%s source=%s outcome=%s audio_frames=%d chars=%d switched_epoch=%t cancel_source=%s duration_ms=%d",
+		m.TraceID, m.Source, m.Outcome, m.AudioFrames, m.Chars, m.SwitchedEpoch, m.CancelSource, m.DurationMS)
+}
+
+type metric interface{ TurnMetrics | UtteranceMetrics }
+
+func queueMetrics[T metric](m T) {
 	if path := os.Getenv("LIVE_METRICS_LOG"); path != "" {
 		select {
-		case metricsQueue() <- logEntry{path, m.TurnMetrics}:
+		case metricsQueue() <- logEntry{path, m}:
 		default: // Drop disk output if the writer stalls.
 		}
 	}
 }
 
-var recentTurns turnHistory
+type turnHistory = metricHistory[TurnMetrics]
 
-type turnHistory struct {
+var recentTurns turnHistory
+var recentUtterances metricHistory[UtteranceMetrics]
+
+type metricHistory[T metric] struct {
 	mu          sync.Mutex
-	turns       [64]TurnMetrics
+	entries     [64]T
 	next, count int
 }
 
-func (h *turnHistory) add(m TurnMetrics) {
+func (h *metricHistory[T]) add(m T) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.turns[h.next] = m
-	h.next = (h.next + 1) % len(h.turns)
-	h.count = min(h.count+1, len(h.turns))
+	h.entries[h.next] = m
+	h.next = (h.next + 1) % len(h.entries)
+	h.count = min(h.count+1, len(h.entries))
 }
 
-func (h *turnHistory) snapshot() []TurnMetrics {
+func (h *metricHistory[T]) snapshot() []T {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	out := make([]TurnMetrics, h.count)
+	out := make([]T, h.count)
 	for i := range out {
-		out[i] = h.turns[(h.next+len(h.turns)-h.count+i)%len(h.turns)]
+		out[i] = h.entries[(h.next+len(h.entries)-h.count+i)%len(h.entries)]
 	}
 	return out
 }
 
 type logEntry struct {
-	path string
-	turn TurnMetrics
+	path  string
+	value any
 }
 
 // Only the single writer touches the filesystem. A missing or unwritable
@@ -141,10 +178,44 @@ var metricsQueue = sync.OnceValue(func() chan logEntry {
 		for entry := range queue {
 			f, err := os.OpenFile(entry.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 			if err == nil {
-				_ = json.NewEncoder(f).Encode(entry.turn)
+				_ = json.NewEncoder(f).Encode(entry.value)
 				_ = f.Close()
 			}
 		}
 	}()
 	return queue
 })
+
+func (m UtteranceMetrics) finish(turn *turnRecorder, result *execution, parentErr, ctxErr error) {
+	outcome := "done"
+	switch turn.DoneReason {
+	case "ask_user":
+		outcome = "ask_confirm"
+		if result.askKind == "clarify" {
+			outcome = "ask_clarify"
+		}
+	case "ignored", "error":
+		outcome = turn.DoneReason
+	case "canceled":
+		outcome = "canceled"
+		switch {
+		case parentErr != nil:
+			m.CancelSource = "disconnect"
+		case ctxErr == context.DeadlineExceeded:
+			m.CancelSource = "timeout"
+		case result.cancelSource != "":
+			m.CancelSource = result.cancelSource
+		default:
+			m.CancelSource = "desktop"
+		}
+	case "max_steps":
+		outcome = "blocked"
+	default:
+		if result.blocked {
+			outcome = "blocked"
+		} else if turn.Kind == "local" {
+			outcome = "local"
+		}
+	}
+	m.record(turn.start, outcome)
+}

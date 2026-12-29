@@ -72,7 +72,6 @@ class FakeRecognizer:
     def __init__(self):
         self.streams = weakref.WeakSet()
         self.decoded = []
-        self.resets = 0
 
     def create_stream(self):
         stream = FakeStream()
@@ -100,11 +99,6 @@ class FakeRecognizer:
     def is_endpoint(self, stream):
         return stream.endpoint
 
-    def reset(self, stream):
-        self.resets += 1
-        stream.endpoint = False
-        stream.text = ""
-
 
 class ConfigTests(unittest.TestCase):
     def test_vad_discovery_override_and_disable(self):
@@ -115,7 +109,7 @@ class ConfigTests(unittest.TestCase):
             default = root / "silero_vad.onnx"
             default.touch()
             self.assertEqual(server.Config(root).vad_model, default)
-            self.assertEqual(server.Config.from_env().vad_threshold, 0.55)
+            self.assertEqual(server.Config.from_env().vad_threshold, 0.45)
             override = root / "other.onnx"
             override.touch()
             os.environ.update(ASR_VAD_MODEL=str(override), ASR_VAD_THRESHOLD="0.7")
@@ -135,7 +129,7 @@ class ConfigTests(unittest.TestCase):
             config = server.Config.from_env()
             self.assertEqual((config.host, config.port), ("127.0.0.1", 8095))
             self.assertEqual((config.num_threads, config.max_sessions), (2, 8))
-            self.assertEqual((config.rule1, config.rule2, config.rule3), (2.4, 0.9, 20.0))
+            self.assertEqual((config.rule1, config.rule2, config.rule3), (2.4, 0.7, 12.0))
             os.environ.update(ASR_LISTEN_HOST="::1", ASR_LISTEN_PORT="9000",
                               ASR_MODEL_DIR="/model", ASR_NUM_THREADS="3",
                               ASR_MAX_CONCURRENT="4", ASR_RULE2_MIN_TRAILING_SILENCE="1.1")
@@ -144,6 +138,22 @@ class ConfigTests(unittest.TestCase):
             for host in ("0.0.0.0", "::", "192.168.0.1", "example.com"):
                 os.environ["ASR_LISTEN_HOST"] = host
                 with self.assertRaises(ValueError):
+                    server.Config.from_env()
+
+    def test_segment_durations(self):
+        with patch.dict(os.environ, {}, clear=True):
+            config = server.Config.from_env()
+            self.assertEqual((config.min_speech_duration, config.min_silence_duration,
+                              config.max_speech_seconds), (0.096, 0.35, 12.0))
+            os.environ.update(ASR_VAD_MIN_SPEECH_DURATION="0.13",
+                              ASR_VAD_MIN_SILENCE_DURATION="0.42",
+                              ASR_MAX_SPEECH_SECONDS="8")
+            config = server.Config.from_env()
+            self.assertEqual((config.min_speech_duration, config.min_silence_duration,
+                              config.max_speech_seconds), (0.13, 0.42, 8.0))
+            for name in ("ASR_VAD_MIN_SPEECH_DURATION", "ASR_VAD_MIN_SILENCE_DURATION",
+                         "ASR_MAX_SPEECH_SECONDS"):
+                with patch.dict(os.environ, {name: "0"}), self.assertRaises(ValueError):
                     server.Config.from_env()
 
     def test_model_discovery_per_component(self):
@@ -292,7 +302,7 @@ class ServerTests(ListenerTests):
         await self.transcript(reader, "hello", False)
         await self.transcript(reader, "hello", True)
         await self.transcript(reader, "hello", False)
-        self.assertEqual(self.rec.resets, 1)
+        self.assertEqual(len(self.rec.streams), 1)
 
     async def test_fragmentation_control_frames_extended_lengths_and_close(self):
         reader, writer = await self.connect()
@@ -337,6 +347,9 @@ class ServerTests(ListenerTests):
         async with asyncio.timeout(2):
             while (await self.health())["active_sessions"] != 1:
                 await asyncio.sleep(0.01)
+        self.assertFalse(self.rec.streams)  # The other connection is idle after commit.
+        b.write(frame(2, b"\x00\x40"))
+        await self.transcript(second, "hello", False)
         self.assertEqual(len(self.rec.streams), 1)
         await self.connect()
 
@@ -345,6 +358,7 @@ class ServerTests(ListenerTests):
             (b"\x82\x00", 1002), (frame(0), 1002), (frame(9, fin=False), 1002),
             (frame(1, fin=False) + frame(2), 1002), (frame(8, b"\x01"), 1002),
             (frame(1, b"\xff"), 1007), (frame(2, b"\x01"), 1007),
+            (command("start", mode="unknown"), 1008),
             (command("start", sample_rate=-1), 1008), (frame(1, b"{"), 1008),
             (command("start", utterance_id=123), 1008),
             (command("audio_start", utterance_id="x" * 129), 1008),
@@ -411,14 +425,14 @@ class VadTests(ListenerTests):
 
     async def test_fragmented_preroll_and_silence_after_speech(self):
         reader, writer = await self.connect()
-        audio = bytes(4096) + self.noise * 8 + self.speech
+        audio = bytes(4096) + self.noise * 12 + self.speech
         stop = struct.pack("<h", -8192) * server.VAD_WINDOW
         writer.write(frame(2, audio[:330]) + frame(2, audio[330:])
-                     + frame(2, stop + self.noise * 8) + command("commit"))
+                     + frame(2, stop + self.noise * 12) + command("commit"))
         await self.transcript(reader, "hello", False)
         await self.transcript(reader, "hello!", True)
         decoded = np.concatenate([samples for _, samples in self.rec.decoded])
-        expected = self.noise * 8 + self.speech + bytes(len(stop) + 2 * 6400)
+        expected = self.noise * 12 + self.speech + bytes(len(stop) + 2 * 6400)
         np.testing.assert_array_equal(decoded, np.frombuffer(expected, "<i2") / 32768.0)
 
     async def test_isolation_start_reset_and_commit_clear_state(self):
@@ -458,6 +472,47 @@ class VadTests(ListenerTests):
         await self.transcript(reader, "hello!", True)
         self.assertEqual([rate for rate, _ in self.rec.decoded], [8000, 8000])
 
+    async def test_continuous_noise_then_two_endpoints_in_one_stream(self):
+        reader, writer = await self.connect()
+        uid = "secret-id"
+        with self.assertLogs(level="INFO") as logs:
+            writer.write(command("start", utterance_id=uid, mode="continuous")
+                         + frame(2, self.noise * 938) + frame(9, b"idle"))
+            self.assertEqual(await receive(reader), (10, b"idle"))
+            self.assertFalse(self.rec.decoded)
+            endpoint = struct.pack("<h", 32767) * server.VAD_WINDOW
+            phrase = self.noise * 12 + self.speech + endpoint
+            audio = phrase + self.noise * 300 + phrase
+            writer.write(frame(2, audio[:len(phrase)+10]) + frame(2, audio[len(phrase)+10:])
+                         + command("commit", utterance_id=uid) + frame(9))
+            for _ in range(2):
+                await self.transcript(reader, "hello", False, utterance_id=uid)
+                await self.transcript(reader, "hello", True, utterance_id=uid)
+            await self.transcript(reader, "", True, empty=True, utterance_id=uid)
+            self.assertEqual(await receive(reader), (10, b""))
+        data = " ".join(logs.output)
+        self.assertNotIn(uid, data)
+        self.assertNotIn("hello", data)
+        self.assertGreaterEqual(data.count("reason=vad_rejected"), 14)
+        self.assertEqual(data.count("reason=endpoint"), 2)
+        for field in ("session_id", "mode", "audio_ms", "speech_ms", "vad_windows",
+                      "chars", "empty", "reason", "decode_ms"):
+            self.assertIn(field + "=", data)
+
+    async def test_max_length_counts_rejected_windows_and_preserves_next_tail(self):
+        session = server.Session(self.rec, FakeVad())
+        stop = struct.pack("<h", -8192) * server.VAD_WINDOW
+        phrase = self.noise + self.speech + stop + self.noise * 373
+        with self.assertLogs(level="INFO") as logs:
+            events = session.process(2, phrase + self.noise[:24])
+            self.assertEqual(session.received, len(phrase) // 2 + 12)
+            self.assertEqual(session.pending.size, 12)
+            self.assertEqual([e["text"] for e in events if e["final"]], ["hello!"])
+            self.assertIn("reason=max_len", logs.output[-1])
+            events = session.process(2, self.noise[24:] + self.speech * 375)
+            self.assertEqual([e["text"] for e in events if e["final"]], ["hello!"])
+            self.assertIn("speech_ms=12000", logs.output[-1])
+
     async def test_short_fillers_punctuation_and_real_commands(self):
         reader, writer = await self.connect()
         for text, windows, expected in [
@@ -471,10 +526,14 @@ class VadTests(ListenerTests):
                 await self.transcript(reader, expected, True, **({} if expected else {"empty": True}))
 
 
-@unittest.skipUnless(os.getenv("ASR_SMOKE_MODEL_DIR"), "set ASR_SMOKE_MODEL_DIR for real Zipformer")
+SMOKE_DIR = os.getenv("ASR_SMOKE_MODEL_DIR") or os.getenv("ASR_MODEL_DIR")
+
+
+@unittest.skipUnless(SMOKE_DIR and (Path(SMOKE_DIR) / "test_wavs/1.wav").is_file(),
+                     "set ASR_MODEL_DIR with bilingual test WAVs for real Zipformer")
 class ZipformerSmokeTest(ListenerTests):
     async def test_real_streaming_wav(self):
-        root = Path(os.environ["ASR_SMOKE_MODEL_DIR"])
+        root = Path(SMOKE_DIR)
         config = server.Config(root, port=0)
         await self.launch(await asyncio.to_thread(server.ASRServer, config))
         reader, writer = await self.connect()
@@ -492,6 +551,12 @@ class ZipformerSmokeTest(ListenerTests):
             await self.transcript(reader, "", True, utterance_id="noise", empty=True)
             self.assertEqual(await receive(reader), (10, b""))
             speech = np.frombuffer(audio, "<i2")
+            for path in sorted((root / "test_wavs").glob("*.wav")):
+                with wave.open(str(path)) as wav:
+                    if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
+                        continue
+                    samples = np.frombuffer(wav.readframes(wav.getnframes()), "<i2")
+                cases["quiet-" + path.stem] = (samples * 10 ** (-12 / 20)).astype("<i2").tobytes()
             mixed = speech + rng.normal(0, 0.015, speech.size) * 32768
             cases["mixed"] = mixed.clip(-32768, 32767).astype("<i2").tobytes()
         # Reuse the connection after commit, then let silence trigger the endpoint.
@@ -515,11 +580,42 @@ class ZipformerSmokeTest(ListenerTests):
                 (finals if event["final"] else partials).append(event["text"])
             self.assertTrue(partials)
             self.assertEqual(len(finals), 1)
-            if uid == "mixed":
+            if uid in ("mixed", "quiet-1"):
                 self.assertIn("ALWAYS", finals[0].upper())
                 self.assertIn("意思", finals[0])
             writer.write(commit + frame(9, b"after"))
             self.assertEqual(await receive(reader), (10, b"after"))
+
+        if config.vad_model:
+            # No commit, reset, or second start between real utterances.
+            writer.write(command("start", utterance_id="mic", mode="continuous"))
+            for _ in range(30):
+                noise = rng.normal(0, 0.04, 16000)
+                writer.write(frame(2, (noise * 32768).astype("<i2").tobytes()))
+                await asyncio.sleep(0)
+            writer.write(frame(9, b"idle"))
+            self.assertEqual(await receive(reader), (10, b"idle"))
+            for uid in ("explicit", "explicit", "quiet-1"):
+                writer.write(frame(2, cases[uid]))
+                for _ in range(3):
+                    noise = rng.normal(0, 0.04, 16000)
+                    writer.write(frame(2, (noise * 32768).astype("<i2").tobytes()))
+                writer.write(frame(9, b"boundary"))
+                finals = []
+                while True:
+                    opcode, data = await receive(reader)
+                    if opcode == 10:
+                        break
+                    event = json.loads(data)
+                    self.assertEqual(event["utterance_id"], "mic")
+                    if event["final"]:
+                        finals.append(event["text"])
+                # At -12 dB Zipformer may also endpoint at the internal pause.
+                if uid == "explicit":
+                    self.assertEqual(len(finals), 1)
+                self.assertNotIn("", finals)
+                self.assertIn("ALWAYS", " ".join(finals).upper())
+                self.assertIn("意思", "".join(finals))
 
         writer.write(command("start", utterance_id="silent") + frame(2, bytes(3200))
                      + command("commit", utterance_id="silent"))
