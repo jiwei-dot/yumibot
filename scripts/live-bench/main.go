@@ -870,8 +870,16 @@ func run() error {
 	if *wav == "" && slices.ContainsFunc(selected, func(c scenario) bool { return c.id == "B11" }) {
 		*wav = wavFile()
 	}
+	proxyURL := os.Getenv("GATEWAY_PROXY_LOCAL_URL")
+	if proxyURL == "" {
+		if addr := os.Getenv("GATEWAY_PROXY_ADDR"); addr != "" {
+			proxyURL = "http://" + strings.TrimPrefix(strings.TrimPrefix(addr, "http://"), "https://")
+		} else {
+			proxyURL = "http://127.0.0.1:9090"
+		}
+	}
 	gateway := control.NewGatewayClient("http://127.0.0.1:9091", secret)
-	b := bench{hub: live.NewHub(live.Config{ProxyURL: "http://127.0.0.1:9090", ASRURL: "ws://127.0.0.1:8095/ws/asr"}),
+	b := bench{hub: live.NewHub(live.Config{ProxyURL: proxyURL, ASRURL: "ws://127.0.0.1:8095/ws/asr"}),
 		user: live.User{ID: "live-bench", Role: "user", Gateway: gateway}, timeout: *timeout, wav: *wav}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

@@ -1421,3 +1421,19 @@ func TestTurnHistoryBounded(t *testing.T) {
 		t.Fatal("expected last 64 turns in order")
 	}
 }
+
+func TestCodexZeroValuePlaceholdersAccepted(t *testing.T) {
+	raw := `{"actions":[{"action":"click","x":672,"y":306,"to_x":0,"to_y":0,"delta_y":0,"text":"","keys":[""],"box":[0,0,0,0],"label":"天气预报"},{"action":"type_text","x":0,"y":0,"to_x":0,"to_y":0,"delta_y":0,"text":"上海","keys":[""],"box":[0,0,0,0],"label":"输入城市"},{"action":"press_key","x":0,"y":0,"to_x":0,"to_y":0,"delta_y":0,"text":"","keys":["Return"],"box":[0,0,0,0],"label":"提交"}],"label":"查上海天气","say":"","done":false}`
+	size := screenshotSize{width: 1280, height: 720}
+	s, err := decodeStep([]byte(raw), size)
+	if err != nil {
+		t.Fatalf("expected Codex zero-value placeholders to decode cleanly, got %v", err)
+	}
+	if len(s.Actions) != 3 {
+		t.Fatalf("expected 3 actions, got %d", len(s.Actions))
+	}
+	act, hud := s.Actions[0].desktopAction(1, size)
+	if act.Kind != contract.DesktopClick || act.X != 525 || act.Y != 425 || !hud.HasCoords || len(hud.Box) != 0 {
+		t.Fatalf("unexpected click mapping: act=%+v hud=%+v", act, hud)
+	}
+}

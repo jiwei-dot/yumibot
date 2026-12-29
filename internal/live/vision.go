@@ -127,23 +127,20 @@ func (size screenshotSize) validPair(x, y *int) bool {
 var keyToken = regexp.MustCompile(`^[A-Za-z0-9_+:][A-Za-z0-9_+:-]{0,39}$`)
 
 func (v operation) valid(size screenshotSize) bool {
-	if utf8.RuneCountInString(v.Label) > 24 || !size.validPair(v.X, v.Y) || !size.validPair(v.ToX, v.ToY) {
-		return false
-	}
-	if b := v.Box; b != nil && (len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] > size.width || b[3] > size.height || b[0] >= b[2] || b[1] >= b[3]) {
+	if utf8.RuneCountInString(v.Label) > 24 {
 		return false
 	}
 	switch v.Action {
 	case "click", "double_click", "right_click", "move":
-		return v.X != nil
+		return v.X != nil && size.validPair(v.X, v.Y)
 	case "drag":
-		return v.X != nil && v.ToX != nil
+		return v.X != nil && v.ToX != nil && size.validPair(v.X, v.Y) && size.validPair(v.ToX, v.ToY)
 	case "scroll":
-		return v.DeltaY != 0 && v.DeltaY >= -10 && v.DeltaY <= 10
+		return v.DeltaY != 0 && v.DeltaY >= -10 && v.DeltaY <= 10 && size.validPair(v.X, v.Y)
 	case "type_text":
 		return v.Text != "" && len(v.Text) <= 2000 && !strings.ContainsRune(v.Text, 0)
 	case "press_key":
-		if len(v.Keys) == 0 || len(v.Keys) > 5 {
+		if len(v.Keys) == 0 || len(v.Keys) > 8 {
 			return false
 		}
 		for _, key := range v.Keys {
@@ -153,7 +150,10 @@ func (v operation) valid(size screenshotSize) bool {
 		}
 		return true
 	case "highlight":
-		return v.Box != nil || v.X != nil
+		if b := v.Box; len(b) == 4 && !(b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0) {
+			return b[0] >= 0 && b[1] >= 0 && b[2] <= size.width && b[3] <= size.height && b[0] < b[2] && b[1] < b[3]
+		}
+		return v.X != nil && size.validPair(v.X, v.Y)
 	case "ask_user":
 		return utf8.RuneCountInString(v.Text) <= 200
 	case "done":
@@ -214,7 +214,7 @@ func (v operation) desktopAction(screen int64, size screenshotSize) (contract.De
 			a.ToX, a.ToY = normalized(*v.ToX, size.width), normalized(*v.ToY, size.height)
 			hud.ToX, hud.ToY = a.ToX, a.ToY
 		case "highlight":
-			if b := v.Box; b != nil {
+			if b := v.Box; len(b) == 4 && b[0] < b[2] && b[1] < b[3] {
 				hud.Box = []int{normalized(b[0], size.width), normalized(b[1], size.height),
 					normalized(b[2], size.width), normalized(b[3], size.height)}
 			}

@@ -46,6 +46,19 @@ jobs:
       - name: Harness completeness matrix
         run: go test -v ./internal/server -run TestAllHarnessesEndToEndMatrix
 
+      - name: Live GUI Agent red-line & telemetry gates
+        run: go test -v ./internal/live/...
+
+      - name: Local ASR protocol & contract tests
+        run: |
+          python3 -m pip install --quiet numpy
+          python3 -m unittest discover -s services/asr -v
+
+      - name: Yumi Live Bench build & fixture check
+        run: |
+          python3 -m py_compile scripts/live-bench/bench_site.py
+          go build -o /tmp/live-bench ./scripts/live-bench
+
       - name: Go test
         run: go test ./...
 

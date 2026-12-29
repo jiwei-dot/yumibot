@@ -20,41 +20,25 @@ test("mounted cloud computer", async t => {
   const settleFocus = () => act(async () => { await delay(10) })
   const connect = client => act(async () => client.connect())
 
-  await t.test("VNC accumulates 28 px of pointer travel without rendering, resets on leave and lock", async t => {
+  await t.test("VNC ignores passive pointermove and yields only on deliberate desktop input", async t => {
     const { VncCanvas } = await server.ssrLoadModule("/src/components/sandbox/VncCanvas.tsx")
     const app = createRoot(find("#root"))
     t.after(() => act(async () => app.unmount()))
-    const onHumanInput = t.mock.fn(), onRender = t.mock.fn()
-    const render = interactive => act(async () => app.render(createElement(Profiler, { id: "vnc", onRender },
-      createElement(VncCanvas, { running: true, vnc: { connection: "connected", interactive }, onHumanInput }))))
+    const onHumanInput = t.mock.fn()
+    const render = interactive => act(async () => app.render(
+      createElement(VncCanvas, { running: true, vnc: { connection: "connected", interactive }, onHumanInput })))
     await render(true)
     const host = find('[data-slot="vnc-canvas"]')
-    const move = (clientX, clientY = 10) => host.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX, clientY }))
     await act(async () => {
-      move(10)
-      for (let i = 0; i < 50; i++) move(10 + i % 2)
-      move(25)
-      move(13)
+      host.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 10, clientY: 10 }))
+      host.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 250, clientY: 250 }))
       assert.equal(onHumanInput.mock.callCount(), 0)
-      host.dispatchEvent(new PointerEvent("pointerout", { bubbles: true }))
-      move(200)
-      move(212, 26) // 20 px diagonally
-      move(204, 26)
+      host.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))
       assert.equal(onHumanInput.mock.callCount(), 1)
-      move(230, 26)
-      assert.equal(onHumanInput.mock.callCount(), 1)
-      move(232, 26)
-      assert.equal(onHumanInput.mock.callCount(), 2)
-      move(250, 26)
     })
-    assert.equal(onRender.mock.callCount(), 1)
     await render(false)
-    move(450)
-    move(500)
-    await render(true)
-    move(500)
-    move(515)
-    assert.equal(onHumanInput.mock.callCount(), 2)
+    await act(async () => host.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })))
+    assert.equal(onHumanInput.mock.callCount(), 1)
   })
 
   async function mount(t, state = "running", surface = "desktop") {

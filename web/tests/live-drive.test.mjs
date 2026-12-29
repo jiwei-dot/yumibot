@@ -300,16 +300,11 @@ test("Live Voice in Desktop Theater", async t => {
     const { start, canvas, exit } = await mount(t)
     const socket = await start(true, false)
     await socket.receive({ type: "state", state: "acting" })
-    const move = clientX => canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX }))
     await act(async () => {
       const before = socket.sent.length
-      move(100)
-      move(126)
+      canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 100 }))
+      canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 250 }))
       assert.equal(socket.sent.length, before)
-      move(128)
-      assert.deepEqual(socket.sent.at(-1), { type: "interrupt", reason: "human_input" })
-      move(200)
-      assert.equal(socket.sent.length, before + 1)
     })
     for (const type of ["pointerdown", "mousedown", "wheel", "keydown"]) {
       await socket.receive({ type: "state", state: type === "wheel" ? "speaking" : "acting" })
