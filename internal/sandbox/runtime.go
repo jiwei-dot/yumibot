@@ -9,6 +9,8 @@ import (
 	"math/bits"
 	"net"
 	"time"
+
+	"github.com/jiwei-dot/yumibot/internal/contract"
 )
 
 // Runtime adapts the Docker manager to the browser server. Files are available
@@ -20,6 +22,10 @@ func (r Runtime) WorkspaceDir(user string) (string, error) {
 		return "", err
 	}
 	return r.Manager.WorkspaceDir(user), nil
+}
+
+func (r Runtime) AcquireDesktop(ctx context.Context, user string) (contract.DesktopClient, func(), error) {
+	return r.Manager.AcquireDesktop(ctx, user)
 }
 
 func (r Runtime) AcquireVNC(ctx context.Context, user string) (net.Conn, func(), error) {

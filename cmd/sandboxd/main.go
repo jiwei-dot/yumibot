@@ -18,6 +18,7 @@ import (
 
 	"github.com/jiwei-dot/yumibot/internal/control"
 	"github.com/jiwei-dot/yumibot/internal/engine"
+	"github.com/jiwei-dot/yumibot/internal/live"
 	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 	"github.com/jiwei-dot/yumibot/internal/sandbox"
 	"github.com/jiwei-dot/yumibot/internal/server"
@@ -56,10 +57,14 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, proxyPort, err := net.SplitHostPort(env("GATEWAY_PROXY_ADDR", "127.0.0.1:9090"))
+	proxyHost, proxyPort, err := net.SplitHostPort(env("GATEWAY_PROXY_ADDR", "127.0.0.1:9090"))
 	if err != nil {
 		return err
 	}
+	if proxyHost == "" || net.ParseIP(proxyHost).IsUnspecified() {
+		proxyHost = "127.0.0.1"
+	}
+	localProxy := env("GATEWAY_PROXY_LOCAL_URL", "http://"+net.JoinHostPort(proxyHost, proxyPort))
 	// For Docker, bind C3 and C4 on a private interface reachable from the
 	// sandbox networks. Never advertise the loopback-only C1 endpoint to CLIs.
 	const host = "host.docker.internal"
@@ -97,6 +102,9 @@ func run(ctx context.Context) error {
 	}
 	srv := server.New(server.Config{
 		Store: db, Sandbox: sandbox.Runtime{Manager: manager}, Static: static,
+		Live: live.Config{
+			ASRURL: env("LIVE_ASR_ADDR", "http://127.0.0.1:8095"), ProxyURL: localProxy,
+		},
 		SecureCookies:   os.Getenv("SECURE_COOKIES") == "true",
 		GatewayEndpoint: endpoint, GatewaySecret: secret,
 		Control: control.Config{
