@@ -43,3 +43,23 @@ func ParseCommand(text string) (action contract.DesktopAction, label, hudKind st
 	}
 	return contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{key}}, label, "cursor", true
 }
+
+// ParseConfirmation matches standalone spoken or typed yes/no responses for a
+// pending confirmation. It must run before ParseCommand so "取消" resolves the
+// confirmation instead of sending Escape to the desktop.
+func ParseConfirmation(text string) (approved bool, matched bool) {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			return ' '
+		}
+		return unicode.ToLower(r)
+	}, text)
+	switch strings.Join(strings.Fields(cleaned), "") {
+	case "确认", "确定", "好", "好的", "可以", "继续", "行", "是", "是的", "确认发送", "确认删除", "确认支付", "确认执行", "yes", "ok", "okay", "confirm", "proceed", "approve":
+		return true, true
+	case "取消", "不要", "算了", "不用", "不行", "不", "不是", "停止", "cancel", "no", "stop", "abort", "reject":
+		return false, true
+	default:
+		return false, false
+	}
+}

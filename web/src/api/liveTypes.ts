@@ -1,5 +1,9 @@
 export type LiveState = "idle" | "listening" | "thinking" | "acting" | "speaking" | "waiting" | "paused"
 
+export type LiveListenState = "off" | "listening" | "speech" | "decoding" | "unavailable"
+
+export type LiveAskKind = "confirm" | "clarify"
+
 export type LiveInterruptReason =
   | "barge_in"
   | "esc"
@@ -21,8 +25,9 @@ export type LiveHudKind =
   | "clear"
 
 export type LiveClientEvent =
-  | { type: "audio_start"; utterance_id?: string; sample_rate?: number }
+  | { type: "audio_start"; utterance_id?: string; mode?: "continuous" | "single"; sample_rate?: number }
   | { type: "audio_commit"; utterance_id?: string }
+  | { type: "audio_stop" }
   | { type: "utterance"; text: string }
   | { type: "interrupt"; reason: LiveInterruptReason }
   | { type: "set_mode"; hands_free?: boolean; voice_out?: boolean }
@@ -46,6 +51,7 @@ export interface LiveAnnotation {
 export interface LiveServerEvent {
   type: "state" | "transcript" | "hud" | "canvas" | "reply" | "notice" | "ask" | "say" | "error"
   state?: LiveState
+  listen_state?: LiveListenState
   control_epoch?: number
   asr_available?: boolean
   vision_engine?: string
@@ -58,6 +64,7 @@ export interface LiveServerEvent {
   done?: boolean
   goal?: string
   action_id?: string
+  ask_kind?: LiveAskKind
   revision?: number
   mode?: "replace" | "clear"
   items?: LiveAnnotation[]

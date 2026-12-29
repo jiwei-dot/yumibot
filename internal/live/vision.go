@@ -24,6 +24,7 @@ import (
 
 var (
 	errWaiting      = errors.New("waiting for user")
+	errIgnored      = errors.New("ignored ambient utterance")
 	errRateLimit    = errors.New("vision rate limited")
 	errVision       = errors.New("vision unavailable")
 	errTierRejected = errors.New("priority request rejected")
@@ -673,7 +674,9 @@ func (t *visionTurn) sample(ctx context.Context, before contract.DesktopFrame, o
 }
 
 type question struct {
-	id, text string
+	id, kind, text string
+	epoch          int64
+	expiresAt      time.Time
 }
 
 func (t *visionTurn) ask(v step) {

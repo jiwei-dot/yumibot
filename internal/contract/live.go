@@ -79,8 +79,9 @@ const (
 // LiveClientEvent is a JSON control message sent from the browser over /api/sandbox/live.
 // Binary WebSocket frames on the same socket carry raw 16 kHz mono PCM16 audio chunks.
 type LiveClientEvent struct {
-	Type        string `json:"type"` // audio_start | audio_commit | utterance | interrupt | set_mode | confirm
+	Type        string `json:"type"` // audio_start | audio_commit | audio_stop | utterance | interrupt | set_mode | confirm
 	UtteranceID string `json:"utterance_id,omitempty"`
+	Mode        string `json:"mode,omitempty"` // continuous | single
 	SampleRate  int    `json:"sample_rate,omitempty"`
 	Text        string `json:"text,omitempty"`
 	Reason      string `json:"reason,omitempty"` // barge_in | esc | take_control | human_input | stop | disconnect | snip | reset
@@ -107,6 +108,7 @@ type LiveAnnotation struct {
 type LiveServerEvent struct {
 	Type         string           `json:"type"` // state | transcript | hud | canvas | reply | notice | ask | say | error
 	State        LiveState        `json:"state,omitempty"`
+	ListenState  string           `json:"listen_state,omitempty"` // off | listening | speech | decoding | unavailable
 	ControlEpoch int64            `json:"control_epoch,omitempty"`
 	ASRAvailable *bool            `json:"asr_available,omitempty"`
 	VisionEngine string           `json:"vision_engine,omitempty"`
@@ -119,6 +121,7 @@ type LiveServerEvent struct {
 	Done         bool             `json:"done,omitempty"`
 	Goal         string           `json:"goal,omitempty"`
 	ActionID     string           `json:"action_id,omitempty"`
+	AskKind      string           `json:"ask_kind,omitempty"` // confirm | clarify
 	Revision     int              `json:"revision,omitempty"`
 	Mode         string           `json:"mode,omitempty"` // replace | clear
 	Items        []LiveAnnotation `json:"items,omitempty"`
