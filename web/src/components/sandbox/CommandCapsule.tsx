@@ -37,6 +37,7 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
     off: "Talk or type", listening: live.pushing ? "按住说话" : live.browserASR ? "浏览器听写中" : "Talk or type",
     speech: "正在聆听…", decoding: "正在识别…", unavailable: "语音识别不可用",
   }[listenState]
+  const placeholder = !live.active ? "正在重连云电脑…" : speaking ? "正在播报…" : status
   const output = live.voiceOut ? "Disable voice output" : "Enable voice output"
   const label = notice?.text?.replace(/^\s*\[?\d+\s*\/\s*\d+\]?\s+/, "")
   const step = label || live.hud?.label || notice?.goal || live.goal || "正在执行…"
@@ -67,10 +68,10 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
           <div className="flex min-w-0 flex-1 items-center gap-2">
             {done && <Check className="size-4 shrink-0 text-brand" />}
             <div className="relative min-w-0 flex-1">
-              <input aria-label="Live command" placeholder={speaking ? "正在播报…" : status} value={draft}
+              <input aria-label="Live command" placeholder={placeholder} value={live.active ? draft : ""}
                 disabled={!live.active} enterKeyHint="send" autoComplete="off"
                 className={cn("h-9 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground",
-                  caption && "placeholder:text-transparent")}
+                  live.active && caption && "placeholder:text-transparent")}
                 onFocus={() => interact("focused")} onBlur={() => interact()}
                 onChange={event => { setDraft(event.target.value); interact("typing") }}
                 onKeyDown={event => {
@@ -80,7 +81,7 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
                   setDraft("")
                   event.currentTarget.blur()
                 }} />
-              {!draft && caption && <span role="status" className={cn(
+              {!draft && caption && <span role="status" className={!live.active ? "sr-only" : cn(
                 "pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 truncate text-sm",
                 live.error && "text-destructive", done && "text-muted-foreground",
               )}>{caption}</span>}

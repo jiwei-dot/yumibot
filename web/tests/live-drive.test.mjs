@@ -917,12 +917,33 @@ test("Live Voice in Desktop Theater", async t => {
     })
     await act(async () => old.onclose())
     assert.match(bar().textContent, /disconnected/)
+    assert.equal(byName("Live command").placeholder, "正在重连云电脑…")
+    assert.ok(!byName("Live command").classList.contains("placeholder:text-transparent"))
     await act(async () => retry())
     const socket = await start(true, false)
     assert.equal(sockets.length, 2)
     assert.equal(requests.length, 0)
     assert.equal(bar().textContent, "")
+    assert.equal(byName("Live command").placeholder, "Talk or type")
     assert.equal(socket.sent[0].voice_out, false)
+  })
+
+  await t.test("the command capsule shows VNC reconnection and restores the draft when Live resumes", async t => {
+    const { start, connection } = await mount(t)
+    await start(true, false)
+    const command = byName("Live command")
+    await input(command, "打开文件")
+    for (const state of ["disconnected", "connecting"]) {
+      await connection(state)
+      assert.ok(command.disabled)
+      assert.equal(command.value, "")
+      assert.equal(command.placeholder, "正在重连云电脑…")
+    }
+    await connection("connected")
+    await start(true, false)
+    assert.equal(command.disabled, false)
+    assert.equal(command.placeholder, "Talk or type")
+    assert.equal(command.value, "打开文件")
   })
 
   await t.test("a successful activation persists across reconnects until explicit mute", async t => {

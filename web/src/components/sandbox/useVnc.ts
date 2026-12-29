@@ -3,7 +3,7 @@ import type RFB from "@novnc/novnc"
 import { socketURL } from "@/api/events"
 
 type Connection = "connecting" | "connected" | "disconnected"
-const backoff = [1000, 2000, 4000]
+const backoff = [1000, 2000, 4000, 8000, 10000]
 
 function release(rfb: RFB) {
   rfb.resizeSession = false
@@ -55,8 +55,8 @@ export function useVnc(active: boolean, enabled: boolean, control: (enabled: boo
       if (client.current) release(client.current)
       client.current = null
       setConnection("disconnected")
-      const delay = backoff[retries.current++]
-      if (delay) timer = window.setTimeout(() => setAttempt(n => n + 1), delay)
+      const delay = backoff[Math.min(retries.current++, backoff.length - 1)]
+      timer = window.setTimeout(() => setAttempt(n => n + 1), delay)
     }
     function rejectChallenge() { client.current?.disconnect() }
     function visible() {
@@ -65,6 +65,7 @@ export function useVnc(active: boolean, enabled: boolean, control: (enabled: boo
       else client.current.scaleViewport = true
     }
     document.addEventListener("visibilitychange", visible)
+    window.addEventListener("online", reconnect)
     import("@novnc/novnc").then(({ default: RFB }) => {
       if (disposed) return
       const rfb = new RFB(screen, socketURL("/api/sandbox/vnc"))
@@ -81,6 +82,7 @@ export function useVnc(active: boolean, enabled: boolean, control: (enabled: boo
     return () => {
       disposed = true
       document.removeEventListener("visibilitychange", visible)
+      window.removeEventListener("online", reconnect)
       window.clearTimeout(timer)
       const rfb = instance
       if (!rfb) return

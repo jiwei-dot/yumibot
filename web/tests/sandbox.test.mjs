@@ -159,9 +159,7 @@ test("mounted cloud computer", async t => {
     assert.equal(RFB.clients[1].disconnects, 1)
   })
 
-  await t.test("unexpected disconnect backs off three times and Exit cancels the next retry", async t => {
-    const { client } = await mount(t)
-    await connect(client)
+  function captureRetries(t) {
     const timers = new Map()
     const schedule = window.setTimeout.bind(window)
     const clear = window.clearTimeout.bind(window)
@@ -173,7 +171,14 @@ test("mounted cloud computer", async t => {
     t.mock.method(window, "clearTimeout", id => {
       if (!timers.delete(id)) clear(id)
     })
-    for (const delay of [1000, 2000, 4000]) {
+    return timers
+  }
+
+  await t.test("VNC retries through a long outage, caps at 10s and resets after recovery", async t => {
+    const { client } = await mount(t)
+    await connect(client)
+    const timers = captureRetries(t)
+    for (const delay of [1000, 2000, 4000, 8000, 10000, 10000, 10000]) {
       const previous = RFB.clients.at(-1)
       await act(async () => previous.disconnect())
       assert.deepEqual([...timers.keys()], [delay])
@@ -181,14 +186,28 @@ test("mounted cloud computer", async t => {
       assert.notEqual(RFB.clients.at(-1), previous)
       assert.equal(RFB.clients.at(-1).screen, client.screen)
     }
-    await act(async () => RFB.clients.at(-1).disconnect())
+    const recovered = RFB.clients.at(-1)
+    await connect(recovered)
+    assert.equal(recovered.viewOnly, false)
+    assert.equal(byName("Live command").disabled, false)
     assert.equal(timers.size, 0)
-    assert.equal(RFB.clients.length, 4)
-    await press(byName("Reconnect"))
-    await act(async () => RFB.clients.at(-1).disconnect())
-    assert.equal(timers.size, 1)
+    await act(async () => recovered.disconnect())
+    assert.deepEqual([...timers.keys()], [1000])
     await press(byName("Exit desktop"))
     assert.equal(timers.size, 0)
+  })
+
+  await t.test("going online immediately replaces a pending VNC retry", async t => {
+    const { client } = await mount(t)
+    await connect(client)
+    const timers = captureRetries(t)
+    await act(async () => client.disconnect())
+    assert.deepEqual([...timers.keys()], [1000])
+    await act(async () => window.dispatchEvent(new Event("online")))
+    assert.equal(RFB.clients.length, 2)
+    assert.equal(timers.size, 0)
+    await connect(RFB.clients[1])
+    assert.equal(RFB.clients[1].viewOnly, false)
   })
 
   await t.test("files alone open no VNC, deep paths and refresh keep the selected folder", async t => {
