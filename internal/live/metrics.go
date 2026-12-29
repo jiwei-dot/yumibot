@@ -23,7 +23,9 @@ type TurnMetrics struct {
 	VisionCalls      int                 `json:"vision_calls"`
 	AppliedActions   int                 `json:"applied_actions"`
 	UnchangedBatches int                 `json:"unchanged_batches"`
-	RoutineSayCount  int                 `json:"routine_say_count"` // includes muted model speech, excludes questions
+	RoutineSayCount  int                 `json:"routine_say_count"` // emitted speech outside questions
+	ReplyCount       int                 `json:"reply_count"`
+	AnnotationCount  int                 `json:"annotation_count"` // individual items
 	AskCount         int                 `json:"ask_count"`
 	DoneReason       string              `json:"done_reason"`
 	CaptureMS        int64               `json:"capture_ms"`

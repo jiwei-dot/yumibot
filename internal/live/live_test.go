@@ -32,6 +32,7 @@ type desktopStub struct {
 	actions   chan contract.DesktopAction
 	stale     string
 	imageJPEG []byte
+	frame     func(int64) contract.DesktopFrame
 	hash      func(int64) string
 	apply     func(context.Context, contract.DesktopAction) (contract.DesktopActionResult, error)
 }
@@ -41,6 +42,9 @@ func (d *desktopStub) CaptureDesktop(_ context.Context, width int) (contract.Des
 		return contract.DesktopFrame{}, fmt.Errorf("width %d", width)
 	}
 	n := d.captures.Add(1)
+	if d.frame != nil {
+		return d.frame(n), nil
+	}
 	var hash string
 	if d.hash != nil {
 		hash = d.hash(n)
@@ -551,7 +555,7 @@ func TestStepExhaustion(t *testing.T) {
 	if calls.Load() != 20 || len(f.actions) != 20 || len(f.issued) != 1 || len(f.revoked) != 1 {
 		t.Fatal("step or lease bound")
 	}
-	if m := lastTurn(t); m.DoneReason != "max_steps" || m.AppliedActions != maxSteps || m.RoutineSayCount != maxSteps {
+	if m := lastTurn(t); m.DoneReason != "max_steps" || m.AppliedActions != maxSteps || m.RoutineSayCount != 0 {
 		t.Fatal(m)
 	}
 }
@@ -1088,7 +1092,8 @@ func TestASREmptyFinalAndReconnect(t *testing.T) {
 	}
 }
 
-func TestPythonASRProtocol(t *testing.T) {
+func startPythonASR(t *testing.T) string {
+	t.Helper()
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 unavailable")
@@ -1137,7 +1142,11 @@ asyncio.run(main())
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := newFixture(t, Config{ASRURL: strings.TrimSpace(line)}, "")
+	return strings.TrimSpace(line)
+}
+
+func TestPythonASRProtocol(t *testing.T) {
+	f := newFixture(t, Config{ASRURL: startPythonASR(t)}, "")
 	c := f.dial(t)
 	if ev := readUntil(t, c, "idle"); ev.ASRAvailable == nil || !*ev.ASRAvailable {
 		t.Fatal(ev)
@@ -1265,12 +1274,12 @@ func TestVerifiedFinal(t *testing.T) {
 				prompt, _ := modelInput(t, r)
 				switch calls.Add(1) {
 				case 1:
-					tool(w, `{"actions":[{"action":"click","x":111,"y":222},{"action":"press_key","keys":["Return"]}],"label":"搜索","done":true}`)
+					tool(w, `{"actions":[{"action":"move","x":111,"y":222},{"action":"click","x":111,"y":222}],"label":"搜索","done":true}`)
 				case 2:
 					if tc.name == "unchanged" && strings.Count(prompt, `"screenChanged":false`) != 2 {
 						t.Error("missing unchanged observation", prompt)
 					}
-					if tc.name == "partial" && (!strings.Contains(prompt, `"screenChanged":true`) || strings.Contains(prompt, "press_key")) {
+					if tc.name == "partial" && (!strings.Contains(prompt, `"screenChanged":true`) || strings.Contains(prompt, "click")) {
 						t.Error("stale batch recorded as applied", prompt)
 					}
 					tool(w, `{"action":"click","x":333,"y":444,"label":"重试","done":true}`)
@@ -1288,7 +1297,7 @@ func TestVerifiedFinal(t *testing.T) {
 			}
 			if tc.name == "partial" {
 				f.apply = func(_ context.Context, a contract.DesktopAction) (contract.DesktopActionResult, error) {
-					if a.Kind == contract.DesktopPressKey {
+					if a.Kind == contract.DesktopClick && a.X == 111 {
 						return contract.DesktopActionResult{Stale: true, Reason: "screen_epoch"}, nil
 					}
 					return contract.DesktopActionResult{Applied: true}, nil
@@ -1383,7 +1392,7 @@ func TestTurnMetricsPrivacyAndLog(t *testing.T) {
 	readUntil(t, c, "idle")
 	vision := lastTurn(t)
 	if vision.TraceID == "" || vision.TraceID == local.TraceID || vision.Kind != "vision" || vision.Engine != contract.EngineCodex || vision.Model != "gpt-6.1-terra" ||
-		vision.RoutineSayCount != 1 || vision.AskCount != 0 || vision.AppliedActions != 2 || vision.ActMS < 10 || vision.SettleMS < 60 ||
+		vision.RoutineSayCount != 0 || vision.AskCount != 0 || vision.AppliedActions != 2 || vision.ActMS < 10 || vision.SettleMS < 60 ||
 		vision.TTFA_MS < 5 || vision.GoalMS <= vision.TTFA_MS || vision.FinishedMS < vision.GoalMS+vision.SettleMS {
 		t.Fatal(vision)
 	}
@@ -1435,5 +1444,100 @@ func TestCodexZeroValuePlaceholdersAccepted(t *testing.T) {
 	act, hud := s.Actions[0].desktopAction(1, size)
 	if act.Kind != contract.DesktopClick || act.X != 525 || act.Y != 425 || !hud.HasCoords || len(hud.Box) != 0 {
 		t.Fatalf("unexpected click mapping: act=%+v hud=%+v", act, hud)
+	}
+}
+
+func TestPresentationReplaceAndClear(t *testing.T) {
+	var calls atomic.Int64
+	addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) != 1 {
+			t.Error("unexpected replan after presentation")
+			tool(w, `{"action":"done"}`)
+			return
+		}
+		tool(w, `{"actions":[
+			{"action":"annotate","items":[{"kind":"box","box":[1,1,50,80]}]},
+			{"action":"annotate","items":[{"kind":"line","from":[0,0],"to":[8,8]}]},
+			{"action":"reply","text":"explanation"},
+			{"action":"clear_annotations"}],"done":true}`)
+	})
+	f := newFixture(t, Config{ProxyURL: addr}, "")
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	send(t, c, "utterance", "演示标注并清空")
+	var revision, done int
+	var modes []string
+	var replyID string
+	for {
+		var ev contract.LiveServerEvent
+		if err := c.ReadJSON(&ev); err != nil {
+			t.Fatal(err)
+		}
+		switch ev.Type {
+		case "error":
+			t.Fatal(ev)
+		case "canvas":
+			if ev.Revision <= revision || ev.Mode == "clear" && len(ev.Items) != 0 {
+				t.Fatal(ev)
+			}
+			modes = append(modes, ev.Mode)
+			revision = ev.Revision
+		case "reply":
+			if ev.Mode == "clear" {
+				if replyID == "" || ev.ReplyID != replyID || ev.Text != "" {
+					t.Fatal(ev)
+				}
+			} else {
+				replyID = ev.ReplyID
+			}
+			modes = append(modes, ev.Mode)
+		case "notice":
+			if ev.Done {
+				done++
+			}
+		}
+		if ev.State == contract.LiveIdle {
+			break
+		}
+	}
+	if done != 1 || !slices.Equal(modes, []string{"replace", "replace", "replace", "clear", "clear"}) ||
+		f.captures.Load() != 1 || len(f.actions) != 0 {
+		t.Fatal(done, modes, f.captures.Load(), len(f.actions))
+	}
+}
+
+func TestPresentationDoesNotVerifyActuation(t *testing.T) {
+	for _, tc := range []struct {
+		name, action string
+		changed      bool
+	}{
+		{"unchanged click", `{"action":"click","x":10,"y":10}`, false},
+		{"loading page", `{"action":"press_key","keys":["ctrl+F5"]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					tool(w, `{"actions":[`+tc.action+`,{"action":"reply","text":"details"}],"done":true}`)
+					return
+				}
+				tool(w, `{"action":"done","say":"routine completion"}`)
+			})
+			f := newFixture(t, Config{ProxyURL: addr}, "")
+			if !tc.changed {
+				f.hash = func(int64) string { return "unchanged" }
+			}
+			c := f.dial(t)
+			readUntil(t, c, "idle")
+			yes := true
+			writeEvent(t, c, contract.LiveClientEvent{Type: "set_mode", VoiceOut: &yes})
+			send(t, c, "utterance", "操作并说明")
+			readUntil(t, c, "reply")
+			readUntil(t, c, "idle")
+			m := lastTurn(t)
+			if calls.Load() != 2 || m.DoneReason == "verified_final" || m.RoutineSayCount != 0 || m.AppliedActions != 1 {
+				t.Fatal(m)
+			}
+		})
 	}
 }

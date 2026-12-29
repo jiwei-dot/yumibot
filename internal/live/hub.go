@@ -49,10 +49,13 @@ type session struct {
 
 	audioStart time.Time // input loop only, carried through the final transcript
 
-	mu      sync.Mutex
-	memory  workingMemory
-	pending question
-	calls   []time.Time
+	mu             sync.Mutex
+	memory         workingMemory
+	pending        question
+	calls          []time.Time
+	canvasRevision int
+	hasCanvas      bool
+	replyID        string
 }
 
 type input struct {
@@ -325,7 +328,11 @@ func (s *session) begin(parent context.Context, stop context.CancelFunc, ev cont
 	paused := text == "" || local && action.Kind == ""
 	s.mu.Lock()
 	s.pending = question{}
-	if ev.Type == "reset" || ev.Type == "interrupt" && ev.Reason == "reset" {
+	reset := ev.Type == "reset" || ev.Type == "interrupt" && ev.Reason == "reset"
+	if reset || text != "" && ev.Type != "confirm" && !paused {
+		s.clearPresentation(epoch, false)
+	}
+	if reset {
 		s.memory = workingMemory{}
 	}
 	// Approval is scoped to this continuation and is never replayed
@@ -368,7 +375,7 @@ func (s *session) begin(parent context.Context, stop context.CancelFunc, ev cont
 		var err error
 		if local {
 			_, err = s.perform(ctx, epoch, action, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label}, metrics)
-			if err == nil {
+			if err == nil && ctx.Err() == nil && s.epoch.Load() == epoch {
 				s.notice(epoch, label, 1, 1, true)
 			}
 		} else {
