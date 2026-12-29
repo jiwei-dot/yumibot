@@ -34,6 +34,8 @@ type capturedFrame struct {
 	sourceWidth, sourceHeight int
 }
 
+const geometryTTL = 2 * time.Second
+
 type desktop struct {
 	ops desktopOps
 
@@ -44,6 +46,7 @@ type desktop struct {
 	worker        captureWorker
 	frameHash     string
 	width, height int
+	geometryAt    time.Time
 	screenEpoch   int64
 
 	// Reset must be able to interrupt an action while it holds the gate.
@@ -75,6 +78,7 @@ func (d *desktop) observe(width, height int, hash string) {
 		d.screenEpoch++
 	}
 	d.width, d.height = width, height
+	d.geometryAt = time.Now()
 	if hash != "" {
 		d.frameHash = hash
 	}
@@ -170,21 +174,24 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (contra
 		d.controlMu.Unlock()
 	}()
 
-	// Reject known stale input without even querying X11. Refresh before
-	// using otherwise valid coordinates in case VNC resized the screen.
+	// Reject known stale input without even querying X11.
 	mismatch := func() bool {
 		return a.ScreenEpoch > 0 && d.screenEpoch > 0 && a.ScreenEpoch != d.screenEpoch
 	}
 	if mismatch() {
 		return stale("stale screen_epoch"), nil
 	}
-	width, height, err := d.ops.geometry(ctx)
-	if err != nil {
-		return contract.DesktopActionResult{}, err
-	}
-	d.observe(width, height, "")
-	if mismatch() {
-		return stale("stale screen_epoch"), nil
+	// Frames already report the root window size. Between frames, poll
+	// for VNC resizes without extending the TTL on each action.
+	if time.Since(d.geometryAt) >= geometryTTL {
+		width, height, err := d.ops.geometry(ctx)
+		if err != nil {
+			return contract.DesktopActionResult{}, err
+		}
+		d.observe(width, height, "")
+		if mismatch() {
+			return stale("stale screen_epoch"), nil
+		}
 	}
 	if err := d.execute(ctx, a); err != nil {
 		return contract.DesktopActionResult{}, err

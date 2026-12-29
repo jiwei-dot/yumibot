@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
@@ -165,22 +166,21 @@ func TestDesktopEpochs(t *testing.T) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	}
-	f.width = 1200 // VNC resized after capture
+	f.width = 1200 // The next frame sees a VNC resize within the TTL.
+	var frame contract.DesktopFrame
+	desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
 	check(contract.DesktopActionResult{Stale: true, Reason: "stale screen_epoch", ScreenEpoch: 2})
-	queries := f.queries
 	a.ScreenEpoch, a.ControlEpoch = 2, 3
 	check(contract.DesktopActionResult{Stale: true, Reason: "stale control_epoch", ScreenEpoch: 2})
-	if queries != f.queries || len(f.commands) != 0 {
+	if f.queries != 0 || len(f.commands) != 0 {
 		t.Fatal("stale input reached X11")
 	}
 	a.ControlEpoch = 4
 	check(contract.DesktopActionResult{Applied: true, Width: 1200, Height: 900, ScreenEpoch: 3})
-	queries = f.queries
 	check(contract.DesktopActionResult{Stale: true, Reason: "stale screen_epoch", ScreenEpoch: 3})
-	if queries != f.queries || len(f.commands) != 1 || !slices.Equal(f.commands[0], strings.Fields("mousemove 600 450 click 1")) {
-		t.Fatal(f.commands)
+	if f.queries != 0 || len(f.commands) != 1 || !slices.Equal(f.commands[0], strings.Fields("mousemove 600 450 click 1")) {
+		t.Fatal(f.queries, f.commands)
 	}
-	var frame contract.DesktopFrame
 	desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
 	if frame.ScreenEpoch != 3 {
 		t.Fatal(frame)
@@ -190,6 +190,50 @@ func TestDesktopEpochs(t *testing.T) {
 	if frame.ScreenEpoch != 4 {
 		t.Fatal(frame)
 	}
+}
+
+func TestDesktopGeometryCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeDesktop{width: 1600, height: 900}
+		h := newHandlerWithDesktop("", "test-secret", f)
+		act := func(a contract.DesktopAction, queries int, want contract.DesktopActionResult) {
+			t.Helper()
+			var got contract.DesktopActionResult
+			desktopRequest(t, h, "/desktop/act", a, 200, &got)
+			if got != want || f.queries != queries {
+				t.Fatalf("got %+v and %d geometry queries, want %+v and %d", got, f.queries, want, queries)
+			}
+		}
+
+		// A cold start needs one query for the whole batch.
+		click := contract.DesktopAction{Kind: contract.DesktopClick, X: 500, Y: 500}
+		act(click, 1, contract.DesktopActionResult{Applied: true, ScreenEpoch: 2, Width: 1600, Height: 900})
+		time.Sleep(geometryTTL / 2)
+		act(contract.DesktopAction{Kind: contract.DesktopTypeText, Text: "hello", ScreenEpoch: 2}, 1,
+			contract.DesktopActionResult{Applied: true, ScreenEpoch: 3, Width: 1600, Height: 900})
+		act(contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{"Return"}, ScreenEpoch: 3}, 1,
+			contract.DesktopActionResult{Applied: true, ScreenEpoch: 4, Width: 1600, Height: 900})
+
+		// An unchanged frame renews the TTL using source dimensions.
+		var frame contract.DesktopFrame
+		desktopRequest(t, h, "/desktop/frame?max_width=320", nil, 200, &frame)
+		time.Sleep(geometryTTL / 2)
+		click.ScreenEpoch = 4
+		act(click, 1, contract.DesktopActionResult{Applied: true, ScreenEpoch: 5, Width: 1600, Height: 900})
+
+		// Hits do not renew the TTL. Known stale input still skips X11
+		// after expiry, and the next valid epoch must detect the resize.
+		time.Sleep(geometryTTL / 2)
+		f.width = 1200
+		act(click, 1, contract.DesktopActionResult{Stale: true, Reason: "stale screen_epoch", ScreenEpoch: 5})
+		click.ScreenEpoch = 5
+		act(click, 2, contract.DesktopActionResult{Stale: true, Reason: "stale screen_epoch", ScreenEpoch: 6})
+		if len(f.commands) != 4 {
+			t.Fatal("stale input reached X11", f.commands)
+		}
+		click.ScreenEpoch = 6
+		act(click, 2, contract.DesktopActionResult{Applied: true, ScreenEpoch: 7, Width: 1200, Height: 900})
+	})
 }
 
 func TestDesktopRejectInvalidInput(t *testing.T) {
