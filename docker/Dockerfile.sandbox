@@ -21,7 +21,12 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /tmp/chrome.deb /var/lib/apt/lists/* \
     && usermod -G '' ubuntu \
     && install -d -m 0750 -o ubuntu -g ubuntu /workspace
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+ARG APT_MIRROR=""
+RUN if [ -n "$APT_MIRROR" ]; then \
+        sed -i "s|http://archive.ubuntu.com/ubuntu|$APT_MIRROR|g; s|http://security.ubuntu.com/ubuntu|$APT_MIRROR|g" /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true; \
+        rm -f /etc/apt/sources.list.d/google-chrome.list; \
+    fi \
+    && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         python3-pil scrot xclip xdotool \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=cli /usr/local/ /usr/local/
