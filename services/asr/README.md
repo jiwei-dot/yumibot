@@ -1,6 +1,6 @@
 # YumiBot 本地流式语音识别
 
-服务通过 Python 3.12、NumPy 和 sherpa-onnx 在 CPU 上运行。启动时加载一次模型，每条 WebSocket 连接使用独立的识别流。无需 API Key，音频只在内存中处理，服务不记录音频或转写内容。接口没有鉴权，仅供同一网络命名空间内的网关调用，请勿对外转发。
+服务通过 Python 3.12、NumPy 和 sherpa-onnx 在 CPU 上运行。启动时加载一次 Zipformer，每条 WebSocket 连接使用独立的识别流和可选的 Silero 语音活动检测器（VAD）。无需 API Key，音频只在内存中处理，服务不记录音频或转写内容。接口没有鉴权，仅供同一网络命名空间内的网关调用，请勿对外转发。
 
 ## 本机试跑
 
@@ -21,9 +21,17 @@ python3 -B services/asr/server.py
 - 发送二进制消息，内容为单声道、有符号、小端 PCM16，默认 16000 Hz，无 WAV 文件头。建议每次发送 20–100 ms，每条完整消息最多 1 MiB。
 - 发送 `{"type":"audio_start","utterance_id":"u1","sample_rate":16000}` 开始新语句，清空当前识别流。输入采样率须为 8000–48000 Hz 的整数，省略时为 16000。`start` 与 `audio_start` 等价。
 - 文本变化时返回 `{"type":"transcript","utterance_id":"u1","text":"你好","final":false}`。客户端用最新结果替换当前临时文本。
-- 发送 `{"type":"audio_commit","utterance_id":"u1"}` 提交当前语句，服务补 0.4 秒静音并完成解码。`commit` 与 `audio_commit` 等价。
+- 发送 `{"type":"audio_commit","utterance_id":"u1"}` 提交当前语句，服务补 0.4 秒静音并完成解码。启用 VAD 且全程未检测到语音时，直接返回空结果。`commit` 与 `audio_commit` 等价。
 - 提交当前语句或自动检测到语句结束时，服务返回 `{"type":"transcript","utterance_id":"u1","text":"你好","final":true}`。即使只有静音或没有音频，也会返回 `{"type":"transcript","utterance_id":"u1","text":"","final":true,"empty":true}`。客户端收到任一种最终结果都应结束本次录音。
 - 发送 `{"type":"reset","utterance_id":"u1"}` 可打断当前语句，丢弃缓存并清除 ID，不产生最终结果。打断和提交都保留输入采样率。
+
+### 本地语音检测
+
+将兼容 sherpa-onnx 的 `silero_vad.onnx` 放在 Zipformer 模型目录下并重启服务即可自动启用。**仅 16000 Hz 输入启用检测**，其他采样率直接交给 Zipformer。模型缺失或设置 `ASR_VAD_MODEL=off` 时也直接识别。
+
+Silero 在单个 CPU 线程上按 32 ms 窗口检测，最短语音为 0.18 秒，最短静音为 0.35 秒。检测到语音时，服务一起送入此前最多 256 ms 的音频，保留词首。语音结束后用静音推进自动断句。全程未检测到语音时不会启动识别流，客户端应发送 `commit` 获取最终结果。开始、重置或提交语句都会清除检测状态和缓存。
+
+仅含标点的最终结果按空结果处理。检测到的语音累计不足 0.8 秒时，单独的“嗯、呃、啊、哦、唉、um、uh”也按空结果处理，保留“停”等单字命令。未启用检测时按输入音频时长判断。VAD 只能判断音频是否像人声，电视对白、远处交谈或歌曲中的人声仍可能通过，无法判断说话者身份或指令意图。
 
 ### 语句 ID 与迟到的消息
 
@@ -41,6 +49,9 @@ python3 -B services/asr/server.py
 mkdir -p ~/.local/share/yumibot/asr ~/.config/systemd/user ~/.config/yumibot
 /usr/bin/python3 -m pip install --target "$HOME/.local/share/yumibot/asr-site" numpy sherpa-onnx
 cp "$ASR_MODEL_DIR"/{tokens.txt,encoder*.onnx,decoder*.onnx,joiner*.onnx} ~/.local/share/yumibot/asr/
+if test -f "$ASR_MODEL_DIR/silero_vad.onnx"; then
+    cp "$ASR_MODEL_DIR/silero_vad.onnx" ~/.local/share/yumibot/asr/
+fi
 cp deploy/yumibot-asr.service.example ~/.config/systemd/user/yumibot-asr.service
 systemctl --user daemon-reload
 systemctl --user enable --now yumibot-asr.service
@@ -51,6 +62,8 @@ systemctl --user enable --now yumibot-asr.service
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `ASR_MODEL_DIR` | `~/.local/share/yumibot/asr` | 模型目录，在 systemd 环境文件中填写绝对路径 |
+| `ASR_VAD_MODEL` | `$ASR_MODEL_DIR/silero_vad.onnx` | 可指定其他模型文件路径，填 `off` 或文件不存在时关闭检测 |
+| `ASR_VAD_THRESHOLD` | `0.55` | 语音概率阈值，须大于 0 且小于 1。提高阈值可能漏掉较轻的语音 |
 | `ASR_LISTEN_HOST` / `ASR_LISTEN_PORT` | `127.0.0.1` / `8095` | 只接受回环 IP 地址 |
 | `ASR_NUM_THREADS` / `ASR_MAX_CONCURRENT` | `2` / `8` | ONNX 推理线程数和连接上限。所有连接共享一个工作线程，串行调用识别器 |
 | `ASR_RULE1_MIN_TRAILING_SILENCE` | `2.4` | 允许空文本的尾部静音秒数 |
@@ -61,7 +74,7 @@ systemctl --user enable --now yumibot-asr.service
 
 ## 验证
 
-普通测试通过注入识别器运行，无需模型文件。可选的真实模型测试通过 WebSocket 发送双语 Zipformer 包中的 `test_wavs/1.wav` 和静音，检查语句 ID、主动提交、自动断句、重复提交去重和空结果。
+普通测试通过注入识别器和检测器运行，无需模型文件。可选的真实模型测试通过 WebSocket 发送双语 Zipformer 包中的 `test_wavs/1.wav` 和静音，检查语句 ID、主动提交、自动断句、重复提交去重和空结果。若测试目录含 `silero_vad.onnx`，还会验证 1.5 秒高斯噪声（标准差 0.04）只返回一次空结果，并检查叠加噪声（标准差 0.015）后仍能识别录音中的“ALWAYS”和“意思”。
 
 ```bash
 python3 -B -m unittest discover -s services/asr -p 'test_*.py' -v
