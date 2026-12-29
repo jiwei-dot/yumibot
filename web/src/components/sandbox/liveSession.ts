@@ -173,7 +173,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
       const id = event.utterance_id
       if (asr === false || browser.speaking || (view.muted && !view.pushing && !single && id)) return
       if (id && (id === lastFinal || (single && id !== single))) return
-      if (event.empty || event.final) {
+      if (single && (event.empty || event.final)) {
         lastFinal = id ?? ""
         single = ""
       }

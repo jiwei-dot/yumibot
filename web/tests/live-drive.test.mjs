@@ -963,25 +963,37 @@ test("Live Voice in Desktop Theater", async t => {
     phase("ready")
   })
 
-  await t.test("empty terminal transcript resets partial, old utterance cannot replace newer speech", async t => {
+  await t.test("continuous stream keeps accepting transcripts on shared ID; single mode deduplicates finished ID", async t => {
     const { start, feed } = await mount(t)
     const socket = await start()
+    const streamId = "shared-stream"
     await feed(240, 0.14)
-    const utterance_id = "first"
-    await socket.receive({ type: "transcript", text: "开", utterance_id })
+    await socket.receive({ type: "transcript", text: "开", utterance_id: streamId })
     assert.match(bar().textContent, /开/)
-    await feed(500, 0)
-    await socket.receive({ type: "transcript", empty: true, final: true, utterance_id })
+    await socket.receive({ type: "transcript", empty: true, final: true, utterance_id: streamId })
     assert.equal(bar().textContent, "")
-    await feed(240, 0.25)
-    await socket.receive({ type: "transcript", text: "旧", utterance_id })
-    assert.equal(bar().textContent, "")
-    await socket.receive({ type: "transcript", text: "下一步", final: true, utterance_id: "second" })
+    await socket.receive({ type: "transcript", text: "打开百度", utterance_id: streamId })
+    assert.equal(bar().textContent, "打开百度")
+    await socket.receive({ type: "transcript", text: "打开百度", final: true, utterance_id: streamId })
+    await socket.receive({ type: "state", state: "thinking" })
+    assert.match(bar().textContent, /打开百度/)
     await feed(40, 0.001)
     assert.equal(socket.sent.at(-1).byteLength, 1280)
-    await socket.receive({ type: "transcript", text: "继续", utterance_id: "third" })
-    assert.equal(bar().textContent, "继续")
+    await socket.receive({ type: "transcript", text: "继续", utterance_id: streamId })
+    assert.match(bar().textContent, /继续/)
+    await socket.receive({ type: "transcript", text: "搜索天气", final: true, utterance_id: streamId })
+    await socket.receive({ type: "state", state: "thinking" })
+    assert.match(bar().textContent, /搜索天气/)
     assert.deepEqual(socket.sent.filter(e => e.type === "audio_start"), [continuous])
+
+    // Single push-to-talk utterance still deduplicates late frames for a finished ID.
+    await press(byName("Live Voice"))
+    await key(window, " ", { repeat: false })
+    const pttId = socket.sent.findLast(e => e.type === "audio_start" && e.mode === "single").utterance_id
+    await key(window, " ", { type: "keyup" })
+    await socket.receive({ type: "transcript", text: "单次", final: true, utterance_id: pttId })
+    await socket.receive({ type: "transcript", text: "重复旧帧", utterance_id: pttId })
+    assert.doesNotMatch(bar().textContent, /重复旧帧/)
   })
 
   await t.test("Reset waits for Live close before releasing the computer", async t => {
