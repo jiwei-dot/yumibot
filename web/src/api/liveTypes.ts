@@ -28,8 +28,23 @@ export type LiveClientEvent =
   | { type: "set_mode"; hands_free?: boolean; voice_out?: boolean }
   | { type: "confirm"; action_id: string; approved: boolean }
 
+export type LiveAnnotationKind = "box" | "circle" | "arrow" | "line" | "callout"
+
+export type LiveAnnotationColor = "blue" | "orange" | "green" | "red"
+
+export interface LiveAnnotation {
+  id: string
+  kind: LiveAnnotationKind
+  color?: LiveAnnotationColor
+  box?: [number, number, number, number]
+  from?: [number, number]
+  to?: [number, number]
+  anchor?: [number, number] | [number, number, number, number]
+  text?: string
+}
+
 export interface LiveServerEvent {
-  type: "state" | "transcript" | "hud" | "notice" | "ask" | "say" | "error"
+  type: "state" | "transcript" | "hud" | "canvas" | "reply" | "notice" | "ask" | "say" | "error"
   state?: LiveState
   control_epoch?: number
   asr_available?: boolean
@@ -43,6 +58,14 @@ export interface LiveServerEvent {
   done?: boolean
   goal?: string
   action_id?: string
+  revision?: number
+  mode?: "replace" | "clear"
+  items?: LiveAnnotation[]
+  spotlight?: boolean
+  reply_id?: string
+  title?: string
+  status?: "answer" | "summary" | "blocked"
+  anchor?: [number, number] | [number, number, number, number]
   kind?: LiveHudKind
   has_coords?: boolean
   x?: number

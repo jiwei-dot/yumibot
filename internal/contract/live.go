@@ -25,6 +25,8 @@ const (
 	DesktopTypeText    DesktopActionKind = "type_text"
 	DesktopPressKey    DesktopActionKind = "press_key"
 	DesktopReleaseAll  DesktopActionKind = "release_all"
+	DesktopOpenApp     DesktopActionKind = "open_app"
+	DesktopWait        DesktopActionKind = "wait"
 )
 
 // DesktopAction carries normalized [0..1000] coordinates and epoch guards.
@@ -38,6 +40,8 @@ type DesktopAction struct {
 	DeltaY       int               `json:"delta_y,omitempty"`
 	Text         string            `json:"text,omitempty"`
 	Keys         []string          `json:"keys,omitempty"`
+	App          string            `json:"app,omitempty"`
+	WaitMS       int               `json:"wait_ms,omitempty"`
 	ControlEpoch int64             `json:"control_epoch"`
 	ScreenEpoch  int64             `json:"screen_epoch,omitempty"`
 }
@@ -86,30 +90,51 @@ type LiveClientEvent struct {
 	Approved    *bool  `json:"approved,omitempty"`
 }
 
+// LiveAnnotation is one normalized [0..1000] hand-drawn visual overlay item
+// rendered on top of the desktop canvas (Skydive-style box, circle, arrow, line, callout).
+type LiveAnnotation struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`            // box | circle | arrow | line | callout
+	Color  string `json:"color,omitempty"` // blue | orange | green | red
+	Box    []int  `json:"box,omitempty"`   // [x1, y1, x2, y2] in [0..1000]
+	From   []int  `json:"from,omitempty"`  // [x, y] in [0..1000]
+	To     []int  `json:"to,omitempty"`    // [x, y] in [0..1000]
+	Anchor []int  `json:"anchor,omitempty"`
+	Text   string `json:"text,omitempty"`
+}
+
 // LiveServerEvent is a sanitized C5 JSON event pushed to the browser over /api/sandbox/live.
 type LiveServerEvent struct {
-	Type         string    `json:"type"` // state | transcript | hud | notice | ask | say | error
-	State        LiveState `json:"state,omitempty"`
-	ControlEpoch int64     `json:"control_epoch,omitempty"`
-	ASRAvailable *bool     `json:"asr_available,omitempty"`
-	VisionEngine string    `json:"vision_engine,omitempty"`
-	UtteranceID  string    `json:"utterance_id,omitempty"`
-	Text         string    `json:"text,omitempty"`
-	Final        bool      `json:"final,omitempty"`
-	Empty        bool      `json:"empty,omitempty"`
-	Step         int       `json:"step,omitempty"`
-	MaxSteps     int       `json:"max_steps,omitempty"`
-	Done         bool      `json:"done,omitempty"`
-	Goal         string    `json:"goal,omitempty"`
-	ActionID     string    `json:"action_id,omitempty"`
-	Kind         string    `json:"kind,omitempty"` // cursor | click | double_click | right_click | drag | scroll | highlight | clear
-	HasCoords    bool      `json:"has_coords,omitempty"`
-	X            int       `json:"x,omitempty"`
-	Y            int       `json:"y,omitempty"`
-	ToX          int       `json:"to_x,omitempty"`
-	ToY          int       `json:"to_y,omitempty"`
-	Box          []int     `json:"box,omitempty"` // optional [x1, y1, x2, y2] in [0..1000]
-	Label        string    `json:"label,omitempty"`
-	Code         string    `json:"code,omitempty"`
-	Message      string    `json:"message,omitempty"`
+	Type         string           `json:"type"` // state | transcript | hud | canvas | reply | notice | ask | say | error
+	State        LiveState        `json:"state,omitempty"`
+	ControlEpoch int64            `json:"control_epoch,omitempty"`
+	ASRAvailable *bool            `json:"asr_available,omitempty"`
+	VisionEngine string           `json:"vision_engine,omitempty"`
+	UtteranceID  string           `json:"utterance_id,omitempty"`
+	Text         string           `json:"text,omitempty"`
+	Final        bool             `json:"final,omitempty"`
+	Empty        bool             `json:"empty,omitempty"`
+	Step         int              `json:"step,omitempty"`
+	MaxSteps     int              `json:"max_steps,omitempty"`
+	Done         bool             `json:"done,omitempty"`
+	Goal         string           `json:"goal,omitempty"`
+	ActionID     string           `json:"action_id,omitempty"`
+	Revision     int              `json:"revision,omitempty"`
+	Mode         string           `json:"mode,omitempty"` // replace | clear
+	Items        []LiveAnnotation `json:"items,omitempty"`
+	Spotlight    bool             `json:"spotlight,omitempty"`
+	ReplyID      string           `json:"reply_id,omitempty"`
+	Title        string           `json:"title,omitempty"`
+	Status       string           `json:"status,omitempty"` // answer | summary | blocked
+	Anchor       []int            `json:"anchor,omitempty"` // [x, y] or [x1, y1, x2, y2] in [0..1000]
+	Kind         string           `json:"kind,omitempty"`   // cursor | click | double_click | right_click | drag | scroll | highlight | clear
+	HasCoords    bool             `json:"has_coords,omitempty"`
+	X            int              `json:"x,omitempty"`
+	Y            int              `json:"y,omitempty"`
+	ToX          int              `json:"to_x,omitempty"`
+	ToY          int              `json:"to_y,omitempty"`
+	Box          []int            `json:"box,omitempty"` // optional [x1, y1, x2, y2] in [0..1000]
+	Label        string           `json:"label,omitempty"`
+	Code         string           `json:"code,omitempty"`
+	Message      string           `json:"message,omitempty"`
 }
