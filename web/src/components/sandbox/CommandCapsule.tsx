@@ -34,7 +34,7 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
   const { ask, notice, listenState } = live
   const clarify = ask?.ask_kind === "clarify"
   const status = {
-    off: "Talk or type", listening: live.pushing ? "按住说话" : live.browserASR ? "浏览器听写中" : "免提常开",
+    off: "Talk or type", listening: live.pushing ? "按住说话" : live.browserASR ? "浏览器听写中" : "Talk or type",
     speech: "正在聆听…", decoding: "正在识别…", unavailable: "语音识别不可用",
   }[listenState]
   const output = live.voiceOut ? "Disable voice output" : "Enable voice output"

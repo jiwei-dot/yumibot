@@ -91,7 +91,7 @@ test("Live Voice in Desktop Theater", async t => {
       assert.equal(byName("Live command").placeholder, "正在识别…")
       await socket.receive({ type: "transcript", empty: true, final: true, utterance_id: state })
       assert.doesNotMatch(bar().textContent, /等/)
-      assert.equal(byName("Live command").placeholder, "免提常开")
+      assert.equal(byName("Live command").placeholder, "Talk or type")
       assert.ok(byName("Stop action"))
       assert.match(bar().textContent, /整理文件/)
     }
