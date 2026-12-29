@@ -28,7 +28,7 @@ test("Live Voice in Desktop Theater", async t => {
   }
 
   await t.test("44.1 kHz ring keeps only 240 ms in order, streams clamped 40 ms frames, commits short and long speech", () => {
-    for (const [seconds, silence] of [[1, 0.5], [2, 0.65]]) {
+    for (const [seconds, silence] of [[0.8, 0.34], [2, 0.58]]) {
       const chunks = [], events = []
       const pcm = pcmCapture(44100, {
         onSpeechStart: () => events.push("start"), onSpeechEnd: () => events.push("end"),
@@ -50,7 +50,24 @@ test("Live Voice in Desktop Theater", async t => {
       assert.deepEqual(events, ["start"])
       pcm.push(new Float32Array(1))
       assert.deepEqual(events, ["start", "end"])
-      assert.equal(chunks.reduce((total, chunk) => total + chunk.length, 0), 3840 + (seconds + silence) * 16000)
+      assert.equal(chunks.reduce((total, chunk) => total + chunk.length, 0), 3840 + Math.round((seconds + silence) * 16000))
+    }
+  })
+
+  await t.test("silence commits at 340 ms below 900 ms voiced and 580 ms from 900 ms onward", () => {
+    for (const [voiced, silence] of [[14399, 340], [14400, 580]]) {
+      const events = []
+      const pcm = pcmCapture(16000, {
+        onSpeechStart: () => events.push("start"), onSpeechEnd: () => events.push("end"),
+        onAudio() {}, onLevel() {},
+      })
+      pcm.push(new Float32Array(8000).fill(0.5))
+      pcm.push(new Float32Array(3200)) // A pause contributes no voiced samples.
+      pcm.push(new Float32Array(voiced - 8000).fill(0.5))
+      pcm.push(new Float32Array(silence * 16 - 1))
+      assert.deepEqual(events, ["start"])
+      pcm.push(new Float32Array(1))
+      assert.deepEqual(events, ["start", "end"])
     }
   })
 
@@ -282,6 +299,18 @@ test("Live Voice in Desktop Theater", async t => {
   await t.test("VNC input interrupts synchronously. Lock suppresses takeover, Escape yields before exiting", async t => {
     const { start, canvas, exit } = await mount(t)
     const socket = await start(true, false)
+    await socket.receive({ type: "state", state: "acting" })
+    const move = clientX => canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX }))
+    await act(async () => {
+      const before = socket.sent.length
+      move(100)
+      move(126)
+      assert.equal(socket.sent.length, before)
+      move(128)
+      assert.deepEqual(socket.sent.at(-1), { type: "interrupt", reason: "human_input" })
+      move(200)
+      assert.equal(socket.sent.length, before + 1)
+    })
     for (const type of ["pointerdown", "mousedown", "wheel", "keydown"]) {
       await socket.receive({ type: "state", state: type === "wheel" ? "speaking" : "acting" })
       await socket.receive(click)
@@ -391,7 +420,13 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(requests.length, 0)
     await recognition.result("列", false)
     assert.match(bar().textContent, /列/)
-    assert.equal(socket.sent.length, 2)
+    const probe = socket.sent.find(event => event.type === "audio_start")
+    assert.ok(probe.utterance_id)
+    assert.equal(probe.sample_rate, 16000)
+    assert.deepEqual(socket.sent.filter(event => event.type !== "set_mode"),
+      [probe, { type: "audio_commit", utterance_id: probe.utterance_id }])
+    await socket.receive({ type: "state", asr_available: false })
+    assert.equal(recognizers.length, 1)
     await recognition.result("列出文件", true)
     assert.deepEqual(socket.sent.at(-1), { type: "utterance", text: "列出文件" })
     await socket.receive({ type: "say", text: "OK" })
@@ -401,6 +436,91 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(recognition.abort.mock.callCount(), 1)
     await recognition.result("stale", true)
     assert.equal(socket.sent.at(-1).reason, "disconnect")
+  })
+
+  await t.test("ASR probes after cooldown, finishes browser speech once, then resumes local PCM", async t => {
+    const { start, recognizers, tracks, feed } = await mount(t)
+    const socket = await start()
+    await feed(512, 0.5)
+    const dropped = socket.sent.at(-1).utterance_id
+    await socket.receive({ type: "transcript", text: "旧", utterance_id: dropped })
+    let now = 10000
+    t.mock.method(Date, "now", () => now)
+    await socket.receive({ type: "state", state: "idle", asr_available: false })
+    assert.equal(bar().textContent, "")
+    assert.equal(tracks[0].enabled, false)
+    const [browser] = recognizers
+    const speak = () => act(async () => browser.onspeechstart())
+    const before = socket.sent.length
+    now += 4999
+    await speak()
+    assert.equal(socket.sent.length, before)
+    await browser.result("停", true)
+    now++
+    await speak()
+    const probe = socket.sent.at(-2)
+    assert.deepEqual(probe, { type: "audio_start", sample_rate: 16000, utterance_id: probe.utterance_id })
+    assert.ok(probe.utterance_id && probe.utterance_id !== dropped)
+    assert.deepEqual(socket.sent.at(-1), { type: "audio_commit", utterance_id: probe.utterance_id })
+    await browser.result("往下", false)
+    await socket.receive({ type: "state", asr_available: true })
+    await socket.receive({ type: "transcript", final: true, empty: true, utterance_id: probe.utterance_id })
+    await socket.receive({ type: "transcript", text: "旧", utterance_id: dropped })
+    assert.equal(bar().textContent, "往下")
+    assert.equal(tracks[0].enabled, false)
+    await feed(1920, 0.5)
+    assert.equal(socket.sent.at(-1).type, "audio_commit")
+    await browser.result("往下滚", true)
+    assert.equal(browser.abort.mock.callCount(), 1)
+    assert.equal(tracks[0].enabled, true)
+    await browser.result("往下滚", true)
+    assert.deepEqual(socket.sent.filter(e => e.type === "utterance").map(e => e.text), ["停", "往下滚"])
+    await feed(1920, 0.5)
+    assert.equal(socket.sent.at(-2).type, "audio_start")
+    assert.notEqual(socket.sent.at(-2).utterance_id, probe.utterance_id)
+    assert.equal(socket.sent.at(-1).byteLength, 1280)
+  })
+
+  await t.test("continuous browser results can retry without another speechstart and hand off on end", async t => {
+    const { start, recognizers, tracks } = await mount(t)
+    let now = 10000
+    t.mock.method(Date, "now", () => now)
+    const socket = await start(false)
+    const [browser] = recognizers
+    await browser.result("停", true)
+    now += 5000
+    await browser.result("返", false)
+    await browser.result("返回", false)
+    assert.equal(socket.sent.filter(e => e.type === "audio_start").length, 2)
+    await socket.receive({ type: "state", asr_available: true })
+    assert.equal(tracks.length, 0)
+    await act(async () => browser.onend())
+    assert.equal(tracks[0].enabled, true)
+    assert.equal(bar().textContent, "")
+    await browser.result("返回", true)
+    assert.deepEqual(socket.sent.filter(e => e.type === "utterance").map(e => e.text), ["停"])
+  })
+
+  await t.test("mic reactivation probes offline ASR without interrupting an action or confirmation", async t => {
+    const { start, recognizers, tracks } = await mount(t)
+    const socket = await start(false, false)
+    const probes = () => socket.sent.filter(event => event.type === "audio_start")
+    await socket.receive({ type: "state", state: "acting" })
+    await toggle()
+    await toggle()
+    await socket.receive({ type: "ask", action_id: "42", text: "确认？" })
+    await toggle()
+    assert.equal(probes().length, 0)
+    await toggle()
+    await socket.receive({ type: "state", state: "idle" })
+    await toggle()
+    assert.equal(probes().length, 1)
+    const browser = recognizers.at(-1)
+    await socket.receive({ type: "state", asr_available: true })
+    assert.equal(browser.abort.mock.callCount(), 1)
+    assert.equal(tracks[0].enabled, true)
+    await browser.result("stale", true)
+    assert.equal(socket.sent.some(event => event.type === "utterance"), false)
   })
 
   await t.test("the inline AudioWorklet streams mono frames and releases its module and port", async t => {

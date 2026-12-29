@@ -16,7 +16,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   let view = { ...initial, active: true }
   let closed = false, suspended = false
   let fade: number | undefined
-  let epoch = 0, interrupted = -1
+  let epoch = 0, interrupted = -1, retryAfter = 0
   let asr: boolean | undefined
   let mic: ReturnType<typeof microphone> | undefined
   let utterance = ""
@@ -30,12 +30,8 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   function send(event: LiveClientEvent | ArrayBuffer) {
     if (socket.readyState === 1) socket.send(event instanceof ArrayBuffer ? event : JSON.stringify(event))
   }
-  function setMode() {
-    send({ type: "set_mode", hands_free: !view.muted, voice_out: view.voiceOut })
-  }
-  function busy() {
-    return working(view.state) || view.state === "speaking" || view.speaking
-  }
+  const setMode = () => send({ type: "set_mode", hands_free: !view.muted, voice_out: view.voiceOut })
+  const busy = () => working(view.state) || view.state === "speaking" || view.speaking
   function interrupt(reason: LiveInterruptReason) {
     if (closed || (reason === "human_input" && !busy())) return
     send({ type: "interrupt", reason })
@@ -54,12 +50,9 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   function sendUtterance(value: string) {
     const text = value.trim()
     if (!text || closed) return
-    if (busy()) {
-      const resume = view.speaking
-      interrupt("barge_in")
-      if (resume) listen()
-    }
-    if (utterance) {
+    const resume = view.speaking
+    if (busy()) interrupt("barge_in")
+    if (resume || utterance) {
       utterance = ""
       mic?.setEnabled(false)
       listen()
@@ -68,20 +61,34 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     else send({ type: "utterance", text })
     update({ error: "", goal: text, notice: null, transcript: "", spoken: "", ask: null, state: "idle" })
   }
+  const startAudio = (utterance_id: string) => send({ type: "audio_start", utterance_id, sample_rate: 16000 })
+  function probe() {
+    if (asr !== false || busy() || view.ask || suspended) return
+    retryAfter = Date.now() + 5000
+    // Close the empty recording immediately. Its ID never owns the PCM stream.
+    const utterance_id = crypto.randomUUID()
+    startAudio(utterance_id)
+    send({ type: "audio_commit", utterance_id })
+  }
   function onSpeechStart() {
     if (busy()) interrupt("barge_in")
+    if (asr === false && Date.now() >= retryAfter) probe()
     update({ state: "listening", error: "", transcript: "", notice: null, spoken: "" })
   }
   function onError(error: string) {
     update({ muted: true, micActivated: false, pushing: false, error, level: 0 })
     mic?.stop()
     mic = undefined
-    recognize(false)
+    browser.setEnabled(false)
     setMode()
   }
   const suppress = () => view.voiceOut && !!window.speechSynthesis?.speaking
-  const recognize = browserRecognition({
+  const browser = browserRecognition({
     onSpeechStart: () => { if (!suppress()) onSpeechStart() },
+    onSpeechEnd() {
+      if (view.transcript) update({ transcript: "" })
+      if (asr) listen()
+    },
     onError,
     onText(text, final) {
       if (suppress()) return
@@ -97,7 +104,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
         onSpeechStart() {
           onSpeechStart()
           utterance = crypto.randomUUID()
-          send({ type: "audio_start", utterance_id: utterance, sample_rate: 16000 })
+          startAudio(utterance)
         },
         onAudio: data => { if (utterance) send(data) },
         onSpeechEnd: () => { if (utterance) send({ type: "audio_commit", utterance_id: utterance }) },
@@ -105,12 +112,13 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
         onError,
       }, suppress)
     }
+    browser.setEnabled(enabled && !asr, commit)
     mic?.setEnabled(enabled && !!asr, commit)
-    recognize(enabled && !asr, commit)
   }
   function push(value: boolean) {
     if (closed || suspended || !view.muted || value === view.pushing) return
     update({ pushing: value })
+    if (value) probe()
     listen(!value)
   }
   function suspend(value: boolean) {
@@ -122,6 +130,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   }
   function toggleMute() {
     update({ muted: !view.muted, micActivated: true, pushing: false, transcript: "", error: "" })
+    if (!view.muted) probe()
     listen()
     setMode()
   }
@@ -143,7 +152,13 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   function receive(event: LiveServerEvent) {
     if (event.asr_available !== undefined && event.asr_available !== asr) {
       asr = event.asr_available
-      listen()
+      if (!asr) {
+        if (utterance) update({ transcript: "" })
+        utterance = ""
+        retryAfter = Date.now() + 5000
+      }
+      // Let browser speech finish once before switching back to local PCM.
+      if (!browser.speaking) listen()
     }
     if (suspended) return
     // Ignore delayed frames from an interrupted action, even if the next turn hasn't started.
@@ -159,9 +174,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
           update({ state, completion: view.completion + 1, notice: null })
         } else if (working(state) && !working(view.state)) {
           update({ state, ask: null, error: "", notice: view.notice?.done ? null : view.notice })
-        } else {
-          update({ state, ask: state === "waiting" ? view.ask : null })
-        }
+        } else update({ state, ask: state === "waiting" ? view.ask : null })
         break
       case "transcript":
         if (event.utterance_id && event.utterance_id !== utterance) return
@@ -187,20 +200,16 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
         break
       case "say":
         if (!text) break
-        update({ spoken: text, transcript: "", error: "" })
+        update({ spoken: text, transcript: "", error: "", speaking: view.voiceOut })
         if (view.voiceOut) {
           // Gate both capture paths, including the pre-roll, for the entire synthesis queue.
-          update({ speaking: true })
           listen()
           const ended = () => {
             if (closed || !view.speaking || window.speechSynthesis?.pending) return
             update({ speaking: false })
             listen()
           }
-          if (!speak(text, ended)) {
-            ended()
-            update({ error: "Voice output unavailable" })
-          }
+          if (!speak(text, ended)) { ended(); update({ error: "Voice output unavailable" }) }
         }
         break
       case "error":
@@ -213,7 +222,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     closed = true
     socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null
     mic?.stop()
-    recognize(false)
+    browser.setEnabled(false)
     const released = reason === "reset" && socket.readyState !== 3
       ? new Promise<void>(resolve => { socket.onclose = () => resolve() }) : undefined
     socket.close()

@@ -81,8 +81,8 @@ export function pcmCapture(rate: number, events: Capture) {
         buffered = Math.min(history.length, buffered + 1)
       }
     }
-    const silence = 0.5 + 0.15 * Math.min(1, Math.max(0, voiced / rate - 1))
-    if (quiet >= rate * silence) finish(true)
+    const silenceMs = voiced < rate * 0.9 ? 340 : 580
+    if (quiet * 1000 >= rate * silenceMs) finish(true)
   }
   return { push, finish }
 }
@@ -203,13 +203,13 @@ interface Recognition {
   abort(): void
 }
 
-export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onError"> & {
+export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onSpeechEnd" | "onError"> & {
   onText: (text: string, final: boolean) => void
 }) {
   const api = window as Window & { SpeechRecognition?: new () => Recognition; webkitSpeechRecognition?: new () => Recognition }
   let current: Recognition | undefined
   let restart: number | undefined
-  let enabled = false
+  let enabled = false, speaking = false
 
   function listen() {
     const Constructor = api.SpeechRecognition ?? api.webkitSpeechRecognition
@@ -221,7 +221,12 @@ export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onEr
       const recognition = current = new Constructor()
       recognition.lang = "zh-CN"
       recognition.continuous = recognition.interimResults = true
-      recognition.onspeechstart = () => { if (current === recognition && enabled) events.onSpeechStart() }
+      const speechStart = () => {
+        if (current !== recognition || !enabled || speaking) return
+        speaking = true
+        events.onSpeechStart()
+      }
+      recognition.onspeechstart = speechStart
       recognition.onresult = ({ resultIndex, results }) => {
         if (current !== recognition) return
         let interim = "", final = ""
@@ -230,8 +235,14 @@ export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onEr
           if (result.isFinal) final += result[0].transcript
           else interim += result[0].transcript
         }
+        // Continuous recognizers may omit speechstart after the first command.
+        if (interim) speechStart()
         if (final.trim()) events.onText(final.trim(), true)
         if (interim && enabled) events.onText(interim, false)
+        if (!interim && final.trim()) {
+          speaking = false
+          events.onSpeechEnd()
+        }
       }
       recognition.onerror = ({ error }) => {
         if (current !== recognition || error === "no-speech" || error === "aborted") return
@@ -241,6 +252,8 @@ export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onEr
       recognition.onend = () => {
         if (current !== recognition) return
         current = undefined
+        speaking = false
+        events.onSpeechEnd()
         if (enabled) restart = window.setTimeout(listen, 250)
       }
       recognition.start()
@@ -250,7 +263,7 @@ export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onEr
     }
   }
 
-  return (value: boolean, commit = false) => {
+  function setEnabled(value: boolean, commit = false) {
     enabled = value
     window.clearTimeout(restart)
     if (current && commit && !value) {
@@ -259,9 +272,11 @@ export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onEr
     }
     const previous = current
     current = undefined
+    speaking = false
     previous?.abort()
     if (enabled) listen()
   }
+  return { setEnabled, get speaking() { return speaking } }
 }
 
 export function speak(text: string, ended: () => void) {
