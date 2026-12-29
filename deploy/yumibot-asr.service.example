@@ -1,0 +1,22 @@
+[Unit]
+Description=YumiBot local streaming speech recognition
+
+[Service]
+Type=simple
+# Adjust the checkout path if needed. Keep weights and Python packages outside /tmp.
+WorkingDirectory=%h/agent-sandbox
+Environment=PYTHONPATH=%h/.local/share/yumibot/asr-site
+Environment=ASR_MODEL_DIR=%h/.local/share/yumibot/asr
+Environment=ASR_LISTEN_HOST=127.0.0.1
+Environment=ASR_LISTEN_PORT=8095
+Environment=ASR_NUM_THREADS=2
+Environment=ASR_MAX_CONCURRENT=2
+EnvironmentFile=-%h/.config/yumibot/asr.env
+ExecStart=/usr/bin/python3 -B services/asr/server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

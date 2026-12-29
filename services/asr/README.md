@@ -1,0 +1,60 @@
+# YumiBot 本地流式语音识别
+
+服务通过 Python 3.12、NumPy 和 sherpa-onnx 在 CPU 上运行。启动时加载一次模型，每条 WebSocket 连接使用独立的识别流。无需 API Key，音频只在内存中处理，服务不记录音频或转写内容。接口没有鉴权，仅供同一网络命名空间内的网关调用，请勿对外转发。
+
+## 本机试跑
+
+在仓库根目录执行。以下示例复用本机已有的 Python 包和中英双语 Zipformer 模型。
+
+```bash
+export PYTHONPATH=/tmp/p0-asr/site
+export ASR_MODEL_DIR=/tmp/p0-asr/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20
+python3 -B services/asr/server.py
+```
+
+在另一个终端执行 `curl -fsS http://127.0.0.1:8095/health`。模型加载成功后返回 HTTP 200 和包含 `status`、`model_dir`、`active_sessions`、`max_sessions` 的 JSON。按 Ctrl+C 或发送 SIGTERM 可关闭连接并退出。
+
+## 协议
+
+连接 `ws://127.0.0.1:8095/ws/asr`。达到并发上限时，升级请求返回 HTTP 503。
+
+- 发送二进制消息，内容为单声道、有符号、小端 PCM16，默认 16000 Hz，无 WAV 文件头。建议每次发送 20–100 ms，每条完整消息最多 1 MiB。
+- 可先发文本消息 `{"type":"start","sample_rate":16000}` 清空当前识别流并指定输入采样率（整数 8000–48000 Hz，省略时为 16000）。
+- 文本变化时返回 `{"type":"transcript","text":"你好","final":false}`。客户端用最新结果替换当前临时文本。
+- 自动检测到语句结束或收到 `{"type":"commit"}` 时，非空结果以 `final:true` 返回，随后可继续说话。`commit` 会补 0.4 秒静音并完成解码。
+- 发送 `{"type":"reset"}` 可打断当前语句，丢弃缓存，不产生最终结果。打断和提交都保留输入采样率。
+
+## systemd 用户服务与模型切换
+
+示例使用 `/usr/bin/python3` 和 `~/agent-sandbox`。请按实际路径调整 [用户服务模板](../../deploy/yumibot-asr.service.example) 的 `WorkingDirectory`。若依赖已安装在该解释器的用户目录，可跳过安装步骤。以下命令沿用试跑时的 `ASR_MODEL_DIR`，将模型复制到持久目录。
+
+```bash
+mkdir -p ~/.local/share/yumibot/asr ~/.config/systemd/user ~/.config/yumibot
+/usr/bin/python3 -m pip install --target "$HOME/.local/share/yumibot/asr-site" numpy sherpa-onnx
+cp "$ASR_MODEL_DIR"/{tokens.txt,encoder*.onnx,decoder*.onnx,joiner*.onnx} ~/.local/share/yumibot/asr/
+cp deploy/yumibot-asr.service.example ~/.config/systemd/user/yumibot-asr.service
+systemctl --user daemon-reload
+systemctl --user enable --now yumibot-asr.service
+```
+
+可在 `~/.config/yumibot/asr.env` 每行写一个 `变量名=值`，修改后执行 `systemctl --user restart yumibot-asr.service`，再检查 `/health`。直接运行时使用同名环境变量。
+
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `ASR_MODEL_DIR` | `~/.local/share/yumibot/asr` | 模型目录，在 systemd 环境文件中填写绝对路径 |
+| `ASR_LISTEN_HOST` / `ASR_LISTEN_PORT` | `127.0.0.1` / `8095` | 只接受回环 IP 地址 |
+| `ASR_NUM_THREADS` / `ASR_MAX_CONCURRENT` | `2` / `2` | ONNX 推理线程数和连接上限 |
+| `ASR_RULE1_MIN_TRAILING_SILENCE` | `2.4` | 允许空文本的尾部静音秒数 |
+| `ASR_RULE2_MIN_TRAILING_SILENCE` | `0.9` | 已有识别结果时的尾部静音秒数 |
+| `ASR_RULE3_MIN_UTTERANCE_LENGTH` | `20.0` | 单句时长上限（秒） |
+
+切换模型时将 `ASR_MODEL_DIR` 指向一套兼容 sherpa-onnx `OnlineRecognizer.from_transducer` 的流式模型。目录须包含 `tokens.txt` 和 `encoder*.onnx`、`decoder*.onnx`、`joiner*.onnx`。每个组件独立优先选择 `*.int8.onnx`，同等条件下按文件名排序取第一个。请将不同版本分目录存放。SenseVoice、X-ASR 等模型若采用离线或其他架构，需要另行适配识别器和流处理逻辑，仅更换路径无法使用。
+
+## 验证
+
+普通测试通过注入识别器运行，无需模型文件。可选的真实模型测试通过 WebSocket 发送双语 Zipformer 包中的 `test_wavs/1.wav`，检查临时和最终结果。
+
+```bash
+python3 -B -m unittest discover -s services/asr -p 'test_*.py' -v
+ASR_SMOKE_MODEL_DIR="$ASR_MODEL_DIR" python3 -B -m unittest discover -s services/asr -p 'test_*.py' -v
+```
