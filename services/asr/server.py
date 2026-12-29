@@ -30,7 +30,7 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 8095
     num_threads: int = 2
-    max_sessions: int = 2
+    max_sessions: int = 8
     rule1: float = 2.4
     rule2: float = 0.9
     rule3: float = 20.0
@@ -103,14 +103,17 @@ class Session:
         self.rate = SAMPLE_RATE
         self.restart()
 
-    def restart(self):
+    def restart(self, utterance_id=""):
         # A finished stream cannot accept more input. A new stream also drops
         # undecoded features and resampler state on an explicit interruption.
         self.stream = self.recognizer.create_stream()
+        self.utterance_id = utterance_id
         self.partial = ""
 
     def process(self, opcode, data):
         if opcode == 2:
+            if self.stream is None:
+                return []  # PCM already in flight when a named utterance ended.
             samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
             return self.decode(samples, final=False)
 
@@ -120,21 +123,38 @@ class Session:
             raise WebSocketError(1007) from None
         except (ValueError, RecursionError):
             raise WebSocketError(1008) from None
-        kind = command.get("type") if isinstance(command, dict) else None
-        if kind == "start":
+        if not isinstance(command, dict):
+            raise WebSocketError(1008)
+        kind = command.get("type")
+        utterance_id = command.get("utterance_id", "")
+        if (not isinstance(utterance_id, str) or len(utterance_id) > 128
+                or any("\ud800" <= c <= "\udfff" for c in utterance_id)):
+            raise WebSocketError(1008)
+        if kind in ("start", "audio_start"):
             rate = command.get("sample_rate", SAMPLE_RATE)
             if type(rate) is not int or not 8000 <= rate <= 48000:
                 raise WebSocketError(1008)
             self.rate = rate
+            self.restart(utterance_id)
+            return []
+        if kind not in ("reset", "commit", "audio_commit"):
+            raise WebSocketError(1008)
+        if utterance_id and (self.stream is None or utterance_id != self.utterance_id):
+            return []  # A stale command must never flush or discard newer audio.
+        if kind == "reset":
             self.restart()
-        elif kind == "reset":
-            self.restart()
-        elif kind == "commit":
+        elif self.stream is not None:
             silence = np.zeros(round(self.rate * 0.4), dtype=np.float32)
             return self.decode(silence, final=True)
-        else:
-            raise WebSocketError(1008)
         return []
+
+    def transcript(self, text, final):
+        event = {"type": "transcript", "text": text, "final": final}
+        if self.utterance_id:
+            event["utterance_id"] = self.utterance_id
+        if final and not text:
+            event["empty"] = True
+        return event
 
     def decode(self, samples, final):
         rec, stream = self.recognizer, self.stream
@@ -142,21 +162,29 @@ class Session:
         if final:
             stream.input_finished()
         events = []
+        endpoint = False
         while rec.is_ready(stream):
             rec.decode_stream(stream)
             if final:
                 continue
             text = rec.get_result(stream).strip()
             endpoint = rec.is_endpoint(stream)
-            if text and (endpoint or text != self.partial):
-                events.append((text, endpoint))
+            if endpoint or (text and text != self.partial):
+                events.append(self.transcript(text, endpoint))
             if endpoint:
+                if self.utterance_id:
+                    break
                 rec.reset(stream)
             self.partial = "" if endpoint else text
         if final:
             text = rec.get_result(stream).strip()
-            if text:
-                events.append((text, True))
+            events.append(self.transcript(text, True))
+        if self.utterance_id and (final or endpoint):
+            # Retire the stream until the next start so in-flight audio and
+            # trailing commits cannot produce a second final for this ID.
+            self.stream = None
+            self.partial = ""
+        elif final:
             self.restart()
         return events
 
@@ -367,8 +395,7 @@ class ASRServer:
         session = await run(self.worker, Session, self.recognizer)
         async for opcode, data in messages(reader, writer):
             events = await run(self.worker, session.process, opcode, data)
-            for text, final in events:
-                payload = {"type": "transcript", "text": text, "final": final}
+            for payload in events:
                 await send_frame(writer, 1, json.dumps(payload, ensure_ascii=False).encode())
 
 

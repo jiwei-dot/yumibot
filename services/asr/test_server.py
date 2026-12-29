@@ -111,7 +111,7 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             config = server.Config.from_env()
             self.assertEqual((config.host, config.port), ("127.0.0.1", 8095))
-            self.assertEqual((config.num_threads, config.max_sessions), (2, 2))
+            self.assertEqual((config.num_threads, config.max_sessions), (2, 8))
             self.assertEqual((config.rule1, config.rule2, config.rule3), (2.4, 0.9, 20.0))
             os.environ.update(ASR_LISTEN_HOST="::1", ASR_LISTEN_PORT="9000",
                               ASR_MODEL_DIR="/model", ASR_NUM_THREADS="3",
@@ -163,10 +163,12 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(3):
             return json.loads(await reader.read())
 
-    async def transcript(self, reader, text, final):
+    async def transcript(self, reader, text, final, **fields):
         opcode, payload = await receive(reader)
         self.assertEqual(opcode, 1)
-        self.assertEqual(json.loads(payload), {"type": "transcript", "text": text, "final": final})
+        self.assertEqual(json.loads(payload), {
+            "type": "transcript", "text": text, "final": final, **fields,
+        })
 
 
 class ServerTests(ListenerTests):
@@ -177,7 +179,7 @@ class ServerTests(ListenerTests):
 
     async def test_health_and_invalid_handshakes(self):
         self.assertEqual(await self.health(), {
-            "status": "ok", "model_dir": "/mock", "active_sessions": 0, "max_sessions": 2,
+            "status": "ok", "model_dir": "/mock", "active_sessions": 0, "max_sessions": 8,
         })
         await self.connect(UPGRADE.replace(b"/ws/asr", b"/unknown"), 404)
         await self.connect(UPGRADE.replace(b"13\r\n", b"12\r\n"), 426)
@@ -198,6 +200,7 @@ class ServerTests(ListenerTests):
         np.testing.assert_array_equal(samples, [-1, 0, 0.5, 32767 / 32768])
         np.testing.assert_array_equal(self.rec.decoded[-1][1], np.zeros(6400))
         writer.write(command("commit") + audio)
+        await self.transcript(reader, "", True, empty=True)
         await self.transcript(reader, "你好", False)
 
     async def test_start_reset_discard_buffer_and_preserve_rate(self):
@@ -206,13 +209,58 @@ class ServerTests(ListenerTests):
         writer.write(audio + command("start", sample_rate=8000) + command("commit")
                      + audio + command("reset") + command("commit") + frame(9, b"done"))
         await self.transcript(reader, "你好", False)
+        await self.transcript(reader, "", True, empty=True)
         await self.transcript(reader, "你好", False)
+        await self.transcript(reader, "", True, empty=True)
         self.assertEqual(await receive(reader), (10, b"done"))
         self.assertEqual([rate for rate, _ in self.rec.decoded], [16000, 8000, 8000, 8000])
         self.assertEqual(len(self.rec.decoded[-1][1]), 3200)
         writer.write(command("start") + audio)
         await self.transcript(reader, "你好", False)
         self.assertEqual(self.rec.decoded[-1][0], 16000)
+
+    async def test_audio_aliases_round_trip_id_and_empty_commit(self):
+        reader, writer = await self.connect()
+        uid = "句" * 128
+        writer.write(command("audio_start", utterance_id=uid, sample_rate=8000)
+                     + frame(2, b"\x00\x80") + command("audio_commit", utterance_id=uid)
+                     + command("commit", utterance_id=uid)
+                     + command("start", utterance_id="silent") + frame(2, bytes(320))
+                     + command("audio_commit") + frame(9))
+        await self.transcript(reader, "你好", False, utterance_id=uid)
+        await self.transcript(reader, "你好!", True, utterance_id=uid)
+        await self.transcript(reader, "", True, utterance_id="silent", empty=True)
+        self.assertEqual(await receive(reader), (10, b""))
+        self.assertEqual([rate for rate, _ in self.rec.decoded], [8000, 8000, 16000, 16000])
+
+    async def test_reset_and_stale_commands_cannot_finish_a_new_utterance(self):
+        reader, writer = await self.connect()
+        writer.write(command("start", utterance_id="old") + frame(2, b"\x00\x80")
+                     + command("reset", utterance_id="old") + command("commit", utterance_id="old")
+                     + command("audio_start", utterance_id="new") + frame(2, b"\x00\x40")
+                     + command("audio_commit", utterance_id="old") + command("reset", utterance_id="old")
+                     + command("commit", utterance_id="new") + frame(9))
+        await self.transcript(reader, "你好", False, utterance_id="old")
+        await self.transcript(reader, "hello", False, utterance_id="new")
+        await self.transcript(reader, "hello!", True, utterance_id="new")
+        self.assertEqual(await receive(reader), (10, b""))
+
+    async def test_named_endpoint_retires_id_and_ignores_trailing_audio_and_commit(self):
+        reader, writer = await self.connect()
+        audio = frame(2, b"\x00\x40")
+        endpoint = frame(2, b"\xff\x7f")
+        late = command("audio_commit", utterance_id="first")
+        writer.write(command("start", utterance_id="first") + audio + endpoint
+                     + command("reset", utterance_id="first") + audio + late
+                     + command("start", utterance_id="second") + audio + late + command("commit")
+                     + command("start", utterance_id="silent") + endpoint
+                     + command("commit", utterance_id="silent") + frame(9))
+        await self.transcript(reader, "hello", False, utterance_id="first")
+        await self.transcript(reader, "hello", True, utterance_id="first")
+        await self.transcript(reader, "hello", False, utterance_id="second")
+        await self.transcript(reader, "hello!", True, utterance_id="second")
+        await self.transcript(reader, "", True, utterance_id="silent", empty=True)
+        self.assertEqual(await receive(reader), (10, b""))
 
     async def test_endpoint_resets_and_allows_same_partial_again(self):
         reader, writer = await self.connect()
@@ -242,10 +290,15 @@ class ServerTests(ListenerTests):
         self.assertEqual((await self.health())["active_sessions"], 0)
         self.assertFalse(self.rec.streams)
 
-    async def test_two_isolated_sessions_limit_and_abrupt_disconnect(self):
+    async def test_default_limit_accepts_eight_sessions(self):
+        for _ in range(8):
+            await self.connect()
+        await self.connect(status=503)
+        self.assertEqual((await self.health())["active_sessions"], 8)
+
+    async def test_two_isolated_sessions_and_abrupt_disconnect(self):
         first, a = await self.connect()
         second, b = await self.connect()
-        await self.connect(status=503)
         self.assertEqual((await self.health())["active_sessions"], 2)
         a.write(frame(2, b"\x00\x80"))
         b.write(frame(2, b"\x00\x40"))
@@ -270,6 +323,12 @@ class ServerTests(ListenerTests):
             (frame(1, fin=False) + frame(2), 1002), (frame(8, b"\x01"), 1002),
             (frame(1, b"\xff"), 1007), (frame(2, b"\x01"), 1007),
             (command("start", sample_rate=-1), 1008), (frame(1, b"{"), 1008),
+            (command("start", utterance_id=123), 1008),
+            (command("audio_start", utterance_id="x" * 129), 1008),
+            (command("commit", utterance_id=None), 1008),
+            (command("audio_commit", utterance_id=[]), 1008),
+            (command("reset", utterance_id=False), 1008),
+            (command("start", utterance_id="\ud800"), 1008),
             (b"\x82\xff" + struct.pack("!Q", server.MAX_MESSAGE + 1), 1009),
         ]:
             with self.subTest(code=code, frame=bad):
@@ -299,11 +358,13 @@ class ZipformerSmokeTest(ListenerTests):
         with wave.open(str(root / "test_wavs/1.wav")) as wav:
             self.assertEqual((wav.getframerate(), wav.getnchannels(), wav.getsampwidth()), (16000, 1, 2))
             audio = wav.readframes(wav.getnframes())
-        writer.write(command("start", sample_rate=16000))
         # Reuse the connection after commit, then let silence trigger the endpoint.
-        for end in (command("commit"), frame(2, bytes(2 * 16000 * 2))):
+        for uid in ("explicit", "endpoint"):
+            writer.write(command("audio_start", sample_rate=16000, utterance_id=uid))
             for offset in range(0, len(audio), 3200):
                 writer.write(frame(2, audio[offset:offset + 3200]))
+            commit = command("audio_commit", utterance_id=uid)
+            end = commit if uid == "explicit" else frame(2, bytes(2 * 16000 * 2))
             writer.write(end + frame(9, b"done"))
             partials, finals = [], []
             while True:
@@ -313,10 +374,17 @@ class ZipformerSmokeTest(ListenerTests):
                 self.assertEqual(opcode, 1)
                 event = json.loads(data)
                 self.assertEqual(event["type"], "transcript")
+                self.assertEqual(event["utterance_id"], uid)
                 self.assertTrue(event["text"])
                 (finals if event["final"] else partials).append(event["text"])
             self.assertTrue(partials)
-            self.assertTrue(finals)
+            self.assertEqual(len(finals), 1)
+            writer.write(commit + frame(9, b"after"))
+            self.assertEqual(await receive(reader), (10, b"after"))
+
+        writer.write(command("start", utterance_id="silent") + frame(2, bytes(3200))
+                     + command("commit", utterance_id="silent"))
+        await self.transcript(reader, "", True, utterance_id="silent", empty=True)
 
 
 if __name__ == "__main__":

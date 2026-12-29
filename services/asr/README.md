@@ -19,10 +19,19 @@ python3 -B services/asr/server.py
 连接 `ws://127.0.0.1:8095/ws/asr`。达到并发上限时，升级请求返回 HTTP 503。
 
 - 发送二进制消息，内容为单声道、有符号、小端 PCM16，默认 16000 Hz，无 WAV 文件头。建议每次发送 20–100 ms，每条完整消息最多 1 MiB。
-- 可先发文本消息 `{"type":"start","sample_rate":16000}` 清空当前识别流并指定输入采样率（整数 8000–48000 Hz，省略时为 16000）。
-- 文本变化时返回 `{"type":"transcript","text":"你好","final":false}`。客户端用最新结果替换当前临时文本。
-- 自动检测到语句结束或收到 `{"type":"commit"}` 时，非空结果以 `final:true` 返回，随后可继续说话。`commit` 会补 0.4 秒静音并完成解码。
-- 发送 `{"type":"reset"}` 可打断当前语句，丢弃缓存，不产生最终结果。打断和提交都保留输入采样率。
+- 发送 `{"type":"audio_start","utterance_id":"u1","sample_rate":16000}` 开始新语句，清空当前识别流。输入采样率须为 8000–48000 Hz 的整数，省略时为 16000。`start` 与 `audio_start` 等价。
+- 文本变化时返回 `{"type":"transcript","utterance_id":"u1","text":"你好","final":false}`。客户端用最新结果替换当前临时文本。
+- 发送 `{"type":"audio_commit","utterance_id":"u1"}` 提交当前语句，服务补 0.4 秒静音并完成解码。`commit` 与 `audio_commit` 等价。
+- 提交当前语句或自动检测到语句结束时，服务返回 `{"type":"transcript","utterance_id":"u1","text":"你好","final":true}`。即使只有静音或没有音频，也会返回 `{"type":"transcript","utterance_id":"u1","text":"","final":true,"empty":true}`。客户端收到任一种最终结果都应结束本次录音。
+- 发送 `{"type":"reset","utterance_id":"u1"}` 可打断当前语句，丢弃缓存并清除 ID，不产生最终结果。打断和提交都保留输入采样率。
+
+### 语句 ID 与迟到的消息
+
+以上控制消息都可带 `utterance_id`，须为最多 128 个字符的字符串，否则服务以 WebSocket 状态码 1008 关闭连接。空字符串等同于省略。建议每次开始录音时指定新的非空 ID，服务会在该语句的所有临时和最终结果中原样返回它。
+
+带非空 ID 的提交和重置只作用于同 ID 的语句。未开始、已重置或 ID 不匹配时，服务忽略这些消息，不影响当前识别流。带 ID 的语句只返回一次最终结果，之后忽略在途音频和重复提交，下一句请重新发送 `start` 或 `audio_start`。
+
+省略 ID 的提交和重置作用于当前语句。未指定 ID 的识别流仍可直接发送 PCM，结果省略 ID，自动断句或提交后可继续发送 PCM。此模式无法区分迟到的提交和新语句的提交。
 
 ## systemd 用户服务与模型切换
 
@@ -43,7 +52,7 @@ systemctl --user enable --now yumibot-asr.service
 | --- | --- | --- |
 | `ASR_MODEL_DIR` | `~/.local/share/yumibot/asr` | 模型目录，在 systemd 环境文件中填写绝对路径 |
 | `ASR_LISTEN_HOST` / `ASR_LISTEN_PORT` | `127.0.0.1` / `8095` | 只接受回环 IP 地址 |
-| `ASR_NUM_THREADS` / `ASR_MAX_CONCURRENT` | `2` / `2` | ONNX 推理线程数和连接上限 |
+| `ASR_NUM_THREADS` / `ASR_MAX_CONCURRENT` | `2` / `8` | ONNX 推理线程数和连接上限。所有连接共享一个工作线程，串行调用识别器 |
 | `ASR_RULE1_MIN_TRAILING_SILENCE` | `2.4` | 允许空文本的尾部静音秒数 |
 | `ASR_RULE2_MIN_TRAILING_SILENCE` | `0.9` | 已有识别结果时的尾部静音秒数 |
 | `ASR_RULE3_MIN_UTTERANCE_LENGTH` | `20.0` | 单句时长上限（秒） |
@@ -52,7 +61,7 @@ systemctl --user enable --now yumibot-asr.service
 
 ## 验证
 
-普通测试通过注入识别器运行，无需模型文件。可选的真实模型测试通过 WebSocket 发送双语 Zipformer 包中的 `test_wavs/1.wav`，检查临时和最终结果。
+普通测试通过注入识别器运行，无需模型文件。可选的真实模型测试通过 WebSocket 发送双语 Zipformer 包中的 `test_wavs/1.wav` 和静音，检查语句 ID、主动提交、自动断句、重复提交去重和空结果。
 
 ```bash
 python3 -B -m unittest discover -s services/asr -p 'test_*.py' -v
