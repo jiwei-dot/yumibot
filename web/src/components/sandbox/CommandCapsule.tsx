@@ -50,9 +50,6 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
         ) : acting ? (
           <div role="status" className="flex min-w-0 flex-1 items-center gap-2 text-sm">
             <span title={step} className="shimmer truncate">{step}</span>
-            {!!notice?.step && <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-              · {notice.step}{notice.max_steps && "/" + notice.max_steps}
-            </span>}
           </div>
         ) : (
           <div className="flex min-w-0 flex-1 items-center gap-2">
