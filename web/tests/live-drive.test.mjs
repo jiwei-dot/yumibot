@@ -27,7 +27,96 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(slot("iridescent-viewport").dataset.phase, expected)
   }
 
-  await t.test("44.1 kHz ring keeps only 240 ms in order, streams clamped 40 ms frames, commits short and long speech", () => {
+  function recording() {
+    const events = [], chunks = []
+    const pcm = pcmCapture(48000, {
+      onSpeechStart: () => events.push("start"), onSpeechEnd: () => events.push("end"),
+      onAudio(data) {
+        assert.equal(events.at(-1), "start")
+        chunks.push(new Int16Array(data))
+      },
+      onLevel() {},
+    })
+    function feed(ms, rms) {
+      const block = new Float32Array(480).fill(rms)
+      for (let elapsed = 0; elapsed < ms; elapsed += 10) pcm.push(block)
+    }
+    return { events, chunks, feed }
+  }
+
+  await t.test("steady room noise stays idle, then speech keeps its lead-in and ends over the same noise", () => {
+    const { feed, events, chunks } = recording()
+    feed(2000, 0.022)
+    assert.deepEqual(events, [])
+    assert.equal(chunks.length, 0)
+    feed(400, 0.14)
+    assert.deepEqual(events, ["start"])
+    feed(340, 0.022)
+    assert.deepEqual(events, ["start", "end"])
+    const samples = Int16Array.from(chunks.flatMap(chunk => [...chunk]))
+    const first = samples.indexOf(Math.round(0.14 * 32768))
+    assert.ok(first >= 240 * 16)
+    assert.ok(samples.subarray(0, first).every(sample => sample === Math.round(0.022 * 32768)))
+    assert.ok(samples.subarray(first, first + 400 * 16).every(sample => sample === Math.round(0.14 * 32768)))
+    assert.equal(samples[first + 400 * 16], Math.round(0.022 * 32768))
+  })
+
+  await t.test("the floor rises with ambient sound, then recovers sensitivity in a quiet room", () => {
+    const { feed, events } = recording()
+    feed(2000, 0.022)
+    feed(300, 0.04)
+    assert.deepEqual(events, [])
+    feed(400, 0.003)
+    feed(220, 0.04)
+    feed(340, 0.003)
+    assert.deepEqual(events, ["start", "end"])
+  })
+
+  await t.test("repeated keyboard clicks never start capture or interrupt an active action", async t => {
+    const { start, feed } = await mount(t)
+    const socket = await start()
+    await socket.receive({ type: "state", state: "acting" })
+    const before = socket.sent.length
+    for (let i = 0; i < 10; i++) {
+      await feed(30, 0.25)
+      await feed(270, 0.006)
+    }
+    assert.deepEqual(socket.sent.slice(before), [])
+  })
+
+  await t.test("sustained onset preserves the first syllable and keeps soft speech until 340 ms of silence", () => {
+    const { feed, events, chunks } = recording()
+    feed(120, 0.004)
+    feed(120, 0.009)
+    feed(100, 0.14)
+    assert.deepEqual(events, [])
+    assert.equal(chunks.length, 0)
+    feed(10, 0.14)
+    assert.deepEqual(events, ["start"])
+    feed(360, 0.02)
+    feed(330, 0)
+    assert.deepEqual(events, ["start"])
+    feed(10, 0)
+    assert.deepEqual(events, ["start", "end"])
+    const expected = [[120, 0.004], [120, 0.009], [110, 0.14], [360, 0.02], [340, 0]]
+    assert.deepEqual(chunks.flatMap(chunk => [...chunk]),
+      expected.flatMap(([ms, rms]) => Array(ms * 16).fill(Math.round(rms * 32768))))
+  })
+
+  await t.test("pre-roll and pauses cannot turn a blip into a commit, but a quick command commits", () => {
+    const { feed, events } = recording()
+    feed(400, 0.005)
+    feed(120, 0.15)
+    feed(200, 0)
+    feed(50, 0.15)
+    feed(340, 0)
+    assert.deepEqual(events, ["start"])
+    feed(220, 0.15)
+    feed(340, 0)
+    assert.deepEqual(events, ["start", "start", "end"])
+  })
+
+  await t.test("44.1 kHz ring keeps 240 ms before onset in order, streams clamped 40 ms frames, commits short and long speech", () => {
     for (const [seconds, silence] of [[0.8, 0.34], [2, 0.58]]) {
       const chunks = [], events = []
       const pcm = pcmCapture(44100, {
@@ -108,8 +197,12 @@ test("Live Voice in Desktop Theater", async t => {
       createMediaStreamSource() { return { connect() {}, disconnect() {} } }
       createScriptProcessor() { return this.node = { connect() {}, disconnect() {} } }
     }
-    const feed = (length, value) => act(async () => {
-      contexts.at(-1).node.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(length).fill(value) } })
+    const feed = (ms, value) => act(async () => {
+      const { node, sampleRate } = contexts.at(-1)
+      const samples = new Float32Array(ms * sampleRate / 1000).fill(value)
+      for (let i = 0; i < samples.length; i += 512) {
+        node.onaudioprocess({ inputBuffer: { getChannelData: () => samples.subarray(i, i + 512) } })
+      }
     })
     window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text } }
     const synth = window.speechSynthesis = {
@@ -533,13 +626,13 @@ test("Live Voice in Desktop Theater", async t => {
     await press(byName("Enable voice output"))
     synth.speaking = true
     const before = socket.sent.length
-    await feed(1920, 0.2)
+    await feed(240, 0.2)
     assert.equal(socket.sent.length, before)
     synth.speaking = false
     await socket.receive({ type: "say", text: "收到" })
     assert.equal(spoken[0].voice.lang, "zh-CN")
     const count = socket.sent.length
-    await feed(5760, 0.5)
+    await feed(120, 0.5)
     assert.equal(socket.sent.length, count)
     assert.equal(synth.speaking, true)
     await act(async () => canvas.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })))
@@ -549,8 +642,9 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(spoken[1].voice.lang, "en-GB")
     synth.speaking = false
     await act(async () => spoken[1].onend())
-    await feed(512, 0.2)
-    assert.equal(socket.sent.at(-1).type, "audio_start")
+    const resume = socket.sent.length
+    await feed(240, 0.2)
+    assert.equal(socket.sent[resume].type, "audio_start")
     await socket.receive({ type: "say", text: "取消" })
     await press(byName("Disable voice output"))
     assert.equal(synth.speaking, false)
@@ -561,18 +655,20 @@ test("Live Voice in Desktop Theater", async t => {
     const { start, feed, tracks, synth, canvas } = await mount(t)
     const socket = await start()
     await socket.receive({ type: "state", state: "acting" })
-    await feed(512, 0.5)
+    const before = socket.sent.length
+    await feed(100, 0.5)
+    assert.equal(socket.sent.length, before)
+    await feed(140, 0.5)
     assert.equal(synth.speaking, false)
-    const utterance_id = socket.sent.at(-1).utterance_id
+    const utterance_id = socket.sent[before + 1].utterance_id
     assert.ok(utterance_id)
-    assert.deepEqual(socket.sent.slice(-2), [{ type: "interrupt", reason: "barge_in" }, { type: "audio_start", utterance_id, sample_rate: 16000 }])
-    await feed(5248, 0.5)
+    assert.deepEqual(socket.sent.slice(before, before + 2), [{ type: "interrupt", reason: "barge_in" }, { type: "audio_start", utterance_id, sample_rate: 16000 }])
     const pcm = socket.sent.at(-1)
     assert.ok(pcm instanceof ArrayBuffer)
     assert.equal(pcm.byteLength, 1280)
     assert.equal(new Int16Array(pcm)[0], 16384)
-    await feed(36000, 0)
-    await feed(36000, 0)
+    await feed(750, 0)
+    await feed(750, 0)
     assert.deepEqual(socket.sent.at(-1), { type: "audio_commit", utterance_id })
     assert.equal(socket.sent.filter(e => e.type === "audio_commit").length, 1)
     await act(async () => {
@@ -587,15 +683,17 @@ test("Live Voice in Desktop Theater", async t => {
     await space(canvas)
     await space(byName("Live command"))
     await space(text)
-    await feed(5760, 0.5)
+    await feed(120, 0.5)
     assert.equal(tracks[0].enabled, false)
     assert.equal(socket.sent.length, count)
     await socket.receive({ type: "state", state: "acting" })
     await space(document.activeElement)
     assert.equal(tracks[0].enabled, true)
-    await feed(512, 0.5)
-    assert.equal(socket.sent.at(-2).reason, "barge_in")
-    assert.notEqual(socket.sent.at(-1).utterance_id, utterance_id)
+    const pushing = socket.sent.length
+    await feed(240, 0.5)
+    assert.equal(socket.sent[pushing].reason, "barge_in")
+    assert.equal(socket.sent[pushing + 1].type, "audio_start")
+    assert.notEqual(socket.sent[pushing + 1].utterance_id, utterance_id)
     await release()
     assert.equal(tracks[0].enabled, false)
     assert.equal(socket.sent.at(-1).type, "audio_commit")
@@ -634,8 +732,8 @@ test("Live Voice in Desktop Theater", async t => {
   await t.test("ASR probes after cooldown, finishes browser speech once, then resumes local PCM", async t => {
     const { start, recognizers, tracks, feed } = await mount(t)
     const socket = await start()
-    await feed(512, 0.5)
-    const dropped = socket.sent.at(-1).utterance_id
+    await feed(240, 0.5)
+    const dropped = socket.sent.find(event => event.type === "audio_start").utterance_id
     await socket.receive({ type: "transcript", text: "旧", utterance_id: dropped })
     let now = 10000
     t.mock.method(Date, "now", () => now)
@@ -661,16 +759,17 @@ test("Live Voice in Desktop Theater", async t => {
     await socket.receive({ type: "transcript", text: "旧", utterance_id: dropped })
     assert.equal(bar().textContent, "往下")
     assert.equal(tracks[0].enabled, false)
-    await feed(1920, 0.5)
+    await feed(240, 0.5)
     assert.equal(socket.sent.at(-1).type, "audio_commit")
     await browser.result("往下滚", true)
     assert.equal(browser.abort.mock.callCount(), 1)
     assert.equal(tracks[0].enabled, true)
     await browser.result("往下滚", true)
     assert.deepEqual(socket.sent.filter(e => e.type === "utterance").map(e => e.text), ["停", "往下滚"])
-    await feed(1920, 0.5)
-    assert.equal(socket.sent.at(-2).type, "audio_start")
-    assert.notEqual(socket.sent.at(-2).utterance_id, probe.utterance_id)
+    const resumed = socket.sent.length
+    await feed(240, 0.5)
+    assert.equal(socket.sent[resumed].type, "audio_start")
+    assert.notEqual(socket.sent[resumed].utterance_id, probe.utterance_id)
     assert.equal(socket.sent.at(-1).byteLength, 1280)
   })
 
@@ -755,7 +854,7 @@ test("Live Voice in Desktop Theater", async t => {
   await t.test("an ASR outage switches to browser push-to-talk and keeps its final result on release", async t => {
     const { start, recognizers, feed } = await mount(t)
     const socket = await start()
-    await feed(512, 0.75)
+    await feed(240, 0.75)
     await socket.receive({ type: "state", state: "listening", asr_available: false })
     await press(byName("Live Voice"))
     assert.equal(recognizers[0].abort.mock.callCount(), 1)
@@ -853,15 +952,15 @@ test("Live Voice in Desktop Theater", async t => {
   await t.test("empty terminal transcript resets partial, old utterance cannot replace newer speech", async t => {
     const { start, feed } = await mount(t)
     const socket = await start()
-    await feed(1920, 0.013)
-    const utterance_id = socket.sent.at(-2).utterance_id
+    await feed(240, 0.14)
+    const utterance_id = socket.sent.find(event => event.type === "audio_start").utterance_id
     assert.ok(utterance_id)
     await socket.receive({ type: "transcript", text: "开", utterance_id })
     assert.match(bar().textContent, /开/)
-    await feed(24000, 0)
+    await feed(500, 0)
     await socket.receive({ type: "transcript", empty: true, final: true, utterance_id })
     assert.equal(bar().textContent, "")
-    await feed(1920, 0.25)
+    await feed(240, 0.25)
     await socket.receive({ type: "transcript", text: "旧", utterance_id })
     assert.equal(bar().textContent, "")
   })

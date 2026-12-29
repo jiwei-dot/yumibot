@@ -13,8 +13,10 @@ interface Capture {
 export function pcmCapture(rate: number, events: Capture) {
   let phase = 0, sum = 0, count = 0, used = 0
   let chunk = new Int16Array(chunkSize)
-  const history = new Int16Array(sampleRate * 0.24)
+  // Retain the 240 ms lead-in while confirming up to 110 ms of onset.
+  const history = new Int16Array(sampleRate * 0.36)
   let write = 0, buffered = 0
+  let noiseFloor = 0.008
   let speaking = false, voiced = 0, quiet = 0, meter = 0, level = 0
 
   function emit(sample: number) {
@@ -27,7 +29,7 @@ export function pcmCapture(rate: number, events: Capture) {
   }
 
   function finish(commit: boolean) {
-    if (speaking && commit) {
+    if (speaking && commit && voiced * 1000 >= rate * 180) {
       if (used) events.onAudio(chunk.slice(0, used).buffer)
       events.onSpeechEnd()
     }
@@ -48,10 +50,13 @@ export function pcmCapture(rate: number, events: Capture) {
       events.onLevel(level < 0.005 ? 0 : level)
       meter = 0
     }
-    if (rms > 0.012) {
+    const startThreshold = Math.max(0.024, noiseFloor * 3)
+    const keepThreshold = Math.max(0.015, noiseFloor * 1.9)
+    if (rms > (speaking ? keepThreshold : startThreshold)) {
+      if (!voiced) buffered = Math.min(buffered, sampleRate * 0.24)
       quiet = 0
       voiced += samples.length
-      if (!speaking) {
+      if (!speaking && voiced * 1000 >= rate * 110) {
         speaking = true
         events.onSpeechStart()
         // Flush the ring chronologically before any samples from the triggering block.
@@ -59,12 +64,15 @@ export function pcmCapture(rate: number, events: Capture) {
           emit(history[(write + history.length - buffered) % history.length])
           buffered--
         }
-        if (used) {
-          events.onAudio(chunk.slice(0, used).buffer)
-          used = 0
-        }
       }
-    } else if (speaking) quiet += samples.length
+    } else if (speaking) {
+      quiet += samples.length
+    } else {
+      voiced = 0
+      // Learn only from idle blocks. Follow a quieter room quickly and rising noise slowly.
+      const seconds = rms < noiseFloor ? 0.08 : 0.6
+      noiseFloor += (rms - noiseFloor) * (1 - Math.exp(-samples.length / (rate * seconds)))
+    }
 
     for (const value of samples) {
       sum += value
@@ -171,7 +179,17 @@ export function microphone(events: Capture, suppress: () => boolean) {
         if (enabled && !closed && !suppress()) capture?.push(samples)
       })
       if (closed) return disconnect()
-      source.connect(node)
+      if (context.createBiquadFilter) {
+        const high = context.createBiquadFilter()
+        high.type = "highpass"
+        high.frequency.value = 180
+        const low = context.createBiquadFilter()
+        low.type = "lowpass"
+        low.frequency.value = 3800
+        source.connect(high).connect(low).connect(node)
+      } else {
+        source.connect(node)
+      }
       node.connect(context.destination) // Both processors leave the output silent.
     } catch (error) {
       if (closed) return
