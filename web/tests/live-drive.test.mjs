@@ -9,11 +9,11 @@ const click = { type: "hud", kind: "click", x: 625, y: 201, box: [500, 100, 730,
 const controls = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
 
 test("Live Voice in Desktop Theater", async t => {
-  const { window, server, createRoot, find, byName, press, key } = await mounted(t)
+  const { window, server, createRoot, find, byName, press, key, action, input } = await mounted(t)
   const { DesktopTheater } = await server.ssrLoadModule("/src/components/sandbox/DesktopTheater.tsx")
   const { pcmCapture } = await server.ssrLoadModule("/src/lib/liveAudio.ts")
   const slot = name => find(`[data-slot="${name}"]`)
-  const bar = () => slot("live-bar")
+  const bar = () => slot("command-capsule")
   const hud = () => slot("desktop-hud")
   const toggle = () => press(byName("Live Voice"))
   const escape = () => key(document.activeElement, "Escape")
@@ -22,24 +22,36 @@ test("Live Voice in Desktop Theater", async t => {
     window.dispatchEvent(new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true }))
   })
 
-  await t.test("44.1 kHz PCM keeps fractional frames, clamps samples and commits after 750 ms", () => {
-    const chunks = [], events = []
-    const pcm = pcmCapture(44100, {
-      onSpeechStart: () => events.push("start"), onSpeechEnd: () => events.push("end"),
-      onAudio: data => chunks.push(new Int16Array(data)), onLevel() {},
-    })
-    pcm.push(new Float32Array(4410))
-    assert.deepEqual(events, [])
-    for (let i = 0; i < 120; i++) pcm.push(new Float32Array(441).fill(i % 2 ? -1 : 1))
-    assert.equal(chunks.length, 10)
-    assert.ok(chunks.every(chunk => chunk.length === 1920))
-    assert.equal(chunks[0][0], 32767)
-    assert.equal(chunks[0][160], -32768)
-    pcm.push(new Float32Array(33074))
-    assert.deepEqual(events, ["start"])
-    pcm.push(new Float32Array(1))
-    assert.deepEqual(events, ["start", "end"])
-    assert.equal(chunks.reduce((total, chunk) => total + chunk.length, 0), 31200)
+  function phase(expected) {
+    assert.equal(slot("iridescent-frame").dataset.phase, expected)
+    assert.equal(slot("iridescent-viewport").dataset.phase, expected)
+  }
+
+  await t.test("44.1 kHz ring keeps only 240 ms in order, streams clamped 40 ms frames, commits short and long speech", () => {
+    for (const [seconds, silence] of [[1, 0.5], [2, 0.65]]) {
+      const chunks = [], events = []
+      const pcm = pcmCapture(44100, {
+        onSpeechStart: () => events.push("start"), onSpeechEnd: () => events.push("end"),
+        onAudio(data) {
+          assert.deepEqual(events, ["start"])
+          chunks.push(new Int16Array(data))
+        }, onLevel() {},
+      })
+      for (let i = 0; i < 30; i++) pcm.push(new Float32Array(441).fill(i / 10000))
+      assert.deepEqual(events, [])
+      for (let i = 0; i < seconds * 100; i++) pcm.push(new Float32Array(441).fill(i % 2 ? -1 : 1))
+      assert.equal(chunks.length, 6 + seconds * 25)
+      assert.ok(chunks.every(chunk => chunk.length === 640))
+      assert.equal(chunks[0][0], Math.round(6 / 10000 * 32768))
+      assert.equal(chunks[5][639], Math.round(29 / 10000 * 32768))
+      assert.equal(chunks[6][0], 32767)
+      assert.equal(chunks[6][160], -32768)
+      pcm.push(new Float32Array(44100 * silence - 1))
+      assert.deepEqual(events, ["start"])
+      pcm.push(new Float32Array(1))
+      assert.deepEqual(events, ["start", "end"])
+      assert.equal(chunks.reduce((total, chunk) => total + chunk.length, 0), 3840 + (seconds + silence) * 16000)
+    }
   })
 
   async function mount(t) {
@@ -99,12 +111,16 @@ test("Live Voice in Desktop Theater", async t => {
     const exit = t.mock.fn()
     const app = createRoot(find("#root"))
     const setCopilotHost = () => {}
+    let connection
+    const reset = t.mock.fn()
     function Harness() {
-      const [interactive, control] = useState(false)
+      const [status, setStatus] = useState("connected")
+      connection = setStatus
+      const [interactive, control] = useState(true)
       const [snipping, setSnipping] = useState(false)
-      const vnc = { interactive, control, connection: "connected", getCanvas: () => canvas }
+      const vnc = { interactive, control, connection: status, getCanvas: () => canvas, setHost: host => { host?.append(canvas) } }
       return createElement(DesktopTheater, {
-        stage: { running: true, vnc }, state: "running", setCopilotHost, snipping, setSnipping, exit,
+        stage: { running: true, vnc }, state: "running", setCopilotHost, snipping, setSnipping, exit, reset,
       })
     }
     await act(async () => app.render(createElement(Harness)))
@@ -114,51 +130,111 @@ test("Live Voice in Desktop Theater", async t => {
       mounted = false
     }
     t.after(unmount)
-    assert.equal(sockets.length + requests.length, 0)
-    assert.equal(bar(), null)
-    async function start(asr = true) {
-      await toggle()
+    assert.equal(sockets.length, 1)
+    assert.equal(requests.length, 0)
+    assert.equal(slot("live-bar"), null)
+    assert.ok(bar().contains(byName("Live Voice")))
+    assert.equal(slot("copilot-host"), null)
+    async function start(asr = true, mic = true) {
       const socket = sockets.at(-1)
       assert.equal(socket.url, "wss://example.org/api/sandbox/live")
-      socket.open()
-      await socket.receive({ type: "state", state: "listening", asr_available: asr, vision_engine: "vision" })
+      await act(async () => socket.open())
+      await socket.receive({ type: "state", state: "idle", asr_available: asr, vision_engine: "vision" })
+      if (mic) await toggle()
       return socket
     }
     return {
+      canvas, reset, connection: value => act(async () => connection(value)),
       sockets, synth, spoken, tracks, contexts, requests, media, feed, exit, recognizers, start, unmount,
       resize(width) { rect = { ...rect, width }; resize.forEach(callback => callback()) },
     }
   }
 
-  await t.test("starts on demand, streams captions, speaks in the right language and stops synchronously", async t => {
-    const { start, requests, contexts, tracks, synth, spoken } = await mount(t)
-    const socket = await start()
-    assert.deepEqual(requests, [{ audio: controls }])
-    assert.deepEqual(socket.sent, [{ type: "set_mode", hands_free: true, voice_out: true }])
-    assert.ok(byName("Mute microphone"))
-    await socket.receive({ type: "transcript", text: "打" })
-    assert.match(bar().textContent, /打/)
-    await socket.receive({ type: "transcript", text: "打开文件", final: true })
-    assert.match(bar().textContent, /打开文件/)
-    await socket.receive({ type: "say", text: "收到" })
-    assert.equal(spoken[0].voice.lang, "zh-CN")
-    assert.match(bar().textContent, /收到/)
-    await press(byName("Disable voice output"))
-    assert.equal(synth.speaking, false)
-    assert.equal(socket.sent.at(-1).voice_out, false)
+  await t.test("silent by default, typing before socket open and voice share one session, Stop only cancels work", async t => {
+    const { start, requests, contexts, tracks, sockets, spoken, unmount } = await mount(t)
+    const command = byName("Live command")
+    assert.equal(command.placeholder, "说或输入指令，直接执行…")
+    phase("ready")
+    await act(async () => command.focus())
+    phase("focused")
+    await input(command, " 打开文件 ")
+    phase("typing")
+    await key(command, "Enter", { isComposing: true })
+    assert.equal(command.value, " 打开文件 ")
+    await key(command, "Enter")
+    const socket = await start(true, false)
+    assert.deepEqual(socket.sent, [{ type: "set_mode", hands_free: false, voice_out: false },
+      { type: "utterance", text: "打开文件" }])
+    assert.equal(command.value, "")
+    await space(document)
+    await release()
+    assert.equal(requests.length, 0)
     await socket.receive({ type: "say", text: "silent" })
-    assert.equal(spoken.length, 1)
-    await press(byName("Enable voice output"))
-    await socket.receive({ type: "say", text: "Ready" })
-    assert.equal(spoken[1].voice.lang, "en-GB")
-    await press(byName("Stop Live"))
+    assert.deepEqual(spoken, [])
+    await toggle()
+    assert.deepEqual(requests, [{ audio: controls }])
+    assert.equal(sockets.length, 1)
+    phase("focused")
+    await socket.receive({ type: "error", message: "old" })
+    await socket.receive({ type: "transcript", text: "打" })
+    assert.equal(bar().textContent, "打")
+    phase("typing")
+    await socket.receive({ type: "transcript", text: "打开文件", final: true })
+    await socket.receive({ type: "state", state: "thinking" })
+    phase("launching")
+    assert.match(bar().textContent, /打开文件/)
+    await socket.receive({ type: "notice", text: "点击搜索框", step: 2, max_steps: 12 })
+    assert.match(bar().textContent, /点击搜索框.*2\/12/)
+    await press(byName("Stop action"))
     assert.deepEqual(socket.sent.at(-1), { type: "interrupt", reason: "stop" })
-    assert.equal(synth.speaking, false)
-    assert.equal(bar(), null)
+    phase("focused")
+    assert.equal(socket.readyState, 1)
+    assert.equal(tracks[0].enabled, true)
+    await unmount()
     assert.equal(socket.readyState, 3)
     assert.equal(socket.onmessage, null)
     assert.equal(contexts[0].close.mock.callCount(), 1)
     assert.equal(tracks[0].stop.mock.callCount(), 1)
+  })
+
+  await t.test("one launch for a multi-step goal, clean completions only, silent ask accepts or declines", async t => {
+    const { start } = await mount(t)
+    const socket = await start(true, false)
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const tick = ms => act(async () => t.mock.timers.tick(ms))
+    await socket.receive({ type: "state", state: "thinking" })
+    phase("launching")
+    await tick(480)
+    await socket.receive({ type: "state", state: "acting" })
+    await tick(100)
+    phase("working")
+    await socket.receive({ type: "notice", done: true, text: "已打开" })
+    await socket.receive({ type: "state", state: "idle" })
+    phase("completing")
+    assert.match(bar().textContent, /已打开/)
+    await tick(2200)
+    phase("ready")
+    assert.equal(bar().textContent, "")
+    await socket.receive({ type: "state", state: "acting" })
+    await socket.receive({ type: "state", state: "idle" })
+    phase("completing")
+    await socket.receive({ type: "state", state: "thinking" })
+    await socket.receive({ type: "error", message: "failed" })
+    await socket.receive({ type: "state", state: "idle" })
+    phase("ready")
+    assert.match(bar().textContent, /failed/)
+    await socket.receive({ type: "notice", text: "继续" })
+    assert.equal(bar().textContent, "继续")
+    for (const approved of [true, false]) {
+      await socket.receive({ type: "ask", action_id: "42", text: "确认提交？" })
+      phase("waiting")
+      assert.match(byName("Confirm action").textContent, /确认提交？/)
+      await press(action(approved ? "确认" : "取消"))
+      assert.deepEqual(socket.sent.at(-1), { type: "confirm", action_id: "42", approved })
+      assert.equal(byName("Confirm action"), null)
+    }
+    await socket.receive({ type: "state", state: "paused" })
+    phase("waiting")
   })
 
   await t.test("HUD follows letterboxing and resizes, preserves cursor, hides on Snip and clears", async t => {
@@ -179,63 +255,114 @@ test("Live Voice in Desktop Theater", async t => {
     }
     const box = slot("hud-box").style
     assert.deepEqual([box.left, box.top, box.width, box.height], ["50%", "10%", "23%", "18%"])
-    await socket.receive({ type: "hud", kind: "cursor", y: 500 })
+    await socket.receive({ type: "hud", kind: "cursor", has_coords: true, y: 500 })
     assert.equal(slot("hud-cursor"), cursor)
     assert.equal(cursor.style.left, "0%")
     assert.equal(slot("hud-ripple"), null)
+    for (const kind of ["scroll", "type_text", "press_key", "click"]) {
+      await socket.receive({ type: "hud", kind, label: "操作" })
+      assert.equal(slot("hud-cursor"), null)
+      assert.equal(slot("hud-ripple"), null)
+      assert.equal(slot("hud-badge").textContent, "操作")
+    }
+    await socket.receive({ type: "hud", kind: "drag", x: 120, y: 200, to_x: 400, to_y: 600 })
+    assert.equal(slot("hud-drag").querySelector("line").getAttribute("x2"), "40%")
     await press(byName("Snip"))
+    assert.equal(socket.sent.at(-1).reason, "snip")
     assert.equal(hud(), null)
     await escape()
+    assert.equal(hud(), null)
+    await socket.receive(click)
     assert.ok(hud())
     await socket.receive({ type: "hud", kind: "clear" })
     assert.equal(hud(), null)
   })
 
-  await t.test("Take Control and first Escape yield immediately, idle Escape exits", async t => {
-    const { start, synth, exit } = await mount(t)
-    const socket = await start()
-    for (const reason of ["take_control", "esc"]) {
-      await socket.receive({ type: "state", state: reason === "esc" ? "thinking" : "acting" })
-      assert.equal(slot("iridescent-viewport").dataset.phase, "working")
+  await t.test("VNC input interrupts synchronously. Lock suppresses takeover, Escape yields before exiting", async t => {
+    const { start, canvas, exit } = await mount(t)
+    const socket = await start(true, false)
+    for (const type of ["pointerdown", "mousedown", "wheel", "keydown"]) {
+      await socket.receive({ type: "state", state: type === "wheel" ? "speaking" : "acting" })
       await socket.receive(click)
-      await socket.receive({ type: "say", text: "Working" })
-      if (reason === "esc") await escape()
-      else await press(byName("Take Control"))
+      const before = socket.sent.length
+      await act(async () => {
+        canvas.dispatchEvent(new Event(type, { bubbles: true }))
+        assert.equal(socket.sent.length, before + 1)
+        assert.deepEqual(socket.sent.at(-1), { type: "interrupt", reason: "human_input" })
+      })
       assert.equal(hud(), null)
-      assert.equal(synth.speaking, false)
-      assert.deepEqual(socket.sent.at(-1), { type: "interrupt", reason })
-      assert.equal(slot("iridescent-viewport").dataset.phase, "ready")
-      assert.equal(exit.mock.callCount(), 0)
+      phase("ready")
     }
+    await press(byName("View Only"))
+    await socket.receive({ type: "state", state: "thinking" })
+    await act(async () => canvas.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })))
+    phase("launching")
+    await escape()
+    assert.equal(socket.sent.at(-1).reason, "esc")
+    assert.equal(exit.mock.callCount(), 0)
     await escape()
     assert.equal(exit.mock.callCount(), 1)
   })
 
-  await t.test("RMS barge-in precedes PCM, silence commits once, mute gates Space and releases on blur", async t => {
-    const { start, feed, tracks, synth } = await mount(t)
+  await t.test("voice output gates speaker bleed, manual interrupts remain immediate", async t => {
+    const { start, feed, spoken, synth, canvas } = await mount(t)
     const socket = await start()
-    await socket.receive({ type: "say", text: "Speaking" })
+    await press(byName("Enable voice output"))
+    synth.speaking = true
+    const before = socket.sent.length
+    await feed(1920, 0.2)
+    assert.equal(socket.sent.length, before)
+    synth.speaking = false
+    await socket.receive({ type: "say", text: "收到" })
+    assert.equal(spoken[0].voice.lang, "zh-CN")
+    const count = socket.sent.length
+    await feed(5760, 0.5)
+    assert.equal(socket.sent.length, count)
+    assert.equal(synth.speaking, true)
+    await act(async () => canvas.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })))
+    assert.equal(synth.speaking, false)
+    assert.equal(socket.sent.at(-1).reason, "human_input")
+    await socket.receive({ type: "say", text: "Ready" })
+    assert.equal(spoken[1].voice.lang, "en-GB")
+    synth.speaking = false
+    await act(async () => spoken[1].onend())
+    await feed(512, 0.2)
+    assert.equal(socket.sent.at(-1).type, "audio_start")
+    await socket.receive({ type: "say", text: "取消" })
+    await press(byName("Disable voice output"))
+    assert.equal(synth.speaking, false)
+    assert.equal(socket.sent.at(-1).voice_out, false)
+  })
+
+  await t.test("RMS barge-in precedes PCM, silence commits once, mute gates Space and releases on blur", async t => {
+    const { start, feed, tracks, synth, canvas } = await mount(t)
+    const socket = await start()
+    await socket.receive({ type: "state", state: "acting" })
     await feed(512, 0.5)
     assert.equal(synth.speaking, false)
-    assert.deepEqual(socket.sent.slice(-2), [{ type: "interrupt", reason: "barge_in" }, { type: "audio_start", sample_rate: 16000 }])
+    const utterance_id = socket.sent.at(-1).utterance_id
+    assert.ok(utterance_id)
+    assert.deepEqual(socket.sent.slice(-2), [{ type: "interrupt", reason: "barge_in" }, { type: "audio_start", utterance_id, sample_rate: 16000 }])
     await feed(5248, 0.5)
     const pcm = socket.sent.at(-1)
     assert.ok(pcm instanceof ArrayBuffer)
-    assert.equal(pcm.byteLength, 3840)
+    assert.equal(pcm.byteLength, 1280)
     assert.equal(new Int16Array(pcm)[0], 16384)
     await feed(36000, 0)
     await feed(36000, 0)
-    assert.deepEqual(socket.sent.at(-1), { type: "audio_commit" })
+    assert.deepEqual(socket.sent.at(-1), { type: "audio_commit", utterance_id })
     assert.equal(socket.sent.filter(e => e.type === "audio_commit").length, 1)
     await act(async () => {
-      byName("Mute microphone").focus()
-      byName("Mute microphone").dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }))
+      byName("Live Voice").focus()
+      byName("Live Voice").dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }))
     })
     assert.equal(document.activeElement, bar())
     const count = socket.sent.length
-    await space(byName("Unmute microphone"))
+    await space(byName("Live Voice"))
     const text = document.createElement("textarea")
-    slot("copilot-host").append(text)
+    bar().append(text)
+    await space(canvas)
+    await space(byName("Live command"))
     await space(text)
     await feed(5760, 0.5)
     assert.equal(tracks[0].enabled, false)
@@ -245,6 +372,7 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(tracks[0].enabled, true)
     await feed(512, 0.5)
     assert.equal(socket.sent.at(-2).reason, "barge_in")
+    assert.notEqual(socket.sent.at(-1).utterance_id, utterance_id)
     await release()
     assert.equal(tracks[0].enabled, false)
     assert.equal(socket.sent.at(-1).type, "audio_commit")
@@ -254,15 +382,15 @@ test("Live Voice in Desktop Theater", async t => {
   })
 
   await t.test("offline ASR uses browser interim and final results, never sends PCM, cleans up on unmount", async t => {
-    const { start, feed, recognizers, unmount, tracks, synth } = await mount(t)
+    const { start, requests, recognizers, unmount, synth } = await mount(t)
     const socket = await start(false)
     const [recognition] = recognizers
     assert.equal(recognition.lang, "zh-CN")
     assert.ok(recognition.continuous && recognition.interimResults)
-    await feed(5760, 0.5)
+    assert.equal(requests.length, 0)
     await recognition.result("列", false)
     assert.match(bar().textContent, /列/)
-    assert.equal(socket.sent.length, 1)
+    assert.equal(socket.sent.length, 2)
     await recognition.result("列出文件", true)
     assert.deepEqual(socket.sent.at(-1), { type: "utterance", text: "列出文件" })
     await socket.receive({ type: "say", text: "OK" })
@@ -270,13 +398,12 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(socket.readyState, 3)
     assert.equal(synth.speaking, false)
     assert.equal(recognition.abort.mock.callCount(), 1)
-    assert.equal(tracks[0].stop.mock.callCount(), 1)
     await recognition.result("stale", true)
-    assert.equal(socket.sent.at(-1).reason, "stop")
+    assert.equal(socket.sent.at(-1).reason, "disconnect")
   })
 
   await t.test("the inline AudioWorklet streams mono frames and releases its module and port", async t => {
-    const { start, contexts } = await mount(t)
+    const { start, contexts, unmount } = await mount(t)
     let url, Processor
     window.AudioContext.prototype.audioWorklet = {
       async addModule(module) {
@@ -305,9 +432,9 @@ test("Live Voice in Desktop Theater", async t => {
     await act(async () => {
       for (let i = 0; i < 48; i++) worklet.process([[new Float32Array(128).fill(0.25)]])
     })
-    assert.equal(socket.sent.at(-1).byteLength, 3840)
+    assert.equal(socket.sent.at(-1).byteLength, 1280)
     assert.equal(new Int16Array(socket.sent.at(-1))[0], 8192)
-    await toggle()
+    await unmount()
     assert.equal(port.close.mock.callCount(), 1)
   })
 
@@ -316,7 +443,7 @@ test("Live Voice in Desktop Theater", async t => {
     const socket = await start()
     await feed(512, 0.75)
     await socket.receive({ type: "state", state: "listening", asr_available: false })
-    await press(byName("Mute microphone"))
+    await press(byName("Live Voice"))
     assert.equal(recognizers[0].abort.mock.callCount(), 1)
     await space(document)
     const recognition = recognizers[1]
@@ -345,7 +472,8 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(hud().style.opacity, "0")
     await act(async () => timers.get(1800)())
     assert.equal(hud(), null)
-    await press(byName("Take Control"))
+    await socket.receive({ type: "state", state: "acting" })
+    await press(byName("Stop action"))
     await socket.receive({ ...click, control_epoch: 7 })
     await socket.receive({ type: "say", text: "old", control_epoch: 7 })
     assert.equal(hud(), null)
@@ -359,29 +487,81 @@ test("Live Voice in Desktop Theater", async t => {
     media.getUserMedia = async () => { throw new DOMException("Denied", "NotAllowedError") }
     const socket = await start()
     assert.match(bar().textContent, /Microphone access denied/)
-    await act(async () => socket.onclose())
-    assert.match(bar().textContent, /disconnected/)
+    await input(byName("Live command"), "继续")
+    await key(byName("Live command"), "Enter")
+    assert.equal(socket.sent.at(-1).text, "继续")
+    assert.equal(bar().textContent, "")
     delete window.webkitSpeechRecognition
-    await start(false)
-    assert.match(bar().textContent, /Speech recognition unavailable/)
+    await socket.receive({ type: "state", asr_available: false })
     await toggle()
-    assert.equal(bar(), null)
+    assert.match(bar().textContent, /Speech recognition unavailable/)
   })
 
-  await t.test("late permission after Stop releases the track and cannot affect the next session", async t => {
-    const { start, media, sockets } = await mount(t)
+  await t.test("a dropped Live socket retries without a permission prompt or stale error", async t => {
+    const { start, requests, sockets } = await mount(t)
+    const old = await start(true, false)
+    const schedule = window.setTimeout.bind(window)
+    let retry
+    t.mock.method(window, "setTimeout", (fn, ms, ...args) => {
+      if (ms !== 1500) return schedule(fn, ms, ...args)
+      retry = fn
+      return 0
+    })
+    await act(async () => old.onclose())
+    assert.match(bar().textContent, /disconnected/)
+    await act(async () => retry())
+    const socket = await start(true, false)
+    assert.equal(sockets.length, 2)
+    assert.equal(requests.length, 0)
+    assert.equal(bar().textContent, "")
+    assert.equal(socket.sent[0].voice_out, false)
+  })
+
+  await t.test("VNC disconnect releases pending permission, reconnect clears errors and opens a fresh silent socket", async t => {
+    const { start, media, connection } = await mount(t)
     const delayed = Promise.withResolvers()
     const stop = t.mock.fn()
-    const original = media.getUserMedia
     media.getUserMedia = () => delayed.promise
-    await toggle()
-    await toggle()
-    assert.equal(sockets[0].readyState, 3)
-    media.getUserMedia = original
-    const socket = await start()
+    const old = await start()
+    await old.receive({ type: "error", message: "old" })
+    await connection("disconnected")
+    assert.equal(old.sent.at(-1).reason, "disconnect")
+    assert.equal(old.readyState, 3)
+    await connection("connected")
+    const socket = await start(true, false)
     await act(async () => delayed.resolve({ getTracks: () => [{ stop }] }))
     assert.equal(stop.mock.callCount(), 1)
     assert.equal(socket.readyState, 1)
-    assert.ok(byName("Mute microphone"))
+    assert.equal(bar().textContent, "")
+    phase("ready")
+  })
+
+  await t.test("empty terminal transcript resets partial, old utterance cannot replace newer speech", async t => {
+    const { start, feed } = await mount(t)
+    const socket = await start()
+    await feed(1920, 0.013)
+    const utterance_id = socket.sent.at(-2).utterance_id
+    assert.ok(utterance_id)
+    await socket.receive({ type: "transcript", text: "开", utterance_id })
+    assert.match(bar().textContent, /开/)
+    await feed(24000, 0)
+    await socket.receive({ type: "transcript", empty: true, final: true, utterance_id })
+    assert.equal(bar().textContent, "")
+    await feed(1920, 0.25)
+    await socket.receive({ type: "transcript", text: "旧", utterance_id })
+    assert.equal(bar().textContent, "")
+  })
+
+  await t.test("Reset waits for Live close before releasing the computer", async t => {
+    const { start, reset } = await mount(t)
+    const socket = await start()
+    await key(byName("Computer actions"), "Enter")
+    await press(find('[role="menuitem"]'))
+    await press(action("Reset"))
+    assert.equal(socket.sent.at(-1).reason, "reset")
+    assert.equal(socket.readyState, 3)
+    assert.equal(reset.mock.callCount(), 0)
+    await act(async () => socket.onclose())
+    assert.equal(reset.mock.callCount(), 1)
   })
 })

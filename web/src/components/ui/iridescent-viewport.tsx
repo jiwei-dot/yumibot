@@ -77,6 +77,7 @@ export function IridescentViewport({ phase }: { phase: VisualPhase }) {
   return (
     <div data-slot="iridescent-viewport" data-phase={phase} aria-hidden="true"
       className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
+      {phase === "waiting" && <div className="absolute inset-0 bg-amber-400/30" style={{ WebkitMaskImage: bloom, maskImage: bloom }} />}
       {active && <Lighting phase={phase} />}
     </div>
   )

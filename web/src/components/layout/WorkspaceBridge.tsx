@@ -1,10 +1,12 @@
 import { createContext, useContext } from "react"
 import type { ProjectedResponse } from "@/api/types"
+import type { VisualPhase } from "@/components/ui/iridescent-frame"
 
 export type DesktopMode = "closed" | "theater" | "pip"
 
 export interface WorkspaceBridgeValue {
   desktopMode: DesktopMode
+  reportChatPhase: (phase: VisualPhase) => void
   copilotHost: HTMLElement | null
   openDesktop: (options?: { interactive?: boolean }) => void
   openFiles: () => void
@@ -19,6 +21,7 @@ const noop = () => {}
 
 export const defaultWorkspaceBridge: WorkspaceBridgeValue = {
   desktopMode: "closed",
+  reportChatPhase: noop,
   copilotHost: null,
   openDesktop: noop,
   openFiles: noop,

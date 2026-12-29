@@ -3,7 +3,7 @@ import { Check, ChevronUp, Orbit } from "lucide-react"
 import { active } from "@/api/events"
 import type { Turn } from "@/api/types"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { IridescentFrame, phaseDuration, type VisualPhase } from "@/components/ui/iridescent-frame"
+import { phaseDuration, type VisualPhase } from "@/components/ui/iridescent-frame"
 import { cn } from "@/lib/utils"
 import { DraftForm } from "./Composer"
 import { deriveTurnView } from "./deriveTurnView"
@@ -12,6 +12,7 @@ import { describe } from "./WorkEntry"
 import type { ComposerDraft } from "./useComposerDraft"
 
 interface Props {
+  onPhase?: (phase: VisualPhase) => void
   draft: ComposerDraft
   roots: Turn[]
   resumed: Set<string>
@@ -96,14 +97,18 @@ export function CopilotPill(props: Props) {
   const activity = details && running && deriveTurnView(running, details).currentActivity
   const waiting = roots.some(turn => turn.status === "waiting_for_user" && !resumed.has(turn.turn_id))
   const { phase, completed, interact, dismiss } = usePillPhase(props, running, waiting)
+  const { onPhase } = props
+  useLayoutEffect(() => { onPhase?.(phase) }, [onPhase, phase])
+  useLayoutEffect(() => () => onPhase?.("ready"), [onPhase])
   const working = phase === "launching" || phase === "working"
   const done = phase === "completing"
   const Icon = done ? Check : Orbit
   const status = working ? activity ? describe(activity).label : "Working…" :
-    done ? completionLabel(completed) : waiting ? "Waiting for you" : "Ready"
+    done ? completionLabel(completed) : waiting ? "Waiting for you" : "Chat"
   return (
-    <IridescentFrame phase={phase} className="pointer-events-auto w-full" innerClassName="p-2">
-      <Collapsible aria-label="Copilot" onClickCapture={done ? dismiss : undefined}>
+    <div data-slot="copilot-panel" data-phase={phase}
+      className="pointer-events-auto max-h-[65dvh] w-full overflow-y-auto rounded-3xl border bg-card p-2 text-card-foreground shadow-xl">
+      <Collapsible defaultOpen aria-label="Copilot" onClickCapture={done ? dismiss : undefined}>
         <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-xl px-2 py-1 text-[13px] font-medium text-card-foreground hover:bg-muted/65">
           <Icon className={cn("size-3.5 shrink-0 text-brand",
             working && "motion-safe:animate-[pulse_2.8s_ease-in-out_infinite]")} />
@@ -116,6 +121,6 @@ export function CopilotPill(props: Props) {
         </CollapsibleContent>
         <DraftForm draft={draft} compact onInteraction={interact} />
       </Collapsible>
-    </IridescentFrame>
+    </div>
   )
 }

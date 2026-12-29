@@ -1,5 +1,5 @@
 const sampleRate = 16000
-const chunkSize = 1920 // 120 ms
+const chunkSize = 640 // 40 ms
 
 interface Capture {
   onSpeechStart: () => void
@@ -13,7 +13,18 @@ interface Capture {
 export function pcmCapture(rate: number, events: Capture) {
   let phase = 0, sum = 0, count = 0, used = 0
   let chunk = new Int16Array(chunkSize)
-  let speaking = false, quiet = 0, meter = 0
+  const history = new Int16Array(sampleRate * 0.24)
+  let write = 0, buffered = 0
+  let speaking = false, voiced = 0, quiet = 0, meter = 0, level = 0
+
+  function emit(sample: number) {
+    chunk[used++] = sample
+    if (used === chunk.length) {
+      events.onAudio(chunk.buffer)
+      chunk = new Int16Array(chunkSize)
+      used = 0
+    }
+  }
 
   function finish(commit: boolean) {
     if (speaking && commit) {
@@ -21,7 +32,8 @@ export function pcmCapture(rate: number, events: Capture) {
       events.onSpeechEnd()
     }
     speaking = false
-    phase = sum = count = used = quiet = meter = 0
+    phase = sum = count = used = quiet = meter = level = 0
+    voiced = write = buffered = 0
     events.onLevel(0)
   }
 
@@ -29,19 +41,30 @@ export function pcmCapture(rate: number, events: Capture) {
     let energy = 0
     for (const value of samples) energy += value * value
     const rms = Math.sqrt(energy / samples.length)
+    const target = Math.min(1, rms * 10)
+    level += (target - level) * (target > level ? 0.6 : 0.18)
     meter += samples.length
     if (meter >= rate / 12) {
-      events.onLevel(Math.min(1, rms * 10))
+      events.onLevel(level < 0.005 ? 0 : level)
       meter = 0
     }
-    if (rms > 0.018) {
+    if (rms > 0.012) {
       quiet = 0
-      if (!speaking) events.onSpeechStart()
-      speaking = true
-    } else {
-      if (!speaking) return
-      quiet += samples.length
-    }
+      voiced += samples.length
+      if (!speaking) {
+        speaking = true
+        events.onSpeechStart()
+        // Flush the ring chronologically before any samples from the triggering block.
+        while (buffered > 0) {
+          emit(history[(write + history.length - buffered) % history.length])
+          buffered--
+        }
+        if (used) {
+          events.onAudio(chunk.slice(0, used).buffer)
+          used = 0
+        }
+      }
+    } else if (speaking) quiet += samples.length
 
     for (const value of samples) {
       sum += value
@@ -49,15 +72,17 @@ export function pcmCapture(rate: number, events: Capture) {
       phase += sampleRate
       if (phase < rate) continue
       phase -= rate
-      chunk[used++] = Math.max(-32768, Math.min(32767, Math.round(sum / count * 32768)))
+      const pcm = Math.max(-32768, Math.min(32767, Math.round(sum / count * 32768)))
       sum = count = 0
-      if (used === chunk.length) {
-        events.onAudio(chunk.buffer)
-        chunk = new Int16Array(chunkSize)
-        used = 0
+      if (speaking) emit(pcm)
+      else {
+        history[write] = pcm
+        write = (write + 1) % history.length
+        buffered = Math.min(history.length, buffered + 1)
       }
     }
-    if (quiet >= rate * 0.75) finish(true)
+    const silence = 0.5 + 0.15 * Math.min(1, Math.max(0, voiced / rate - 1))
+    if (quiet >= rate * silence) finish(true)
   }
   return { push, finish }
 }
@@ -100,7 +125,7 @@ async function processor(context: AudioContext, push: (samples: Float32Array) =>
   return node
 }
 
-export function microphone(events: Capture) {
+export function microphone(events: Capture, suppress: () => boolean) {
   let stream: MediaStream | undefined
   let context: AudioContext | undefined
   let source: MediaStreamAudioSourceNode | undefined
@@ -142,7 +167,9 @@ export function microphone(events: Capture) {
       stream.getTracks().forEach(track => { track.enabled = enabled })
       capture = pcmCapture(context.sampleRate, events)
       source = context.createMediaStreamSource(stream)
-      node = await processor(context, samples => { if (enabled && !closed) capture?.push(samples) })
+      node = await processor(context, samples => {
+        if (enabled && !closed && !suppress()) capture?.push(samples)
+      })
       if (closed) return disconnect()
       source.connect(node)
       node.connect(context.destination) // Both processors leave the output silent.
@@ -152,7 +179,7 @@ export function microphone(events: Capture) {
       events.onError((error as Error).name === "NotAllowedError" ? "Microphone access denied" : "Microphone unavailable")
     }
   }
-  void start()
+  queueMicrotask(() => { if (!closed) void start() })
   return {
     stop,
     setEnabled(value: boolean, commit = false) {
@@ -180,12 +207,12 @@ export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onEr
   onText: (text: string, final: boolean) => void
 }) {
   const api = window as Window & { SpeechRecognition?: new () => Recognition; webkitSpeechRecognition?: new () => Recognition }
-  const Constructor = api.SpeechRecognition ?? api.webkitSpeechRecognition
   let current: Recognition | undefined
   let restart: number | undefined
   let enabled = false
 
   function listen() {
+    const Constructor = api.SpeechRecognition ?? api.webkitSpeechRecognition
     if (!Constructor) {
       events.onError("Speech recognition unavailable")
       return
@@ -237,7 +264,7 @@ export function browserRecognition(events: Pick<Capture, "onSpeechStart" | "onEr
   }
 }
 
-export function speak(text: string) {
+export function speak(text: string, ended: () => void) {
   const synth = window.speechSynthesis
   if (!synth || !window.SpeechSynthesisUtterance) return false
   const utterance = new window.SpeechSynthesisUtterance(text)
@@ -245,6 +272,7 @@ export function speak(text: string) {
   const voices = synth.getVoices?.() ?? []
   utterance.voice = voices.find(v => v.lang === utterance.lang) ??
     voices.find(v => v.lang.startsWith(utterance.lang.slice(0, 2))) ?? null
+  utterance.onend = utterance.onerror = ended
   synth.speak(utterance)
   return true
 }

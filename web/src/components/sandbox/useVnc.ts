@@ -10,7 +10,7 @@ function release(rfb: RFB) {
   rfb.viewOnly = true
 }
 
-export function useVnc(active: boolean) {
+export function useVnc(active: boolean, enabled: boolean, control: (enabled: boolean) => void) {
   const client = useRef<RFB | null>(null)
   const retries = useRef(0)
   const [parking] = useState(() => document.createElement("div"))
@@ -20,7 +20,7 @@ export function useVnc(active: boolean) {
     return element
   })
   const [connection, setConnection] = useState<Connection>("connecting")
-  const [interactive, setInteractive] = useState(false)
+  const interactive = active && enabled && connection === "connected"
   const [attempt, setAttempt] = useState(0)
 
   const setHost = useCallback((host: HTMLDivElement | null) => {
@@ -38,7 +38,6 @@ export function useVnc(active: boolean) {
   }, [])
 
   useEffect(() => {
-    setInteractive(false)
     setConnection("connecting")
     if (!active) {
       retries.current = 0
@@ -55,7 +54,6 @@ export function useVnc(active: boolean) {
       if (disposed || timer !== undefined) return
       if (client.current) release(client.current)
       client.current = null
-      setInteractive(false)
       setConnection("disconnected")
       const delay = backoff[retries.current++]
       if (delay) timer = window.setTimeout(() => setAttempt(n => n + 1), delay)
@@ -97,20 +95,14 @@ export function useVnc(active: boolean) {
     }
   }, [active, attempt, screen, reconnect])
 
-  const control = useCallback((enabled: boolean) => {
+  useLayoutEffect(() => {
     const rfb = client.current
-    if (!rfb || connection !== "connected") return
-    if (enabled) rfb.viewOnly = false
-    else release(rfb)
-    setInteractive(enabled)
-  }, [connection])
-
-  useLayoutEffect(() => { if (interactive) client.current?.focus() }, [interactive])
-
-  const setResizeEnabled = useCallback((enabled: boolean) => {
-    const rfb = client.current
-    if (rfb && rfb.resizeSession !== enabled) rfb.resizeSession = enabled && !rfb.viewOnly
-  }, [])
+    if (!rfb) return
+    if (!interactive) return release(rfb)
+    rfb.viewOnly = false
+    rfb.resizeSession = true
+    rfb.focus()
+  }, [interactive])
 
   // Reset must wait for the server to release the VNC activity hold.
   function whenDisconnected() {
@@ -123,7 +115,7 @@ export function useVnc(active: boolean) {
 
   return {
     setHost, getCanvas: () => screen.querySelector("canvas"), connection, interactive,
-    control, setResizeEnabled, reconnect, whenDisconnected,
+    control, reconnect, whenDisconnected,
   }
 }
 

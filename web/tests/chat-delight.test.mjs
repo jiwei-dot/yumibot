@@ -72,7 +72,7 @@ test("chat and Theater share one conversation", async t => {
     return { render, host, sockets, frame, history, send, upload, quota, bridge, snip: f => act(async () => snip(f)) }
   }
 
-  const phase = host => host.querySelector('[data-slot="iridescent-frame"]').dataset.phase
+  const phase = host => host.querySelector('[data-slot="copilot-panel"]').dataset.phase
   const tick = (t, ms) => act(async () => t.mock.timers.tick(ms))
 
   await t.test("completed history stays quiet, focus listens, continued input postpones settling and blur clears it", async t => {
@@ -80,7 +80,7 @@ test("chat and Theater share one conversation", async t => {
     const { host } = await mount(t, [root], { theater: true })
     const text = host.querySelector("textarea")
     assert.equal(phase(host), "ready")
-    assert.equal(host.querySelector('[role="status"]').textContent, "Ready")
+    assert.equal(host.querySelector('[role="status"]').textContent, "Chat")
     assert.equal(host.querySelector(".shimmer"), null)
     await act(async () => text.focus())
     assert.equal(phase(host), "focused")
@@ -268,12 +268,12 @@ test("chat and Theater share one conversation", async t => {
     const { DesktopTheater } = await server.ssrLoadModule("/src/components/sandbox/DesktopTheater.tsx")
     const app = createRoot(find("#root"))
     t.after(() => act(async () => app.unmount()))
-    let host, vncHost
+    let host, vncHost, chatPhase = "ready"
     const setHost = node => { vncHost = node }
     const render = (interactive = false, snipping = false, connection = "connected") => act(async () => {
       app.render(createElement(DesktopTheater, {
         stage: { running: true, vnc: { interactive, connection, setHost, getCanvas: () => null } },
-        state: "running", snipping, setCopilotHost: node => { host = node },
+        state: "running", snipping, chatPhase, setCopilotHost: node => { host = node },
       }))
     })
     const glow = () => find('[data-slot="iridescent-viewport"]')
@@ -281,14 +281,18 @@ test("chat and Theater share one conversation", async t => {
     assert.equal(glow().getAttribute("aria-hidden"), "true")
     assert.ok(glow().classList.contains("pointer-events-none"))
     assert.equal(glow().children.length, 0)
-    const pill = document.createElement("div")
-    pill.dataset.phase = "launching"
-    await act(async () => { host.append(pill) })
+    assert.equal(host, undefined)
+    await press(byName("Chat"))
+    assert.ok(host)
+    chatPhase = "launching"
+    await render()
+    assert.equal(find('[data-slot="iridescent-frame"]').dataset.phase, "launching")
     assert.equal(glow().dataset.phase, "launching")
     assert.ok(glow().classList.contains("z-10"))
     assert.equal(glow().querySelectorAll('[style*="conic-gradient"]').length, 2)
     assert.ok(glow().querySelector('[style*="mask-composite: exclude"]'))
-    await act(async () => { pill.dataset.phase = "working" })
+    chatPhase = "working"
+    await render()
     assert.equal(glow().dataset.phase, "working")
     const lighting = glow().firstElementChild
     await render(true)
@@ -306,9 +310,10 @@ test("chat and Theater share one conversation", async t => {
     assert.equal(glow(), null)
     await render()
     assert.equal(glow().dataset.phase, "working")
-    await act(async () => { pill.dataset.phase = "completing" })
+    chatPhase = "completing"
+    await render()
     assert.equal(glow().dataset.phase, "completing")
-    await act(async () => { pill.remove() })
+    await press(byName("Chat"))
     assert.equal(glow().children.length, 0)
   })
 
@@ -396,7 +401,6 @@ test("chat and Theater share one conversation", async t => {
     assert.match(find("article").textContent, /Sign in.*Complete login/)
     await press(action("Take over desktop"))
     assert.deepEqual(bridge.takeOver.mock.calls[0].arguments, ["root"])
-    await press(host.querySelector("[aria-expanded]"))
     assert.match(host.textContent, /Waiting for you/)
     const post = Promise.withResolvers()
     send.mock.mockImplementationOnce(() => {
@@ -420,21 +424,21 @@ test("chat and Theater share one conversation", async t => {
 
   await t.test("a stale post-send snapshot cannot reopen an accepted handoff, and Stop cancels the resumed root", async t => {
     const { send, host, history } = await mount(t, [waiting], { theater: true })
-    const frame = () => host.querySelector('[data-slot="iridescent-frame"]')
-    assert.equal(frame().dataset.tone, "waiting")
+    const frame = () => host.querySelector('[data-slot="copilot-panel"]')
+    assert.equal(frame().dataset.phase, "waiting")
     const resumed = { turn_id: "resumed", status: "running", resume_of_turn_id: "root" }
     send.mock.mockImplementationOnce(async () => ({ turn: resumed }))
     await press(action("I'm done, continue"))
     assert.equal(history.mock.callCount(), 2)
     assert.ok(!action("I'm done, continue"))
     assert.match(find("article").textContent, /Continued/)
-    assert.equal(frame().dataset.tone, "working")
+    assert.equal(frame().dataset.phase, "launching")
     const cancel = t.mock.method(api, "cancel", async () => {})
     history.mock.mockImplementationOnce(async () => ({ turns: [waiting, { ...resumed, status: "canceled" }] }))
     await press(host.querySelector('[aria-label="Stop"]'))
     assert.deepEqual(cancel.mock.calls[0].arguments, ["resumed"])
-    assert.match(host.textContent, /Ready/)
-    assert.equal(frame().dataset.tone, "ready")
+    assert.match(host.textContent, /Chat/)
+    assert.equal(frame().dataset.phase, "ready")
   })
 
   await t.test("desktop opt-out and failed resume leave the handoff retryable", async t => {
@@ -511,6 +515,7 @@ test("chat and Theater share one conversation", async t => {
     assert.match(host.textContent, /Done/)
     await press(host.querySelector("[aria-expanded]"))
     assert.equal(phase(host), "ready")
+    await press(host.querySelector("[aria-expanded]"))
     assert.match(host.textContent, /Do it.*Finished/)
     await render(true, { ...config, policy: { ...config.policy, show_execution_details: false } })
     assert.equal(sockets[0].onmessage, null)

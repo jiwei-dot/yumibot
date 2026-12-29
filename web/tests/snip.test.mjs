@@ -66,7 +66,7 @@ test("region snip", async t => {
     assert.equal(client.resizeSession, true)
 
     await t.test("Snip releases control, Escape and pointercancel abort without leaving Theater", async () => {
-      const host = () => find('[data-slot="copilot-host"]')
+      const host = () => find('[data-slot="iridescent-frame"]')
       assert.equal(host().parentElement.hidden, false)
       await press(byName("Snip"))
       assert.equal(host().parentElement.hidden, true)
@@ -77,6 +77,8 @@ test("region snip", async t => {
       assert.equal(overlay(), null)
       assert.equal(host().parentElement.hidden, false)
       assert.equal(bridge.desktopMode, "theater")
+      assert.equal(client.viewOnly, false)
+      assert.equal(bridge.copilotHost, null)
       await press(byName("Snip"))
       await pointer("pointerdown", 100, 200)
       await pointer("pointercancel", 300, 400)
@@ -104,8 +106,10 @@ test("region snip", async t => {
       assert.ok(received[0] instanceof File)
       assert.equal(received[0].type, "image/png")
       assert.match(received[0].name, /^desktop-\d+\.png$/)
-      assert.equal(client.viewOnly, true)
-      assert.equal(client.resizeSession, false)
+      assert.equal(client.viewOnly, false)
+      assert.equal(client.resizeSession, true)
+      assert.equal(byName("Chat").getAttribute("aria-expanded"), "true")
+      assert.ok(bridge.copilotHost)
     })
 
     await t.test("a pending PNG cannot be attached to a newly selected chat", async () => {
