@@ -224,7 +224,7 @@ func (d *desktop) execute(ctx context.Context, a contract.DesktopAction) error {
 	if a.X < 0 || a.X > 1000 || a.Y < 0 || a.Y > 1000 {
 		return errInvalidAction
 	}
-	args := []string{"mousemove", "--sync", pixel(a.X, d.width), pixel(a.Y, d.height)}
+	args := []string{"mousemove", pixel(a.X, d.width), pixel(a.Y, d.height)}
 	switch a.Kind {
 	case contract.DesktopClick:
 		args = append(args, "click", "1")
@@ -237,7 +237,7 @@ func (d *desktop) execute(ctx context.Context, a contract.DesktopAction) error {
 		if a.ToX < 0 || a.ToX > 1000 || a.ToY < 0 || a.ToY > 1000 {
 			return errInvalidAction
 		}
-		args = append(args, "mousedown", "1", "mousemove", "--sync", pixel(a.ToX, d.width), pixel(a.ToY, d.height), "mouseup", "1")
+		args = append(args, "mousedown", "1", "mousemove", pixel(a.ToX, d.width), pixel(a.ToY, d.height), "mouseup", "1")
 	case contract.DesktopScroll:
 		if a.X == 0 && a.Y == 0 {
 			args = nil

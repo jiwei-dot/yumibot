@@ -94,12 +94,12 @@ func TestDesktopActions(t *testing.T) {
 		action  contract.DesktopAction
 		command string
 	}{
-		{"click", contract.DesktopAction{Kind: contract.DesktopClick, X: 500, Y: 250}, "mousemove --sync 800 225 click 1"},
-		{"double", contract.DesktopAction{Kind: contract.DesktopDoubleClick, X: 1000, Y: 1000}, "mousemove --sync 1599 899 click --repeat 2 --delay 80 1"},
-		{"right", contract.DesktopAction{Kind: contract.DesktopRightClick, X: 1, Y: 5}, "mousemove --sync 2 5 click 3"},
-		{"move", contract.DesktopAction{Kind: contract.DesktopMove}, "mousemove --sync 0 0"},
-		{"drag", contract.DesktopAction{Kind: contract.DesktopDrag, X: 250, Y: 500, ToX: 1000, ToY: 1}, "mousemove --sync 400 450 mousedown 1 mousemove --sync 1599 1 mouseup 1"},
-		{"scroll down", contract.DesktopAction{Kind: contract.DesktopScroll, Y: 500, DeltaY: 20}, "mousemove --sync 0 450 click --repeat 12 5"},
+		{"click", contract.DesktopAction{Kind: contract.DesktopClick, X: 500, Y: 250}, "mousemove 800 225 click 1"},
+		{"double", contract.DesktopAction{Kind: contract.DesktopDoubleClick, X: 1000, Y: 1000}, "mousemove 1599 899 click --repeat 2 --delay 80 1"},
+		{"right", contract.DesktopAction{Kind: contract.DesktopRightClick, X: 1, Y: 5}, "mousemove 2 5 click 3"},
+		{"move", contract.DesktopAction{Kind: contract.DesktopMove}, "mousemove 0 0"},
+		{"drag", contract.DesktopAction{Kind: contract.DesktopDrag, X: 250, Y: 500, ToX: 1000, ToY: 1}, "mousemove 400 450 mousedown 1 mousemove 1599 1 mouseup 1"},
+		{"scroll down", contract.DesktopAction{Kind: contract.DesktopScroll, Y: 500, DeltaY: 20}, "mousemove 0 450 click --repeat 12 5"},
 		{"scroll up", contract.DesktopAction{Kind: contract.DesktopScroll, DeltaY: -3}, "click --repeat 3 4"},
 		{"scroll minimum", contract.DesktopAction{Kind: contract.DesktopScroll, DeltaY: 1}, "click --repeat 1 5"},
 		{"keys", contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{"ctrl", "Shift_L", "t"}}, "key --clearmodifiers ctrl+Shift_L+t"},
@@ -158,7 +158,7 @@ func TestDesktopEpochs(t *testing.T) {
 	check(contract.DesktopActionResult{Applied: true, Width: 1200, Height: 900, ScreenEpoch: 3})
 	queries = f.queries
 	check(contract.DesktopActionResult{Stale: true, Reason: "stale screen_epoch", ScreenEpoch: 3})
-	if queries != f.queries || len(f.commands) != 1 || !slices.Equal(f.commands[0], strings.Fields("mousemove --sync 600 450 click 1")) {
+	if queries != f.queries || len(f.commands) != 1 || !slices.Equal(f.commands[0], strings.Fields("mousemove 600 450 click 1")) {
 		t.Fatal(f.commands)
 	}
 	var frame contract.DesktopFrame
