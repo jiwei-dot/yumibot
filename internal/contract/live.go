@@ -3,11 +3,13 @@ package contract
 import "context"
 
 // DesktopFrame is a resized JPEG snapshot of the sandbox X11 display paired
-// with a monotonically increasing screen_epoch so stale coordinates can be rejected.
+// with a monotonically increasing screen_epoch and frame_hash so stale
+// coordinates and real visual transitions can be detected reliably.
 type DesktopFrame struct {
 	Width       int    `json:"width"`
 	Height      int    `json:"height"`
 	ScreenEpoch int64  `json:"screen_epoch"`
+	FrameHash   string `json:"frame_hash,omitempty"`
 	ImageJPEG   []byte `json:"image_jpeg"`
 }
 
@@ -66,32 +68,46 @@ const (
 	LiveThinking  LiveState = "thinking"
 	LiveActing    LiveState = "acting"
 	LiveSpeaking  LiveState = "speaking"
+	LiveWaiting   LiveState = "waiting"
 	LivePaused    LiveState = "paused"
 )
 
 // LiveClientEvent is a JSON control message sent from the browser over /api/sandbox/live.
 // Binary WebSocket frames on the same socket carry raw 16 kHz mono PCM16 audio chunks.
 type LiveClientEvent struct {
-	Type       string `json:"type"` // audio_start | audio_commit | utterance | interrupt | set_mode
-	SampleRate int    `json:"sample_rate,omitempty"`
-	Text       string `json:"text,omitempty"`
-	Reason     string `json:"reason,omitempty"` // barge_in | esc | take_control | stop
-	HandsFree  *bool  `json:"hands_free,omitempty"`
-	VoiceOut   *bool  `json:"voice_out,omitempty"`
+	Type        string `json:"type"` // audio_start | audio_commit | utterance | interrupt | set_mode | confirm
+	UtteranceID string `json:"utterance_id,omitempty"`
+	SampleRate  int    `json:"sample_rate,omitempty"`
+	Text        string `json:"text,omitempty"`
+	Reason      string `json:"reason,omitempty"` // barge_in | esc | take_control | human_input | stop | disconnect | snip | reset
+	HandsFree   *bool  `json:"hands_free,omitempty"`
+	VoiceOut    *bool  `json:"voice_out,omitempty"`
+	ActionID    string `json:"action_id,omitempty"`
+	Approved    *bool  `json:"approved,omitempty"`
 }
 
 // LiveServerEvent is a sanitized C5 JSON event pushed to the browser over /api/sandbox/live.
 type LiveServerEvent struct {
-	Type         string    `json:"type"` // state | transcript | hud | say | error
+	Type         string    `json:"type"` // state | transcript | hud | notice | ask | say | error
 	State        LiveState `json:"state,omitempty"`
 	ControlEpoch int64     `json:"control_epoch,omitempty"`
 	ASRAvailable *bool     `json:"asr_available,omitempty"`
 	VisionEngine string    `json:"vision_engine,omitempty"`
+	UtteranceID  string    `json:"utterance_id,omitempty"`
 	Text         string    `json:"text,omitempty"`
 	Final        bool      `json:"final,omitempty"`
-	Kind         string    `json:"kind,omitempty"` // cursor | click | double_click | right_click | scroll | highlight | clear
+	Empty        bool      `json:"empty,omitempty"`
+	Step         int       `json:"step,omitempty"`
+	MaxSteps     int       `json:"max_steps,omitempty"`
+	Done         bool      `json:"done,omitempty"`
+	Goal         string    `json:"goal,omitempty"`
+	ActionID     string    `json:"action_id,omitempty"`
+	Kind         string    `json:"kind,omitempty"` // cursor | click | double_click | right_click | drag | scroll | highlight | clear
+	HasCoords    bool      `json:"has_coords,omitempty"`
 	X            int       `json:"x,omitempty"`
 	Y            int       `json:"y,omitempty"`
+	ToX          int       `json:"to_x,omitempty"`
+	ToY          int       `json:"to_y,omitempty"`
 	Box          []int     `json:"box,omitempty"` // optional [x1, y1, x2, y2] in [0..1000]
 	Label        string    `json:"label,omitempty"`
 	Code         string    `json:"code,omitempty"`
