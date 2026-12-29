@@ -162,6 +162,29 @@ func TestVisionIgnoresAmbientSpeechSilently(t *testing.T) {
 	}
 }
 
+func TestVisionForegroundAppInstructions(t *testing.T) {
+	for _, rule := range []string{
+		"already in the foreground, never call open_app",
+		"interact directly in Step 1",
+		`press_key ["ctrl+l"], type_text`,
+		"bring a hidden or background window forward",
+	} {
+		if !strings.Contains(instructions, rule) {
+			t.Errorf("missing app instruction %q", rule)
+		}
+	}
+}
+
+func TestVisionProxyTimeouts(t *testing.T) {
+	transport, ok := proxyClient.Transport.(*http.Transport)
+	if !ok || transport.DialContext == nil {
+		t.Fatalf("expected custom dialer on vision transport %T", proxyClient.Transport)
+	}
+	if transport.ResponseHeaderTimeout != 6*time.Second || proxyClient.Timeout != 12*time.Second {
+		t.Fatalf("vision timeouts: headers %v, total %v", transport.ResponseHeaderTimeout, proxyClient.Timeout)
+	}
+}
+
 func TestVisionFinalLaunchUsesVerifiedFocus(t *testing.T) {
 	s, desktop, _, err := runVisionDecision(t, "帮我把浏览器打开吧", `{"actions":[{"action":"open_app","app":"browser"}],"done":true}`)
 	if err != nil || len(desktop.actions) != 1 || desktop.captures.Load() != 1 {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +28,8 @@ type desktopOps interface {
 	capture(context.Context, *captureWorker, int) (capturedFrame, error)
 	xdotool(context.Context, ...string) error
 	clipboard(context.Context, string) error
-	visibleWindow(context.Context, string) (string, error)
-	focused(context.Context, string) bool
+	visibleWindows(context.Context, string) ([]string, error)
+	focusedWindow(context.Context) string
 	launch(context.Context, string, ...string) error
 }
 
@@ -350,15 +351,26 @@ func (d *desktop) openApp(ctx context.Context, app string) error {
 	for poll.Err() == nil {
 		// A window can vanish during X11 enumeration. Only a successful
 		// search with no matches is grounds to launch a new process.
-		wid, err := d.ops.visibleWindow(poll, class)
-		if err == nil && wid == "" && !launched {
+		windows, err := d.ops.visibleWindows(poll, class)
+		if err == nil && len(windows) == 0 && !launched {
 			if err := d.ops.launch(poll, class, args...); err != nil {
 				return err
 			}
 			launched = true
-		} else if err == nil && wid != "" {
-			err = d.ops.xdotool(poll, "windowactivate", wid, "windowraise", wid, "windowfocus", wid)
-			if err == nil && d.ops.focused(poll, wid) {
+		} else if err == nil && len(windows) > 0 {
+			if !launched && slices.Contains(windows, d.ops.focusedWindow(poll)) {
+				return poll.Err()
+			}
+			// Chrome helpers can share the class but reject focus. Try all
+			// matches, last first, before waiting for another search.
+			for _, wid := range slices.Backward(windows) {
+				if err := poll.Err(); err != nil {
+					return err
+				}
+				err := d.ops.xdotool(poll, "windowactivate", wid, "windowraise", wid, "windowfocus", wid)
+				if err != nil || d.ops.focusedWindow(poll) != wid {
+					continue
+				}
 				if !launched {
 					return poll.Err()
 				}
@@ -366,7 +378,7 @@ func (d *desktop) openApp(ctx context.Context, app string) error {
 				if err := desktopWait(ctx, 250*time.Millisecond); err != nil {
 					return err
 				}
-				if d.ops.focused(ctx, wid) {
+				if d.ops.focusedWindow(ctx) == wid {
 					return ctx.Err()
 				}
 			}
@@ -552,30 +564,38 @@ func (x11Ops) xdotool(ctx context.Context, args ...string) error {
 	return desktopCommand(ctx, "xdotool", args...).Run()
 }
 
-func (x11Ops) visibleWindow(ctx context.Context, class string) (string, error) {
+func (x11Ops) visibleWindows(ctx context.Context, class string) ([]string, error) {
 	out, err := desktopCommand(ctx, "xdotool", "search", "--onlyvisible", "--class", "^"+class+"$").Output()
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 1 && len(exit.Stderr) == 0 {
-			return "", nil // No matches.
+			return nil, nil // No matches.
 		}
-		return "", err
+		return nil, err
 	}
-	wid, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-	if n, err := strconv.ParseUint(wid, 10, 32); err != nil || n == 0 {
-		return "", errors.New("invalid X11 window ID")
+	var windows []string
+	for line := range strings.Lines(string(out)) {
+		wid := strings.TrimSpace(line)
+		if n, err := strconv.ParseUint(wid, 10, 32); err == nil && n != 0 {
+			windows = append(windows, strconv.FormatUint(n, 10))
+		}
 	}
-	return wid, nil
+	if len(windows) == 0 {
+		return nil, errors.New("invalid X11 window ID")
+	}
+	return windows, nil
 }
 
-func (x11Ops) focused(ctx context.Context, wid string) bool {
-	for _, query := range []string{"getactivewindow", "getwindowfocus"} {
-		out, err := desktopCommand(ctx, "xdotool", query).Output()
-		if err != nil || strings.TrimSpace(string(out)) != wid {
-			return false
-		}
+func (x11Ops) focusedWindow(ctx context.Context) string {
+	active, err := desktopCommand(ctx, "xdotool", "getactivewindow").Output()
+	if err != nil {
+		return ""
 	}
-	return true
+	focus, err := desktopCommand(ctx, "xdotool", "getwindowfocus").Output()
+	if err != nil || !bytes.Equal(bytes.TrimSpace(active), bytes.TrimSpace(focus)) {
+		return ""
+	}
+	return string(bytes.TrimSpace(active))
 }
 
 func (x11Ops) launch(ctx context.Context, name string, args ...string) error {

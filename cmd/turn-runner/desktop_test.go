@@ -29,8 +29,8 @@ type fakeDesktop struct {
 	text, hash        string
 	failClipboard     bool
 	onCommand         func(context.Context, []string) error
-	onSearch          func(string) (string, error)
-	onFocus           func(string) bool
+	onSearch          func(string) ([]string, error)
+	onFocus           func() string
 	launches          [][]string
 	launchErr         error
 }
@@ -62,12 +62,12 @@ func (f *fakeDesktop) xdotool(ctx context.Context, args ...string) error {
 	return nil
 }
 
-func (f *fakeDesktop) visibleWindow(_ context.Context, class string) (string, error) {
+func (f *fakeDesktop) visibleWindows(_ context.Context, class string) ([]string, error) {
 	return f.onSearch(class)
 }
 
-func (f *fakeDesktop) focused(_ context.Context, wid string) bool {
-	return f.onFocus(wid)
+func (f *fakeDesktop) focusedWindow(context.Context) string {
+	return f.onFocus()
 }
 
 func (f *fakeDesktop) launch(_ context.Context, name string, args ...string) error {
@@ -293,20 +293,68 @@ func TestDesktopRejectInvalidInput(t *testing.T) {
 	}
 }
 
+func TestDesktopOpenAppMultipleWindows(t *testing.T) {
+	// Only 42 accepts focus. The helper can appear on either side of it.
+	for _, tc := range []struct {
+		name       string
+		windows    []string
+		focus      string
+		wantActive []string
+	}{
+		{"already focused", []string{"41", "42", "43"}, "42", nil},
+		{"helper first", []string{"41", "42"}, "99", []string{"42"}},
+		{"helper last", []string{"42", "41"}, "99", []string{"41", "42"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := &fakeDesktop{}
+				f.onSearch = func(string) ([]string, error) { return tc.windows, nil }
+				focus := tc.focus
+				f.onFocus = func() string { return focus }
+				f.onCommand = func(_ context.Context, args []string) error {
+					if args[1] == "42" {
+						focus = "42"
+					}
+					return nil
+				}
+				d := &desktop{ops: f}
+				start := time.Now()
+				if err := d.openApp(t.Context(), "browser"); err != nil {
+					t.Fatal(err)
+				}
+				if focus != "42" || len(f.launches) != 0 || time.Since(start) >= 20*time.Millisecond {
+					t.Fatal(focus, f.launches, time.Since(start))
+				}
+				if len(f.commands) != len(tc.wantActive) {
+					t.Fatal(f.commands)
+				}
+				for i, wid := range tc.wantActive {
+					if !slices.Equal(f.commands[i], []string{"windowactivate", wid, "windowraise", wid, "windowfocus", wid}) {
+						t.Fatal(f.commands[i])
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestDesktopOpenAppReusesWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &fakeDesktop{width: 1600, height: 900}
-		f.onSearch = func(class string) (string, error) {
+		f.onSearch = func(class string) ([]string, error) {
 			if class != "google-chrome" {
 				t.Fatal(class)
 			}
-			return "42", nil
+			return []string{"42"}, nil
 		}
 		// A successful windowactivate is not proof of keyboard focus.
 		checks := 0
-		f.onFocus = func(wid string) bool {
+		f.onFocus = func() string {
 			checks++
-			return wid == "42" && checks == 2
+			if len(f.commands) == 2 {
+				return "42"
+			}
+			return ""
 		}
 		h := newHandlerWithDesktop("", "test-secret", f)
 		var frame contract.DesktopFrame
@@ -318,7 +366,7 @@ func TestDesktopOpenAppReusesWindow(t *testing.T) {
 		if !got.Applied || got.ScreenEpoch != frame.ScreenEpoch+1 || time.Since(start) != 150*time.Millisecond {
 			t.Fatal(got, time.Since(start))
 		}
-		if len(f.launches) != 0 || len(f.commands) != 2 || checks != 2 {
+		if len(f.launches) != 0 || len(f.commands) != 2 || checks != 4 {
 			t.Fatal(f.launches, f.commands, checks)
 		}
 		for _, cmd := range f.commands {
@@ -347,31 +395,34 @@ func TestDesktopOpenAppColdStart(t *testing.T) {
 				f := &fakeDesktop{width: 1600, height: 900}
 				want := strings.Fields(tc.command)
 				searches, checks := 0, 0
-				f.onSearch = func(class string) (string, error) {
+				f.onSearch = func(class string) ([]string, error) {
 					searches++
 					if class != want[0] {
 						t.Fatal(class)
 					}
 					switch searches {
 					case 1:
-						return "", errors.New("BadWindow")
+						return nil, errors.New("BadWindow")
 					case 2:
 						if len(f.launches) != 0 {
 							t.Fatal("launched on failed search")
 						}
-						return "", nil
+						return nil, nil
 					case 3:
-						return "", nil
+						return nil, nil
 					case 4:
-						return "41", nil
+						return []string{"41"}, nil
 					default:
-						return "42", nil
+						return []string{"42"}, nil
 					}
 				}
-				f.onFocus = func(wid string) bool {
+				f.onFocus = func() string {
 					checks++
 					// The first window loses focus during the paint settle.
-					return (checks == 1 && wid == "41") || wid == "42"
+					if checks == 1 {
+						return "41"
+					}
+					return "42"
 				}
 				d := &desktop{ops: f}
 				start := time.Now()
@@ -390,15 +441,15 @@ func TestDesktopOpenAppColdStart(t *testing.T) {
 func TestDesktopOpenAppFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &fakeDesktop{width: 1600, height: 900, launchErr: errors.New("launch failed")}
-		f.onSearch = func(string) (string, error) { return "", nil }
+		f.onSearch = func(string) ([]string, error) { return nil, nil }
 		d := &desktop{ops: f}
 		a := contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "terminal"}
 		if got, err := d.perform(t.Context(), a); err != f.launchErr || got.Applied {
 			t.Fatal(got, err)
 		}
 		f.launchErr = nil
-		f.onSearch = func(string) (string, error) { return "42", nil }
-		f.onFocus = func(string) bool { return false }
+		f.onSearch = func(string) ([]string, error) { return []string{"42"}, nil }
+		f.onFocus = func() string { return "" }
 		start := time.Now()
 		got, err := d.perform(t.Context(), a)
 		if !errors.Is(err, context.DeadlineExceeded) || got.Applied || time.Since(start) != 5*time.Second || len(f.launches) != 1 {
@@ -443,7 +494,8 @@ func TestDesktopWindowQueries(t *testing.T) {
 	const xdotool = `#!/bin/sh
 [ "$DISPLAY" = :99 ] || exit 2
 case "$*" in
-    'search --onlyvisible --class ^google-chrome$') printf '42\n43\n';;
+    'search --onlyvisible --class ^google-chrome$') printf 'bad\n42\n0\n4294967296\n43\n';;
+    'search --onlyvisible --class ^invalid$') echo 0;;
     'search --onlyvisible --class ^xfce4-terminal$') exit 1;;
     'search --onlyvisible --class ^thunar$') echo BadWindow >&2; exit 1;;
     getactivewindow) echo 42;;
@@ -455,16 +507,19 @@ esac
 		t.Fatal(err)
 	}
 	ops := x11Ops{}
-	if wid, err := ops.visibleWindow(t.Context(), "google-chrome"); err != nil || wid != "42" {
-		t.Fatal(wid, err)
+	if windows, err := ops.visibleWindows(t.Context(), "google-chrome"); err != nil || !slices.Equal(windows, []string{"42", "43"}) {
+		t.Fatal(windows, err)
 	}
-	if wid, err := ops.visibleWindow(t.Context(), "xfce4-terminal"); err != nil || wid != "" {
-		t.Fatal(wid, err)
+	if windows, err := ops.visibleWindows(t.Context(), "xfce4-terminal"); err != nil || len(windows) != 0 {
+		t.Fatal(windows, err)
 	}
-	if _, err := ops.visibleWindow(t.Context(), "thunar"); err == nil {
+	if _, err := ops.visibleWindows(t.Context(), "thunar"); err == nil {
 		t.Fatal("treated an X11 failure as no matches")
 	}
-	if ops.focused(t.Context(), "42") || ops.focused(t.Context(), "43") {
+	if _, err := ops.visibleWindows(t.Context(), "invalid"); err == nil {
+		t.Fatal("treated invalid window IDs as no matches")
+	}
+	if ops.focusedWindow(t.Context()) != "" {
 		t.Fatal("active window and keyboard focus disagree")
 	}
 }
@@ -474,13 +529,13 @@ func TestDesktopInterruptWaitAndOpenApp(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := &fakeDesktop{width: 1600, height: 900}
-				f.onSearch = func(string) (string, error) {
+				f.onSearch = func(string) ([]string, error) {
 					if stage == "paint" && len(f.launches) == 1 {
-						return "42", nil
+						return []string{"42"}, nil
 					}
-					return "", nil
+					return nil, nil
 				}
-				f.onFocus = func(string) bool { return true }
+				f.onFocus = func() string { return "42" }
 				d := &desktop{ops: f}
 				a := contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "terminal"}
 				if stage == "wait" {
