@@ -2,10 +2,13 @@ package live
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,12 +25,13 @@ import (
 )
 
 type desktopStub struct {
-	captures atomic.Int64
-	resets   chan int64
-	actions  chan contract.DesktopAction
-	stale    string
-	hash     func(int64) string
-	apply    func(context.Context, contract.DesktopAction) (contract.DesktopActionResult, error)
+	captures  atomic.Int64
+	resets    chan int64
+	actions   chan contract.DesktopAction
+	stale     string
+	imageJPEG []byte
+	hash      func(int64) string
+	apply     func(context.Context, contract.DesktopAction) (contract.DesktopActionResult, error)
 }
 
 func (d *desktopStub) CaptureDesktop(_ context.Context, width int) (contract.DesktopFrame, error) {
@@ -38,6 +42,9 @@ func (d *desktopStub) CaptureDesktop(_ context.Context, width int) (contract.Des
 	var hash string
 	if d.hash != nil {
 		hash = d.hash(n)
+	}
+	if d.imageJPEG != nil {
+		return contract.DesktopFrame{FrameHash: hash, ScreenEpoch: n, ImageJPEG: d.imageJPEG, Width: 1920, Height: 1080}, nil
 	}
 	return contract.DesktopFrame{FrameHash: hash, ScreenEpoch: n, ImageJPEG: []byte{byte(n)}, Width: width}, nil
 }
@@ -279,7 +286,7 @@ func TestVisionPrimaryAndFallback(t *testing.T) {
 		}
 		readUntil(t, c, "idle")
 		req := receive(t, f.issued)
-		if req.UserID != "alice" || req.UserRole != "user" || req.PolicyRevision != 9 || req.TTLSeconds != 90 ||
+		if req.UserID != "alice" || req.UserRole != "user" || req.PolicyRevision != 9 || req.TTLSeconds != 120 ||
 			req.Engine != contract.EngineDSH || req.Model != "deepseek-flash" || req.TurnID != req.RootTurnID ||
 			!slices.Equal(req.Scopes, []contract.LeaseScope{contract.ScopeGatewayProxy}) || receive(t, f.revoked) != req.TurnID {
 			t.Fatal(req)
@@ -294,6 +301,99 @@ func TestVisionPrimaryAndFallback(t *testing.T) {
 	}
 	if requests.Load() != 5 {
 		t.Fatal(requests.Load())
+	}
+}
+
+func TestVisionScreenshotPixels(t *testing.T) {
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, 1280, 720)), nil); err != nil {
+		t.Fatal(err)
+	}
+	const args = `{"actions":[{"action":"click","x":668,"y":305},{"action":"drag","x":1120,"y":325,"to_x":1280,"to_y":720},{"action":"highlight","box":[320,180,1154,540]}]}`
+	for _, engine := range []contract.EngineKind{contract.EngineDSH, contract.EngineCodex} {
+		t.Run(string(engine), func(t *testing.T) {
+			var calls atomic.Int64
+			addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				if engine == contract.EngineCodex && r.URL.Path == providers[0].path {
+					http.Error(w, "try fallback", http.StatusBadGateway)
+					return
+				}
+				reply := args
+				if calls.Add(1) == 1 {
+					raw, _ := io.ReadAll(r.Body)
+					body := string(raw)
+					const x = `{"maximum":1280,"minimum":0,"type":"integer"}`
+					const y = `{"maximum":720,"minimum":0,"type":"integer"}`
+					for _, part := range []string{
+						"The screenshot is 1280x720 pixels. Output exact pixel coordinates x in 0..1280 (left to right) and y in 0..720 (top to bottom).",
+						`"x":` + x, `"y":` + y, `"to_x":` + x, `"to_y":` + y,
+						`"prefixItems":[` + strings.Join([]string{x, y, x, y}, ",") + "]",
+					} {
+						if !strings.Contains(body, part) {
+							t.Errorf("missing %s", part)
+						}
+					}
+				} else {
+					prompt, _ := modelInput(t, r)
+					data, _, _ := strings.Cut(strings.TrimPrefix(prompt, "Session context: "), "\n")
+					var m workingMemory
+					if err := json.Unmarshal([]byte(data), &m); err != nil || len(m.Steps) != 3 ||
+						m.Steps[0].Target != "(668,305) px" || m.Steps[1].Target != "(1120,325) -> (1280,720) px" ||
+						m.Steps[2].Target != "[320 180 1154 540] px" {
+						t.Errorf("bad pixel targets: %v %s", err, prompt)
+					}
+					reply = `{"action":"done"}`
+				}
+				if engine == contract.EngineCodex {
+					fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"desktop_step\",\"arguments\":%q}}\n\n", reply)
+					return
+				}
+				tool(w, reply)
+			})
+			f := newFixture(t, Config{ProxyURL: addr}, "")
+			f.imageJPEG = buf.Bytes() // Capture metadata reports the larger desktop.
+			c := f.dial(t)
+			readUntil(t, c, "idle")
+			send(t, c, "utterance", "选择并标注")
+			click, drag := receive(t, f.actions), receive(t, f.actions)
+			if click.X != 522 || click.Y != 424 || drag.X != 875 || drag.Y != 451 || drag.ToX != 1000 || drag.ToY != 1000 {
+				t.Fatal(click, drag)
+			}
+			if ev := readUntil(t, c, "click"); !ev.HasCoords || ev.X != click.X || ev.Y != click.Y {
+				t.Fatal(ev)
+			}
+			if ev := readUntil(t, c, "drag"); !ev.HasCoords || ev.X != drag.X || ev.Y != drag.Y || ev.ToX != drag.ToX || ev.ToY != drag.ToY {
+				t.Fatal(ev)
+			}
+			if ev := readUntil(t, c, "highlight"); !ev.HasCoords || !slices.Equal(ev.Box, []int{250, 250, 902, 750}) {
+				t.Fatal(ev)
+			}
+			readUntil(t, c, "idle")
+			if calls.Load() != 2 {
+				t.Fatal(calls.Load())
+			}
+		})
+	}
+}
+
+func TestFrameSizeFallbackAndPixelBounds(t *testing.T) {
+	frame := contract.DesktopFrame{ImageJPEG: []byte{1}, Width: 1280}
+	if got := frameSize(frame); got != (screenshotSize{1000, 1000}) {
+		t.Fatal(got)
+	}
+	frame.Height = 720
+	size := frameSize(frame)
+	if size != (screenshotSize{1280, 720}) {
+		t.Fatal(size)
+	}
+	for _, raw := range []string{
+		`{"action":"click","x":1281,"y":0}`,
+		`{"action":"drag","x":1001,"y":0,"to_x":1280,"to_y":721}`,
+		`{"action":"highlight","box":[0,0,1280,721]}`,
+	} {
+		if _, err := decodeStep([]byte(raw), size); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
 	}
 }
 
@@ -379,15 +479,15 @@ func TestRateGuardIncludesFallback(t *testing.T) {
 	f := newFixture(t, Config{ProxyURL: addr}, "")
 	c := f.dial(t)
 	readUntil(t, c, "idle")
-	for i := 0; i < 16; i++ {
+	for i := 0; i <= 20; i++ {
 		send(t, c, "utterance", "找到设置")
 		ev := readUntil(t, c, "error")
-		if (i == 15) != (ev.Code == contract.ErrCodeRateLimited) || strings.Contains(ev.Message, "private") {
+		if (i == 20) != (ev.Code == contract.ErrCodeRateLimited) || strings.Contains(ev.Message, "private") {
 			t.Fatal(i, ev)
 		}
 		readUntil(t, c, "idle")
 	}
-	if calls.Load() != 30 {
+	if calls.Load() != 40 {
 		t.Fatal(calls.Load())
 	}
 	send(t, c, "utterance", "refresh")
@@ -397,7 +497,7 @@ func TestRateGuardIncludesFallback(t *testing.T) {
 
 	s := new(session)
 	now := time.Now()
-	for range 30 {
+	for range 40 {
 		if !s.allowCall(now) {
 			t.Fatal("premature limit")
 		}
@@ -417,14 +517,14 @@ func TestStepExhaustion(t *testing.T) {
 	c := f.dial(t)
 	readUntil(t, c, "idle")
 	send(t, c, "utterance", "找到页面底部的设置")
-	for i := 1; i <= 13; i++ {
+	for i := 1; i <= maxSteps+1; i++ {
 		ev := readUntil(t, c, "notice")
-		if ev.Step != min(i, 12) || ev.MaxSteps != 12 || ev.Done || i == 13 && ev.Text != "已达步数上限，请继续指示" {
+		if ev.Step != min(i, maxSteps) || ev.MaxSteps != maxSteps || ev.Done || i == maxSteps+1 && ev.Text != "已达步数上限，请继续指示" {
 			t.Fatal(i, ev)
 		}
 	}
 	readUntil(t, c, "idle")
-	if calls.Load() != 12 || len(f.actions) != 12 || len(f.issued) != 1 || len(f.revoked) != 1 {
+	if calls.Load() != 20 || len(f.actions) != 20 || len(f.issued) != 1 || len(f.revoked) != 1 {
 		t.Fatal("step or lease bound")
 	}
 }
@@ -532,7 +632,7 @@ func TestInvalidStepAndFailedStream(t *testing.T) {
 		`{"actions":[{"action":"scroll","delta_y":1},{"action":"scroll","delta_y":1},{"action":"scroll","delta_y":1},{"action":"scroll","delta_y":1},{"action":"scroll","delta_y":1}]}`,
 		`{"action":"highlight","box":[0,0,100,1001]}`, `{"action":"release_all"}`,
 	} {
-		if _, err := decodeStep([]byte(raw)); err == nil {
+		if _, err := decodeStep([]byte(raw), screenshotSize{1000, 1000}); err == nil {
 			t.Errorf("accepted %s", raw)
 		}
 	}
@@ -540,7 +640,7 @@ func TestInvalidStepAndFailedStream(t *testing.T) {
 
 data: {"type":"response.failed"}
 `
-	if _, err := readResponses(strings.NewReader(stream)); err == nil {
+	if _, err := readResponses(strings.NewReader(stream), screenshotSize{1000, 1000}); err == nil {
 		t.Fatal("executed a failed response")
 	}
 }
@@ -555,14 +655,18 @@ func writeEvent(t *testing.T, c *websocket.Conn, ev contract.LiveClientEvent) {
 func modelInput(t *testing.T, r *http.Request) (string, string) {
 	t.Helper()
 	var req struct {
-		Messages []struct {
+		Messages, Input []struct {
 			Content []struct {
 				Text   string
 				Source struct{ Data string }
 			}
 		}
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 1 || len(req.Messages[0].Content) != 2 {
+	err := json.NewDecoder(r.Body).Decode(&req)
+	if req.Input != nil {
+		req.Messages = req.Input
+	}
+	if err != nil || len(req.Messages) != 1 || len(req.Messages[0].Content) != 2 {
 		t.Errorf("expected prompt and one frame: %v", err)
 		return "", ""
 	}
@@ -618,7 +722,7 @@ func TestAutonomousPagesAndRollingMemory(t *testing.T) {
 			}
 			huds++
 		case "notice":
-			if ev.Step != notices/3+1 || ev.MaxSteps != 12 || ev.Done != (notices == 18) {
+			if ev.Step != notices/3+1 || ev.MaxSteps != maxSteps || ev.Done != (notices == 18) {
 				t.Fatal(ev)
 			}
 			notices++
@@ -639,6 +743,39 @@ func TestAutonomousPagesAndRollingMemory(t *testing.T) {
 				t.Fatal(a)
 			}
 		}
+	}
+}
+
+func TestUnchangedHintCountsBatchesAndResets(t *testing.T) {
+	var calls atomic.Int64
+	addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		prompt, _ := modelInput(t, r)
+		n := calls.Add(1)
+		if strings.Contains(prompt, "last 3 attempts had zero visual effect") != (n == 4) {
+			t.Errorf("unexpected hint on request %d: %s", n, prompt)
+		}
+		switch n {
+		case 1:
+			tool(w, `{"actions":[{"action":"click","x":12,"y":34},{"action":"type_text","text":"abc"},{"action":"press_key","keys":["Return"]}]}`)
+		case 2, 3, 4:
+			tool(w, `{"action":"click","x":12,"y":34}`)
+		default:
+			tool(w, `{"action":"done"}`)
+		}
+	})
+	f := newFixture(t, Config{ProxyURL: addr}, "")
+	f.hash = func(n int64) string {
+		if n <= 10 { // Initial frame and three settle samples per unchanged batch.
+			return "unchanged"
+		}
+		return "changed"
+	}
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	send(t, c, "utterance", "搜索并查看结果")
+	readUntil(t, c, "idle")
+	if calls.Load() != 5 {
+		t.Fatal(calls.Load())
 	}
 }
 
@@ -1005,11 +1142,11 @@ func TestHUDCoordinatesAndRejectedClick(t *testing.T) {
 		{`{"action":"type_text","text":"abc","x":40,"y":20}`, "cursor", false},
 		{`{"action":"scroll","delta_y":2,"x":10,"y":20}`, "scroll", false},
 	} {
-		v, err := decodeStep([]byte(tc.raw))
+		v, err := decodeStep([]byte(tc.raw), screenshotSize{1000, 1000})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, hud := v.Actions[0].desktopAction(9)
+		_, hud := v.Actions[0].desktopAction(9, screenshotSize{1000, 1000})
 		if hud.Kind != tc.kind || hud.HasCoords != tc.coords {
 			t.Fatal(tc, hud)
 		}
