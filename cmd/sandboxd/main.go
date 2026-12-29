@@ -100,6 +100,13 @@ func run(ctx context.Context) error {
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	recovered, err := db.ReconcileOrphanedTurns(ctx)
+	if err != nil {
+		return fmt.Errorf("reconcile orphaned turns: %w", err)
+	}
+	if recovered > 0 {
+		log.Printf("recovered %d interrupted turns", recovered)
+	}
 	srv := server.New(server.Config{
 		Store: db, Sandbox: sandbox.Runtime{Manager: manager}, Static: static,
 		Live: live.Config{

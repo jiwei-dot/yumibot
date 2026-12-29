@@ -396,6 +396,104 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	must(t, s.DeleteThread(ctx, a.ID, th.ID))
 }
 
+func TestReconcileOrphanedTurnsAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "restart.db")
+	s, err := Open(path)
+	must(t, err)
+	u := user(t, s, "owner")
+	th, err := s.CreateThread(ctx, u.ID, "restart")
+	must(t, err)
+	root := func(id string, status contract.TurnStatus) contract.Turn {
+		return contract.Turn{ID: id, RootTurnID: id, UserID: u.ID, ThreadID: th.ID, Status: status}
+	}
+	must(t, s.CreateTurn(ctx, root("paused", contract.TurnRunning), "pause"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "paused", Sequence: 1, Kind: contract.EventStatus,
+		Status: contract.TurnWaitingForUser, Handoff: &contract.HumanHandoffRequest{Instruction: "Sign in"}}))
+	must(t, s.CreateTurn(ctx, root("running", contract.TurnRunning), "work"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "running", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "running", Sequence: 2, Kind: contract.EventAnswer, Text: "partial"}))
+	child := root("child", contract.TurnRunning)
+	child.ParentTurnID, child.RootTurnID = "running", "running"
+	must(t, s.CreateTurn(ctx, child, "help"))
+	must(t, s.CreateTurn(ctx, root("pending", contract.TurnPending), "queued"))
+	before, err := s.Thread(ctx, u.ID, th.ID)
+	must(t, err)
+	must(t, s.Close())
+
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	for _, want := range []int{3, 0} {
+		count, err := s.ReconcileOrphanedTurns(ctx)
+		must(t, err)
+		if count != want {
+			t.Fatalf("recovered %d turns, want %d", count, want)
+		}
+	}
+	after, err := s.Thread(ctx, u.ID, th.ID)
+	must(t, err)
+	if after.Status != contract.TurnFailed || after.Revision != before.Revision+2 || !after.UpdatedAt.After(before.UpdatedAt) {
+		t.Fatalf("thread before %+v, after %+v", before, after)
+	}
+	for id, prior := range map[string]int{"running": 2, "pending": 0, "child": 0} {
+		got, err := s.Turn(ctx, u.ID, th.ID, id)
+		must(t, err)
+		if got.Status != contract.TurnFailed || len(got.Events) != prior+2 {
+			t.Fatal(got)
+		}
+		failure, terminal := got.Events[prior], got.Events[prior+1]
+		if failure.Kind != contract.EventError || !strings.Contains(failure.Text, "restart") || failure.Sequence != int64(prior+1) ||
+			terminal.Kind != contract.EventStatus || terminal.Status != contract.TurnFailed || terminal.Sequence != failure.Sequence+1 {
+			t.Fatal(got.Events)
+		}
+		if id == "pending" && (terminal.ThreadStatus != after.Status || terminal.ThreadRevision != after.Revision) {
+			t.Fatal(terminal)
+		}
+	}
+	paused, err := s.Turn(ctx, u.ID, th.ID, "paused")
+	must(t, err)
+	if paused.Status != contract.TurnWaitingForUser || len(paused.Events) != 1 || paused.Events[0].Handoff == nil || paused.Events[0].Handoff.Instruction != "Sign in" {
+		t.Fatal(paused)
+	}
+	next := root("next", contract.TurnRunning)
+	next.ResumeOfTurnID = paused.ID
+	must(t, s.CreateTurn(ctx, next, "continue"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: next.ID, Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnSucceeded}))
+	must(t, s.DeleteThread(ctx, u.ID, th.ID))
+}
+
+func TestReconcileOrphanedTurnsRollback(t *testing.T) {
+	ctx := t.Context()
+	s := database(t)
+	u := user(t, s, "owner")
+	th, err := s.CreateThread(ctx, u.ID, "interrupted")
+	must(t, err)
+	for _, id := range []string{"a", "b"} {
+		must(t, s.CreateTurn(ctx, contract.Turn{ID: id, RootTurnID: id, UserID: u.ID, ThreadID: th.ID, Status: contract.TurnRunning}, "work"))
+	}
+	before, err := s.Thread(ctx, u.ID, th.ID)
+	must(t, err)
+	_, err = s.db.Exec(`CREATE TRIGGER fail BEFORE INSERT ON turn_events WHEN NEW.turn_id='b' AND NEW.kind='status'
+ BEGIN SELECT RAISE(ABORT,'terminal write failed'); END`)
+	must(t, err)
+	if count, err := s.ReconcileOrphanedTurns(ctx); err == nil || count != 0 {
+		t.Fatal(count, err)
+	}
+	after, err := s.Thread(ctx, u.ID, th.ID)
+	must(t, err)
+	if after != before {
+		t.Fatal(after)
+	}
+	turns, err := s.Turns(ctx, u.ID, th.ID)
+	must(t, err)
+	for _, turn := range turns {
+		if turn.Status != contract.TurnRunning || len(turn.Events) != 0 {
+			t.Fatal(turn)
+		}
+	}
+}
+
 func TestEventRollback(t *testing.T) {
 	s := database(t)
 	ctx := context.Background()

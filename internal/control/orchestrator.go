@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -289,7 +290,6 @@ func (o *Orchestrator) start(ctx context.Context, t *task, prompt turnPrompt) er
 	}
 	engine, err := o.launch(ctx, t, prompt)
 	if err != nil {
-		o.tasks.Delete(t.turn.ID)
 		if t.cancel != nil {
 			t.cancel()
 		}
@@ -621,6 +621,24 @@ func (o *Orchestrator) failureEvent(ctx context.Context, turnID string) (contrac
 	return event, &DenialError{Denial: d}
 }
 
+// Give the terminal write its own budget after cancellation and cleanup.
+// record advances the sequence and publishes only after a successful commit.
+func (o *Orchestrator) recordTerminal(t *task, terminal contract.TurnEvent) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	terminal.Time = time.Now().UTC()
+	err := o.record(ctx, t, terminal)
+	for attempt := 1; err != nil && attempt < 5; attempt++ {
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(100 * time.Millisecond << (attempt - 1)):
+			err = o.record(ctx, t, terminal)
+		}
+	}
+	return err
+}
+
 func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string, cause error) *DenialError {
 	var denial *DenialError
 	o.stop(t, status)
@@ -654,7 +672,10 @@ func (o *Orchestrator) finish(t *task, status contract.TurnStatus, answer string
 	if t.parent == nil && o.cfg.Workspace != nil {
 		terminal.Deliverables = o.finishSnapshot(ctx, t, token)
 	}
-	t.err = errors.Join(t.err, o.record(ctx, t, terminal))
+	if err := o.recordTerminal(t, terminal); err != nil {
+		log.Printf("ERROR: failed to persist terminal status %s for turn %s after retries: %v", terminal.Status, t.turn.ID, err)
+		t.err = errors.Join(t.err, err)
+	}
 	if t.parent == nil {
 		o.forget(t)
 		t.release()

@@ -124,6 +124,12 @@ func (s *Store) AppendEvent(ctx context.Context, e contract.TurnEvent) error {
 
 // CommitEvent returns the aggregate committed with this exact event for live delivery.
 func (s *Store) CommitEvent(ctx context.Context, e *contract.TurnEvent) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		return commitEventTx(ctx, tx, e)
+	})
+}
+
+func commitEventTx(ctx context.Context, tx *sql.Tx, e *contract.TurnEvent) error {
 	now := time.Now().UTC()
 	if e.Time.IsZero() {
 		e.Time = now
@@ -133,56 +139,106 @@ func (s *Store) CommitEvent(ctx context.Context, e *contract.TurnEvent) error {
 		return err
 	}
 	e.ThreadStatus, e.ThreadRevision = "", 0
-	return s.write(ctx, func(tx *sql.Tx) error {
-		var thread string
-		var engine contract.EngineKind
-		var root, review bool
-		var previous contract.TurnStatus
-		err := tx.QueryRowContext(ctx, `SELECT thread_id,engine,parent_turn_id IS NULL,review_of_turn_id IS NOT NULL,status FROM turns WHERE id=?`, e.TurnID).Scan(&thread, &engine, &root, &review, &previous)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE turns SET updated_at=?,status=CASE WHEN ?='status' THEN ? ELSE status END WHERE id=?`, now, e.Kind, e.Status, e.TurnID)
-		if err != nil {
-			return err
-		}
-		if root && e.Kind == contract.EventStatus {
-			// Provider checkpoints repeat the running state.
-			err = tx.QueryRowContext(ctx, `UPDATE threads SET updated_at=?,thread_status=`+rootStatusSQL+`,
+	var thread string
+	var engine contract.EngineKind
+	var root, review bool
+	var previous contract.TurnStatus
+	err = tx.QueryRowContext(ctx, `SELECT thread_id,engine,parent_turn_id IS NULL,review_of_turn_id IS NOT NULL,status FROM turns WHERE id=?`, e.TurnID).Scan(&thread, &engine, &root, &review, &previous)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE turns SET updated_at=?,status=CASE WHEN ?='status' THEN ? ELSE status END WHERE id=?`, now, e.Kind, e.Status, e.TurnID)
+	if err != nil {
+		return err
+	}
+	if root && e.Kind == contract.EventStatus {
+		// Provider checkpoints repeat the running state.
+		err = tx.QueryRowContext(ctx, `UPDATE threads SET updated_at=?,thread_status=`+rootStatusSQL+`,
  thread_revision=thread_revision+? WHERE id=? RETURNING thread_status,thread_revision`,
-				now, e.Status != previous, thread).Scan(&e.ThreadStatus, &e.ThreadRevision)
-		} else {
-			_, err = tx.ExecContext(ctx, "UPDATE threads SET updated_at=? WHERE id=?", now, thread)
-		}
-		if err != nil {
-			return err
-		}
-		res, err := tx.ExecContext(ctx, `INSERT INTO turn_events(turn_id,sequence,time,kind,status,text,provider_thread_id,file_json,work_json,
+			now, e.Status != previous, thread).Scan(&e.ThreadStatus, &e.ThreadRevision)
+	} else {
+		_, err = tx.ExecContext(ctx, "UPDATE threads SET updated_at=? WHERE id=?", now, thread)
+	}
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO turn_events(turn_id,sequence,time,kind,status,text,provider_thread_id,file_json,work_json,
  handoff_json,deliverables_json,thread_status,thread_revision)
  VALUES(?,?,?,?,?,?,?,CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS TEXT),NULLIF(?,''),NULLIF(?,0))`,
-			e.TurnID, e.Sequence, e.Time.UTC(), e.Kind, e.Status, e.Text, e.ProviderThreadID, d.file, d.work, d.handoff, d.deliverables, e.ThreadStatus, e.ThreadRevision)
-		if err != nil {
-			return err
-		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			return err
-		}
-		// Delegated and independent review sessions do not contain the full thread.
-		if !root || review {
-			return nil
-		}
-		if e.ProviderThreadID != "" {
-			_, err = tx.ExecContext(ctx, `INSERT INTO thread_engine_sessions(thread_id,engine,provider_thread_id,last_synced_event_id,updated_at)
+		e.TurnID, e.Sequence, e.Time.UTC(), e.Kind, e.Status, e.Text, e.ProviderThreadID, d.file, d.work, d.handoff, d.deliverables, e.ThreadStatus, e.ThreadRevision)
+	if err != nil {
+		return err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	// Delegated and independent review sessions do not contain the full thread.
+	if !root || review {
+		return nil
+	}
+	if e.ProviderThreadID != "" {
+		_, err = tx.ExecContext(ctx, `INSERT INTO thread_engine_sessions(thread_id,engine,provider_thread_id,last_synced_event_id,updated_at)
     VALUES(?,?,?,?,?) ON CONFLICT(thread_id,engine) DO UPDATE SET provider_thread_id=excluded.provider_thread_id,
     last_synced_event_id=excluded.last_synced_event_id,updated_at=excluded.updated_at`, thread, engine, e.ProviderThreadID, id, now)
-		} else if e.Kind == contract.EventStatus && e.Status == contract.TurnSucceeded {
-			// CLIs often report the provider ID before streaming the answer.
-			_, err = tx.ExecContext(ctx, `UPDATE thread_engine_sessions SET last_synced_event_id=?,updated_at=?
+	} else if e.Kind == contract.EventStatus && e.Status == contract.TurnSucceeded {
+		// CLIs often report the provider ID before streaming the answer.
+		_, err = tx.ExecContext(ctx, `UPDATE thread_engine_sessions SET last_synced_event_id=?,updated_at=?
     WHERE thread_id=? AND engine=? AND last_synced_event_id IN (SELECT id FROM turn_events WHERE turn_id=?)`, id, now, thread, engine, e.TurnID)
+	}
+	return err
+}
+
+// ReconcileOrphanedTurns runs before sandboxd admits any workers. A turn
+// waiting for user input has no worker and remains available for resume.
+func (s *Store) ReconcileOrphanedTurns(ctx context.Context) (int, error) {
+	var recovered int
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id,
+ COALESCE((SELECT MAX(sequence) FROM turn_events WHERE turn_id=turns.id),0)
+ FROM turns WHERE status IN ('pending','running') ORDER BY rowid`)
+		if err != nil {
+			return err
 		}
-		return err
+		defer rows.Close()
+		// Finish the scan before changing the rows selected by it.
+		type orphan struct {
+			id       string
+			sequence int64
+		}
+		var turns []orphan
+		for rows.Next() {
+			var turn orphan
+			if err := rows.Scan(&turn.id, &turn.sequence); err != nil {
+				return err
+			}
+			turns = append(turns, turn)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, turn := range turns {
+			failure := contract.TurnEvent{
+				TurnID: turn.id, Sequence: turn.sequence + 1, Kind: contract.EventError,
+				Text: "Turn interrupted by server restart. Please try again.",
+			}
+			if err := commitEventTx(ctx, tx, &failure); err != nil {
+				return err
+			}
+			terminal := contract.TurnEvent{
+				TurnID: turn.id, Sequence: turn.sequence + 2, Kind: contract.EventStatus, Status: contract.TurnFailed,
+			}
+			if err := commitEventTx(ctx, tx, &terminal); err != nil {
+				return err
+			}
+		}
+		recovered = len(turns)
+		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	return recovered, nil
 }
 
 type TurnRecord struct {
