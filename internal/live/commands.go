@@ -20,6 +20,12 @@ func ParseCommand(text string) (action contract.DesktopAction, label, hudKind st
 	switch strings.Join(strings.Fields(text), "") {
 	case "停", "停一下", "停止", "别动", "暂停", "stop", "wait", "holdon":
 		return action, "已暂停", "clear", true
+	case "打开浏览器", "打开谷歌浏览器", "打开chrome", "启动浏览器", "openbrowser", "openchrome", "launchbrowser", "launchchrome":
+		return contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "browser"}, "打开浏览器", "cursor", true
+	case "打开终端", "打开命令行", "openterminal", "launchterminal":
+		return contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "terminal"}, "打开终端", "cursor", true
+	case "打开文件管理器", "打开文件夹", "openfiles", "openfilemanager":
+		return contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "file_manager"}, "打开文件管理器", "cursor", true
 	case "往下滚", "往下滑", "向下滚", "向下滑", "翻页", "下一页", "scrolldown", "pagedown":
 		return contract.DesktopAction{Kind: contract.DesktopScroll, DeltaY: 5}, "向下滚动", "scroll", true
 	case "往上滚", "往上滑", "向上滚", "向上滑", "上一页", "scrollup", "pageup":
@@ -48,13 +54,11 @@ func ParseCommand(text string) (action contract.DesktopAction, label, hudKind st
 // pending confirmation. It must run before ParseCommand so "取消" resolves the
 // confirmation instead of sending Escape to the desktop.
 func ParseConfirmation(text string) (approved bool, matched bool) {
-	cleaned := strings.Map(func(r rune) rune {
-		if unicode.IsPunct(r) || unicode.IsSymbol(r) {
-			return ' '
-		}
-		return unicode.ToLower(r)
-	}, text)
-	switch strings.Join(strings.Fields(cleaned), "") {
+	// Allow surrounding transcript punctuation without joining fragments into consent.
+	cleaned := strings.TrimFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	})
+	switch strings.ToLower(cleaned) {
 	case "确认", "确定", "好", "好的", "可以", "继续", "行", "是", "是的", "确认发送", "确认删除", "确认支付", "确认执行", "yes", "ok", "okay", "confirm", "proceed", "approve":
 		return true, true
 	case "取消", "不要", "算了", "不用", "不行", "不", "不是", "停止", "cancel", "no", "stop", "abort", "reject":

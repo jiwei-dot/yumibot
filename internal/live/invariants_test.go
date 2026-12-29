@@ -28,7 +28,7 @@ func TestInvariantProviderZeroValueTolerance(t *testing.T) {
 	zero := object{
 		"x": 0, "y": 0, "to_x": 0, "to_y": 0, "delta_y": 0, "keys": []string{""},
 		"box": []int{0, 0, 0, 0}, "anchor": []int{0, 0, 0, 0}, "label": "", "text": "",
-		"wait_ms": 0, "app": "", "items": []object{}, "spotlight": false, "title": "", "status": "",
+		"wait_ms": 0, "app": "", "items": []object{}, "spotlight": false, "title": "", "status": "", "ask_kind": "",
 	}
 	point := object{"x": 1100, "y": 700}
 	badPoint := []object{{"x": -1}, {"y": 721}, {"x": nil}, {"y": nil}}
@@ -53,8 +53,10 @@ func TestInvariantProviderZeroValueTolerance(t *testing.T) {
 		{"reply", object{"text": strings.Repeat("答", 800), "title": strings.Repeat("题", 40)},
 			[]object{{"text": " "}, {"text": strings.Repeat("答", 801)}, {"title": strings.Repeat("题", 41)},
 				{"anchor": []int{0, 1, 2}}, {"anchor": []int{1, 721}}, {"status": "unknown"}}},
-		{"ask_user", object{"text": "确认吗？"}, []object{{"text": ""}, {"text": strings.Repeat("问", 201)}}},
-		{"clear_annotations", nil, nil}, {"done", nil, nil},
+		{"ask_user", object{"text": "确认吗？"}, []object{{"text": ""}, {"text": strings.Repeat("问", 201)}, {"ask_kind": "other"}}},
+		{"ask_user", object{"text": "确认发送吗？", "ask_kind": "confirm"}, nil},
+		{"ask_user", object{"text": "搜索什么？", "ask_kind": "clarify"}, nil},
+		{"clear_annotations", nil, nil}, {"done", nil, nil}, {"ignore", nil, nil},
 	}
 	check := func(action string, valid object, invalid []object) {
 		t.Helper()
@@ -96,7 +98,11 @@ func TestInvariantProviderZeroValueTolerance(t *testing.T) {
 		check("annotate", items(item, 8), []object{items(item, 0), items(item, 9), items(bad, 1),
 			items(color, 1), items(long, 1), items(object{"kind": "other"}, 1)})
 	}
-	for _, raw := range []string{`{"action":""}`, `{"actions":[{"action":"done"},{"action":"clear_annotations"}]}`} {
+	for _, raw := range []string{
+		`{"action":""}`, `{"actions":[{"action":"done"},{"action":"clear_annotations"}]}`,
+		`{"actions":[{"action":"click","x":1,"y":1},{"action":"ignore"}]}`,
+		`{"actions":[{"action":"ask_user","text":"发送吗？","ask_kind":"confirm"},{"action":"press_key","keys":["Return"]}]}`,
+	} {
 		if _, err := decodeStep([]byte(raw), size); err == nil {
 			t.Errorf("accepted invalid control %s", raw)
 		}
@@ -187,11 +193,11 @@ func TestInvariantMultiResolutionCoordinateConservation(t *testing.T) {
 // the simulated desktop clock without relying on wall-clock scheduling.
 func TestInvariantSlowAppLaunchNeverPrematurelyFinishes(t *testing.T) {
 	for _, tc := range []struct {
-		key  string
-		tail string
+		key, launch string
 	}{
-		{"Return", ""},
-		{"F5", `,{"action":"press_key","keys":["ctrl+l"]},{"action":"type_text","text":"too early"}`},
+		{"Return", `{"actions":[{"action":"open_app","app":"browser"}],"done":false}`},
+		// An unsafe plan must be discarded after launch even if marked final.
+		{"F5", `{"actions":[{"action":"open_app","app":"browser"},{"action":"press_key","keys":["ctrl+l"]},{"action":"type_text","text":"too early"}],"done":true}`},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			var windowSeen, destinationSeen atomic.Bool
@@ -203,7 +209,7 @@ func TestInvariantSlowAppLaunchNeverPrematurelyFinishes(t *testing.T) {
 				}
 				switch string(frame) {
 				case "desktop":
-					tool(w, `{"actions":[{"action":"open_app","app":"browser"}`+tc.tail+`],"done":true}`)
+					tool(w, tc.launch)
 				case "taskbar":
 					tool(w, `{"action":"wait","wait_ms":600,"done":true}`)
 				case "window":

@@ -1,0 +1,182 @@
+package live
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jiwei-dot/yumibot/internal/contract"
+)
+
+func TestLocalAppLaunch(t *testing.T) {
+	f := newFixture(t, Config{}, "")
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	for _, tc := range []struct {
+		app, label, phrases string
+	}{
+		{"browser", "打开浏览器", "打开浏览器|打开谷歌浏览器|打开 Chrome|启动浏览器|open browser|open chrome|launch browser|Launch Chrome!"},
+		{"terminal", "打开终端", "打开终端|打开命令行|open terminal|launch terminal"},
+		{"file_manager", "打开文件管理器", "打开文件管理器|打开文件夹|open files|open file manager"},
+	} {
+		for phrase := range strings.SplitSeq(tc.phrases, "|") {
+			send(t, c, "utterance", phrase)
+			hud := readUntil(t, c, "cursor")
+			readUntil(t, c, "idle")
+			a := receive(t, f.actions)
+			if a.Kind != contract.DesktopOpenApp || a.App != tc.app || hud.Label != tc.label || len(f.actions) != 0 {
+				t.Fatalf("%q: action %+v, HUD %+v", phrase, a, hud)
+			}
+			if m := lastTurn(t); m.VisionCalls != 0 || m.AppliedActions != 1 || f.captures.Load() != 0 || len(f.issued) != 0 {
+				t.Fatalf("%q required extra work: %+v", phrase, m)
+			}
+		}
+	}
+	for _, phrase := range []string{
+		"打开浏览器搜百度", "打开浏览器并访问github", "open chrome and search weather",
+		"open chrome and go to baidu", "打开终端输入命令", "打开文件夹并删除文件", "don't open browser",
+	} {
+		if _, _, _, matched := ParseCommand(phrase); matched {
+			t.Errorf("matched part of %q", phrase)
+		}
+	}
+}
+
+func TestStandaloneConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		phrases           string
+		approved, matched bool
+	}{
+		{"确认|好的|确认发送|yes| YES! |好的。", true, true},
+		{"取消|算了|cancel|No.", false, true},
+		{"打开百度确认一下|嗯好的等下吃饭|嗯好的等一下晚上吃什么|yes but wait|确认，取消|y.e.s|yes❌", false, false},
+	} {
+		for phrase := range strings.SplitSeq(tc.phrases, "|") {
+			if approved, matched := ParseConfirmation(phrase); approved != tc.approved || matched != tc.matched {
+				t.Errorf("%q: approved=%t matched=%t", phrase, approved, matched)
+			}
+		}
+	}
+}
+
+// Run one Responses decision with voice enabled. Inspect the turn boundary
+// directly so the caller's handling of errWaiting and errIgnored is independent.
+func runVisionDecision(t *testing.T, text, plan string) (*session, *desktopStub, TurnMetrics, error) {
+	t.Helper()
+	addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		tool(w, plan)
+	})
+	desktop := &desktopStub{actions: make(chan contract.DesktopAction, 64)}
+	gateway := &gatewayStub{issued: make(chan contract.LeaseRequest, 4), revoked: make(chan string, 1)}
+	s := &session{
+		cfg: Config{ProxyURL: addr}, desktop: desktop, user: User{Gateway: gateway},
+		out: make(chan contract.LiveServerEvent, 128), cancel: func() { t.Fatal("event overflow") },
+	}
+	s.epoch.Store(42)
+	s.memory.steer(text)
+	m := newTurnRecorder(time.Now(), false)
+	err := s.vision(t.Context(), s.epoch.Load(), text, m)
+	close(s.out)
+	if m.VisionCalls != 1 {
+		t.Fatalf("expected a single decision, got %+v, err=%v", m.TurnMetrics, err)
+	}
+	return s, desktop, m.TurnMetrics, err
+}
+
+func TestVisionAskKind(t *testing.T) {
+	for _, tc := range []struct {
+		kind, want, question string
+	}{
+		{"confirm", "confirm", "确认发送吗？"},
+		{"clarify", "clarify", "搜索什么？"},
+		{"", "confirm", "确认删除吗？"},
+	} {
+		plan := fmt.Sprintf(`{"actions":[{"action":"ask_user","ask_kind":%q,"text":" %s ","keys":[""],"anchor":[0,0,0,0],"status":"","wait_ms":0}],"done":true}`, tc.kind, tc.question)
+		start := time.Now()
+		s, desktop, m, err := runVisionDecision(t, "继续操作", plan)
+		q := s.pending
+		if !errors.Is(err, errWaiting) || m.AskCount != 1 || len(desktop.actions) != 0 || s.memory.completed {
+			t.Fatalf("question did not pause the turn: %+v, err=%v", m, err)
+		}
+		if q.id == "" || q.kind != tc.want || q.text != tc.question || q.epoch != s.epoch.Load() ||
+			q.expiresAt.Before(start.Add(2*time.Minute)) || q.expiresAt.After(time.Now().Add(2*time.Minute)) {
+			t.Fatalf("invalid pending question %+v", q)
+		}
+		asks := 0
+		for ev := range s.out {
+			if ev.Done {
+				t.Fatalf("question completed the goal: %+v", ev)
+			}
+			if ev.Type == "ask" {
+				asks++
+				if ev.ActionID != q.id || ev.AskKind != tc.want || ev.Text != q.text || ev.ControlEpoch != q.epoch {
+					t.Fatalf("question mismatch: %+v, %+v", q, ev)
+				}
+			}
+		}
+		if asks != 1 {
+			t.Fatalf("got %d questions", asks)
+		}
+	}
+}
+
+func TestVisionBlockedReply(t *testing.T) {
+	const blocked = `{"action":"reply","text":"需要登录","status":"blocked"}`
+	for _, actions := range []string{
+		blocked,
+		`{"action":"annotate","items":[{"kind":"box","box":[10,10,90,90]}]},` + blocked,
+		blocked + `,{"action":"click","x":10,"y":10}`,
+	} {
+		plan := `{"actions":[` + actions + `],"done":true}`
+		s, desktop, m, err := runVisionDecision(t, "查看订单", plan)
+		if err != nil || m.DoneReason != "blocked" || s.memory.completed || len(desktop.actions) != 0 {
+			t.Fatalf("unexpected blocked result: %+v, err=%v", m, err)
+		}
+		replies := 0
+		for ev := range s.out {
+			if ev.Done {
+				t.Fatalf("false completion: %+v", ev)
+			}
+			if ev.Type == "reply" && ev.Status == "blocked" && ev.Text == "需要登录" {
+				replies++
+			}
+		}
+		if replies != 1 {
+			t.Fatalf("got %d blocked replies", replies)
+		}
+	}
+}
+
+func TestVisionIgnoresAmbientSpeechSilently(t *testing.T) {
+	s, desktop, m, err := runVisionDecision(t, "今晚吃什么", `{"actions":[{"action":"ignore"}],"say":"不应播报","done":true}`)
+	if !errors.Is(err, errIgnored) || m.DoneReason != "ignored" || len(desktop.actions) != 0 || s.memory.completed {
+		t.Fatalf("unexpected ignore result: %+v, err=%v", m, err)
+	}
+	for ev := range s.out {
+		if ev.Type != "state" {
+			t.Fatalf("unexpected output on ignore: %+v", ev)
+		}
+	}
+}
+
+func TestVisionFinalLaunchUsesVerifiedFocus(t *testing.T) {
+	s, desktop, _, err := runVisionDecision(t, "帮我把浏览器打开吧", `{"actions":[{"action":"open_app","app":"browser"}],"done":true}`)
+	if err != nil || len(desktop.actions) != 1 || desktop.captures.Load() != 1 {
+		t.Fatalf("actions=%d captures=%d err=%v", len(desktop.actions), desktop.captures.Load(), err)
+	}
+	if a := <-desktop.actions; a.Kind != contract.DesktopOpenApp || a.App != "browser" {
+		t.Fatal(a)
+	}
+	done := 0
+	for ev := range s.out {
+		if ev.Type == "notice" && ev.Done {
+			done++
+		}
+	}
+	if done != 1 {
+		t.Fatalf("got %d completion notices", done)
+	}
+}
