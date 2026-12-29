@@ -8,6 +8,7 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
@@ -16,6 +17,7 @@ import (
 type RunnerClient struct{ internalClient }
 
 var _ contract.TurnRunnerClient = (*RunnerClient)(nil)
+var _ contract.DesktopClient = (*RunnerClient)(nil)
 
 func NewRunnerClient(endpoint, runnerToken string) *RunnerClient {
 	return &RunnerClient{newInternalClient(endpoint, runnerToken)}
@@ -32,6 +34,20 @@ func (c *RunnerClient) KillTree(ctx context.Context, id string) error {
 
 func (c *RunnerClient) Health(ctx context.Context) error {
 	return c.call(ctx, http.MethodGet, "/health", nil, nil)
+}
+
+func (c *RunnerClient) CaptureDesktop(ctx context.Context, maxWidth int) (out contract.DesktopFrame, err error) {
+	err = c.call(ctx, http.MethodGet, "/desktop/frame?max_width="+strconv.Itoa(maxWidth), nil, &out)
+	return
+}
+
+func (c *RunnerClient) PerformDesktopAction(ctx context.Context, action contract.DesktopAction) (out contract.DesktopActionResult, err error) {
+	err = c.call(ctx, http.MethodPost, "/desktop/act", action, &out)
+	return
+}
+
+func (c *RunnerClient) ResetDesktopControl(ctx context.Context, controlEpoch int64) error {
+	return c.call(ctx, http.MethodPost, "/desktop/control", map[string]int64{"control_epoch": controlEpoch}, nil)
 }
 
 // StreamRun requires an explicit exit chunk. A disconnected stream must never

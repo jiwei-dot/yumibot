@@ -232,3 +232,49 @@ func TestQuotaExtensionClient(t *testing.T) {
 		t.Fatal(q, err)
 	}
 }
+
+func TestRunnerDesktopClient(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer runner" || r.Header.Get("Accept") != "application/json" {
+			t.Error("missing authentication or JSON accept header")
+		}
+		if r.Method == "POST" && r.Header.Get("Content-Type") != "application/json" {
+			t.Error("missing JSON content type")
+		}
+		switch r.Method + " " + r.RequestURI {
+		case "GET /desktop/frame?max_width=960":
+			fmt.Fprint(w, `{"width":960,"height":540,"screen_epoch":7,"image_jpeg":"/9j/2Q=="}`)
+		case "POST /desktop/act":
+			var a contract.DesktopAction
+			if err := json.NewDecoder(r.Body).Decode(&a); err != nil || a.Kind != contract.DesktopTypeText || a.Text != "你好" || a.ControlEpoch != 5 || a.ScreenEpoch != 7 {
+				t.Error(a, err)
+			}
+			fmt.Fprint(w, `{"applied":false,"stale":true,"reason":"stale screen_epoch","screen_epoch":8}`)
+		case "POST /desktop/control":
+			var req map[string]int64
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req["control_epoch"] != 6 {
+				t.Error(req, err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Error(r.Method, r.RequestURI)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer s.Close()
+	c := NewRunnerClient(s.URL, "runner")
+	ctx := t.Context()
+	f, err := c.CaptureDesktop(ctx, 960)
+	if err != nil || f.Width != 960 || f.Height != 540 || f.ScreenEpoch != 7 || string(f.ImageJPEG) != "\xff\xd8\xff\xd9" {
+		t.Fatal(f, err)
+	}
+	got, err := c.PerformDesktopAction(ctx, contract.DesktopAction{
+		Kind: contract.DesktopTypeText, Text: "你好", ControlEpoch: 5, ScreenEpoch: f.ScreenEpoch,
+	})
+	if err != nil || got != (contract.DesktopActionResult{Stale: true, Reason: "stale screen_epoch", ScreenEpoch: 8}) {
+		t.Fatal(got, err)
+	}
+	if err := c.ResetDesktopControl(ctx, 6); err != nil {
+		t.Fatal(err)
+	}
+}
