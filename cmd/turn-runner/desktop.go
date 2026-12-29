@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
@@ -26,6 +27,9 @@ type desktopOps interface {
 	capture(context.Context, *captureWorker, int) (capturedFrame, error)
 	xdotool(context.Context, ...string) error
 	clipboard(context.Context, string) error
+	visibleWindow(context.Context, string) (string, error)
+	focused(context.Context, string) bool
+	launch(context.Context, string, ...string) error
 }
 
 // The source dimensions, unlike the JPEG dimensions, are used for input.
@@ -159,7 +163,12 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (contra
 		return stale("stale control_epoch"), nil
 	}
 	d.controlEpoch = a.ControlEpoch
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	timeout := 5 * time.Second
+	if a.Kind == contract.DesktopOpenApp {
+		// Leave room for the geometry check and paint after the focus deadline.
+		timeout = appFocusTimeout + time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	done := make(chan struct{})
 	d.cancelAndWait = func() {
 		cancel()
@@ -182,8 +191,9 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (contra
 		return stale("stale screen_epoch"), nil
 	}
 	// Frames already report the root window size. Between frames, poll
-	// for VNC resizes without extending the TTL on each action.
-	if time.Since(d.geometryAt) >= geometryTTL {
+	// for VNC resizes without extending the TTL on each action. A pure
+	// wait needs no X11 input and should not establish a screen epoch.
+	if a.Kind != contract.DesktopWait && time.Since(d.geometryAt) >= geometryTTL {
 		width, height, err := d.ops.geometry(ctx)
 		if err != nil {
 			return contract.DesktopActionResult{}, err
@@ -196,7 +206,12 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (contra
 	if err := d.execute(ctx, a); err != nil {
 		return contract.DesktopActionResult{}, err
 	}
-	d.screenEpoch++
+	if a.Kind != contract.DesktopWait {
+		d.screenEpoch++
+	}
+	if a.Kind == contract.DesktopOpenApp {
+		d.geometryAt = time.Time{}
+	}
 	return contract.DesktopActionResult{Applied: true, ScreenEpoch: d.screenEpoch, Width: d.width, Height: d.height}, nil
 }
 
@@ -228,8 +243,9 @@ func (d *desktop) control(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *desktop) releaseAll(ctx context.Context) error {
+	// The default inter-key delay adds 84 ms to every control interrupt.
 	return d.ops.xdotool(ctx, "mouseup", "1", "mouseup", "2", "mouseup", "3",
-		"keyup", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L")
+		"keyup", "--delay", "0", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L")
 }
 
 var keyToken = regexp.MustCompile(`^[A-Za-z0-9_+:-]{1,40}$`)
@@ -240,6 +256,13 @@ func pixel(n, size int) string {
 
 func (d *desktop) execute(ctx context.Context, a contract.DesktopAction) error {
 	switch a.Kind {
+	case contract.DesktopOpenApp:
+		return d.openApp(ctx, a.App)
+	case contract.DesktopWait:
+		if a.WaitMS < 100 || a.WaitMS > 2000 {
+			return errInvalidAction
+		}
+		return desktopWait(ctx, time.Duration(a.WaitMS)*time.Millisecond)
 	case contract.DesktopTypeText:
 		text := strings.ReplaceAll(a.Text, "\x00", "")
 		if len(text) == 0 || len(text) > 8192 {
@@ -293,6 +316,66 @@ func (d *desktop) execute(ctx context.Context, a contract.DesktopAction) error {
 		return errInvalidAction
 	}
 	return d.ops.xdotool(ctx, args...)
+}
+
+func desktopWait(ctx context.Context, duration time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(duration):
+		return nil
+	}
+}
+
+const appFocusTimeout = 5 * time.Second
+
+func (d *desktop) openApp(ctx context.Context, app string) error {
+	var class string
+	var args []string
+	switch app {
+	case "browser":
+		class = "google-chrome"
+		args = []string{"--window-position=0,0", "--window-size=1600,860"}
+	case "terminal":
+		class = "xfce4-terminal"
+	case "file_manager":
+		class = "thunar"
+	default:
+		return errInvalidAction
+	}
+
+	poll, cancel := context.WithTimeout(ctx, appFocusTimeout)
+	defer cancel()
+	launched := false
+	for poll.Err() == nil {
+		// A window can vanish during X11 enumeration. Only a successful
+		// search with no matches is grounds to launch a new process.
+		wid, err := d.ops.visibleWindow(poll, class)
+		if err == nil && wid == "" && !launched {
+			if err := d.ops.launch(poll, class, args...); err != nil {
+				return err
+			}
+			launched = true
+		} else if err == nil && wid != "" {
+			err = d.ops.xdotool(poll, "windowactivate", wid, "windowraise", wid, "windowfocus", wid)
+			if err == nil && d.ops.focused(poll, wid) {
+				if !launched {
+					return poll.Err()
+				}
+				// A startup window may disappear or lose focus while painting.
+				if err := desktopWait(ctx, 250*time.Millisecond); err != nil {
+					return err
+				}
+				if d.ops.focused(ctx, wid) {
+					return ctx.Err()
+				}
+			}
+		}
+		if err := desktopWait(poll, 150*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	return poll.Err()
 }
 
 type x11Ops struct{}
@@ -467,6 +550,48 @@ func (x11Ops) capture(ctx context.Context, worker *captureWorker, maxWidth int) 
 
 func (x11Ops) xdotool(ctx context.Context, args ...string) error {
 	return desktopCommand(ctx, "xdotool", args...).Run()
+}
+
+func (x11Ops) visibleWindow(ctx context.Context, class string) (string, error) {
+	out, err := desktopCommand(ctx, "xdotool", "search", "--onlyvisible", "--class", "^"+class+"$").Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 && len(exit.Stderr) == 0 {
+			return "", nil // No matches.
+		}
+		return "", err
+	}
+	wid, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	if n, err := strconv.ParseUint(wid, 10, 32); err != nil || n == 0 {
+		return "", errors.New("invalid X11 window ID")
+	}
+	return wid, nil
+}
+
+func (x11Ops) focused(ctx context.Context, wid string) bool {
+	for _, query := range []string{"getactivewindow", "getwindowfocus"} {
+		out, err := desktopCommand(ctx, "xdotool", query).Output()
+		if err != nil || strings.TrimSpace(string(out)) != wid {
+			return false
+		}
+	}
+	return true
+}
+
+func (x11Ops) launch(ctx context.Context, name string, args ...string) error {
+	// Once started, the application belongs to the desktop session and
+	// must survive both action cancellation and turn process-group cleanup.
+	cmd := exec.Command(name, args...)
+	cmd.Env = childEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait()
+	return nil
 }
 
 func (x11Ops) clipboard(ctx context.Context, text string) error {

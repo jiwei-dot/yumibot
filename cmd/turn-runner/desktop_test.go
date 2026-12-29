@@ -29,6 +29,10 @@ type fakeDesktop struct {
 	text, hash        string
 	failClipboard     bool
 	onCommand         func(context.Context, []string) error
+	onSearch          func(string) (string, error)
+	onFocus           func(string) bool
+	launches          [][]string
+	launchErr         error
 }
 
 func (f *fakeDesktop) geometry(context.Context) (int, int, error) {
@@ -56,6 +60,19 @@ func (f *fakeDesktop) xdotool(ctx context.Context, args ...string) error {
 		return f.onCommand(ctx, args)
 	}
 	return nil
+}
+
+func (f *fakeDesktop) visibleWindow(_ context.Context, class string) (string, error) {
+	return f.onSearch(class)
+}
+
+func (f *fakeDesktop) focused(_ context.Context, wid string) bool {
+	return f.onFocus(wid)
+}
+
+func (f *fakeDesktop) launch(_ context.Context, name string, args ...string) error {
+	f.launches = append(f.launches, append([]string{name}, args...))
+	return f.launchErr
 }
 
 func (f *fakeDesktop) clipboard(_ context.Context, text string) error {
@@ -101,7 +118,7 @@ func TestDesktopAuth(t *testing.T) {
 	}
 }
 
-const releaseCommand = "mouseup 1 mouseup 2 mouseup 3 keyup Shift_L Shift_R Control_L Control_R Alt_L Alt_R Super_L"
+const releaseCommand = "mouseup 1 mouseup 2 mouseup 3 keyup --delay 0 Shift_L Shift_R Control_L Control_R Alt_L Alt_R Super_L"
 
 func TestDesktopActions(t *testing.T) {
 	for _, tc := range []struct {
@@ -241,6 +258,14 @@ func TestDesktopRejectInvalidInput(t *testing.T) {
 	h := newHandlerWithDesktop("", "test-secret", f)
 	for _, a := range []contract.DesktopAction{
 		{Kind: "unknown"},
+		{Kind: contract.DesktopOpenApp},
+		{Kind: contract.DesktopOpenApp, App: "Browser"},
+		{Kind: contract.DesktopOpenApp, App: "google-chrome"},
+		{Kind: contract.DesktopOpenApp, App: "terminal -e sh"},
+		{Kind: contract.DesktopOpenApp, App: "file_manager; id"},
+		{Kind: contract.DesktopWait, WaitMS: -1},
+		{Kind: contract.DesktopWait, WaitMS: 99},
+		{Kind: contract.DesktopWait, WaitMS: 2001},
 		{Kind: contract.DesktopClick, X: -1},
 		{Kind: contract.DesktopDoubleClick, Y: 1001},
 		{Kind: contract.DesktopRightClick, X: 1001},
@@ -263,8 +288,227 @@ func TestDesktopRejectInvalidInput(t *testing.T) {
 	desktopRequest(t, h, "/desktop/act", contract.DesktopAction{Kind: contract.DesktopTypeText, Text: "中文"}, 500, nil)
 	var frame contract.DesktopFrame
 	desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
-	if frame.ScreenEpoch != 1 || len(f.commands) != 0 || f.text != "" {
+	if frame.ScreenEpoch != 1 || len(f.commands) != 0 || len(f.launches) != 0 || f.text != "" {
 		t.Fatal(frame, f)
+	}
+}
+
+func TestDesktopOpenAppReusesWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeDesktop{width: 1600, height: 900}
+		f.onSearch = func(class string) (string, error) {
+			if class != "google-chrome" {
+				t.Fatal(class)
+			}
+			return "42", nil
+		}
+		// A successful windowactivate is not proof of keyboard focus.
+		checks := 0
+		f.onFocus = func(wid string) bool {
+			checks++
+			return wid == "42" && checks == 2
+		}
+		h := newHandlerWithDesktop("", "test-secret", f)
+		var frame contract.DesktopFrame
+		desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
+		a := contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "browser", ScreenEpoch: frame.ScreenEpoch}
+		start := time.Now()
+		var got contract.DesktopActionResult
+		desktopRequest(t, h, "/desktop/act", a, 200, &got)
+		if !got.Applied || got.ScreenEpoch != frame.ScreenEpoch+1 || time.Since(start) != 150*time.Millisecond {
+			t.Fatal(got, time.Since(start))
+		}
+		if len(f.launches) != 0 || len(f.commands) != 2 || checks != 2 {
+			t.Fatal(f.launches, f.commands, checks)
+		}
+		for _, cmd := range f.commands {
+			if !slices.Equal(cmd, strings.Fields("windowactivate 42 windowraise 42 windowfocus 42")) {
+				t.Fatal(cmd)
+			}
+		}
+		// An immediate resize must be detected even within the old TTL.
+		f.width = 1200
+		a.ScreenEpoch = got.ScreenEpoch
+		desktopRequest(t, h, "/desktop/act", a, 200, &got)
+		if !got.Stale || f.queries != 1 || len(f.commands) != 2 {
+			t.Fatal(got, f.queries, f.commands)
+		}
+	})
+}
+
+func TestDesktopOpenAppColdStart(t *testing.T) {
+	for _, tc := range []struct{ app, command string }{
+		{"browser", "google-chrome --window-position=0,0 --window-size=1600,860"},
+		{"terminal", "xfce4-terminal"},
+		{"file_manager", "thunar"},
+	} {
+		t.Run(tc.app, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := &fakeDesktop{width: 1600, height: 900}
+				want := strings.Fields(tc.command)
+				searches, checks := 0, 0
+				f.onSearch = func(class string) (string, error) {
+					searches++
+					if class != want[0] {
+						t.Fatal(class)
+					}
+					switch searches {
+					case 1:
+						return "", errors.New("BadWindow")
+					case 2:
+						if len(f.launches) != 0 {
+							t.Fatal("launched on failed search")
+						}
+						return "", nil
+					case 3:
+						return "", nil
+					case 4:
+						return "41", nil
+					default:
+						return "42", nil
+					}
+				}
+				f.onFocus = func(wid string) bool {
+					checks++
+					// The first window loses focus during the paint settle.
+					return (checks == 1 && wid == "41") || wid == "42"
+				}
+				d := &desktop{ops: f}
+				start := time.Now()
+				got, err := d.perform(t.Context(), contract.DesktopAction{Kind: contract.DesktopOpenApp, App: tc.app})
+				if err != nil || !got.Applied || got.ScreenEpoch != 2 || time.Since(start) != 1100*time.Millisecond {
+					t.Fatal(got, err, time.Since(start))
+				}
+				if len(f.launches) != 1 || !slices.Equal(f.launches[0], want) || searches != 5 || checks != 4 || len(f.commands) != 2 {
+					t.Fatal(f.launches, searches, checks, f.commands)
+				}
+			})
+		})
+	}
+}
+
+func TestDesktopOpenAppFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeDesktop{width: 1600, height: 900, launchErr: errors.New("launch failed")}
+		f.onSearch = func(string) (string, error) { return "", nil }
+		d := &desktop{ops: f}
+		a := contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "terminal"}
+		if got, err := d.perform(t.Context(), a); err != f.launchErr || got.Applied {
+			t.Fatal(got, err)
+		}
+		f.launchErr = nil
+		f.onSearch = func(string) (string, error) { return "42", nil }
+		f.onFocus = func(string) bool { return false }
+		start := time.Now()
+		got, err := d.perform(t.Context(), a)
+		if !errors.Is(err, context.DeadlineExceeded) || got.Applied || time.Since(start) != 5*time.Second || len(f.launches) != 1 {
+			t.Fatal(got, err, time.Since(start), f.launches)
+		}
+	})
+}
+
+func TestDesktopWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeDesktop{width: 1600, height: 900}
+		h := newHandlerWithDesktop("", "test-secret", f)
+		var cold contract.DesktopActionResult
+		desktopRequest(t, h, "/desktop/act", contract.DesktopAction{Kind: contract.DesktopWait, WaitMS: 100}, 200, &cold)
+		if !cold.Applied || cold.ScreenEpoch != 0 || f.queries != 0 {
+			t.Fatal(cold, f.queries)
+		}
+		var frame contract.DesktopFrame
+		desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
+		for _, ms := range []int{100, 750, 2000} {
+			start := time.Now()
+			a := contract.DesktopAction{Kind: contract.DesktopWait, WaitMS: ms, ScreenEpoch: frame.ScreenEpoch}
+			var got contract.DesktopActionResult
+			desktopRequest(t, h, "/desktop/act", a, 200, &got)
+			if !got.Applied || got.ScreenEpoch != frame.ScreenEpoch || time.Since(start) != time.Duration(ms)*time.Millisecond {
+				t.Fatal(got, time.Since(start))
+			}
+		}
+		f.hash = "2222222222222222"
+		var after contract.DesktopFrame
+		desktopRequest(t, h, "/desktop/frame", nil, 200, &after)
+		if after.ScreenEpoch != frame.ScreenEpoch+1 || len(f.commands) != 0 || len(f.launches) != 0 {
+			t.Fatal(after, f)
+		}
+	})
+}
+
+func TestDesktopWindowQueries(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("DISPLAY", ":99")
+	const xdotool = `#!/bin/sh
+[ "$DISPLAY" = :99 ] || exit 2
+case "$*" in
+    'search --onlyvisible --class ^google-chrome$') printf '42\n43\n';;
+    'search --onlyvisible --class ^xfce4-terminal$') exit 1;;
+    'search --onlyvisible --class ^thunar$') echo BadWindow >&2; exit 1;;
+    getactivewindow) echo 42;;
+    getwindowfocus) echo 43;;
+    *) exit 2;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "xdotool"), []byte(xdotool), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ops := x11Ops{}
+	if wid, err := ops.visibleWindow(t.Context(), "google-chrome"); err != nil || wid != "42" {
+		t.Fatal(wid, err)
+	}
+	if wid, err := ops.visibleWindow(t.Context(), "xfce4-terminal"); err != nil || wid != "" {
+		t.Fatal(wid, err)
+	}
+	if _, err := ops.visibleWindow(t.Context(), "thunar"); err == nil {
+		t.Fatal("treated an X11 failure as no matches")
+	}
+	if ops.focused(t.Context(), "42") || ops.focused(t.Context(), "43") {
+		t.Fatal("active window and keyboard focus disagree")
+	}
+}
+
+func TestDesktopInterruptWaitAndOpenApp(t *testing.T) {
+	for _, stage := range []string{"wait", "poll", "paint"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := &fakeDesktop{width: 1600, height: 900}
+				f.onSearch = func(string) (string, error) {
+					if stage == "paint" && len(f.launches) == 1 {
+						return "42", nil
+					}
+					return "", nil
+				}
+				f.onFocus = func(string) bool { return true }
+				d := &desktop{ops: f}
+				a := contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "terminal"}
+				if stage == "wait" {
+					a = contract.DesktopAction{Kind: contract.DesktopWait, WaitMS: 2000}
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := d.perform(t.Context(), a)
+					done <- err
+				}()
+				synctest.Wait()
+				if stage == "paint" {
+					time.Sleep(175 * time.Millisecond)
+					synctest.Wait()
+					if len(f.commands) != 1 {
+						t.Fatal("not settling after activation", f.commands)
+					}
+				}
+				start := time.Now()
+				desktopRequest(t, http.HandlerFunc(d.control), "/desktop/control", map[string]int{"control_epoch": 1}, 204, nil)
+				if err := <-done; !errors.Is(err, context.Canceled) || time.Since(start) >= 50*time.Millisecond {
+					t.Fatal(err, time.Since(start))
+				}
+				if !slices.Equal(f.commands[len(f.commands)-1], strings.Fields(releaseCommand)) {
+					t.Fatal(f.commands)
+				}
+			})
+		})
 	}
 }
 
