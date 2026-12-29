@@ -243,7 +243,9 @@ func TestRunnerDesktopClient(t *testing.T) {
 		}
 		switch r.Method + " " + r.RequestURI {
 		case "GET /desktop/frame?max_width=960":
-			fmt.Fprint(w, `{"width":960,"height":540,"screen_epoch":7,"image_jpeg":"/9j/2Q=="}`)
+			fmt.Fprint(w, `{"width":960,"height":540,"screen_epoch":7,"frame_hash":"0123456789abcdef","image_jpeg":"/9j/2Q=="}`)
+		case "GET /desktop/frame?max_width=640":
+			fmt.Fprint(w, `{"width":640,"screen_epoch":9,"image_jpeg":"/9j/2Q==","frame_hash":123}`)
 		case "POST /desktop/act":
 			var a contract.DesktopAction
 			if err := json.NewDecoder(r.Body).Decode(&a); err != nil || a.Kind != contract.DesktopTypeText || a.Text != "你好" || a.ControlEpoch != 5 || a.ScreenEpoch != 7 {
@@ -265,8 +267,11 @@ func TestRunnerDesktopClient(t *testing.T) {
 	c := NewRunnerClient(s.URL, "runner")
 	ctx := t.Context()
 	f, err := c.CaptureDesktop(ctx, 960)
-	if err != nil || f.Width != 960 || f.Height != 540 || f.ScreenEpoch != 7 || string(f.ImageJPEG) != "\xff\xd8\xff\xd9" {
+	if err != nil || f.Width != 960 || f.Height != 540 || f.ScreenEpoch != 7 || f.FrameHash != "0123456789abcdef" || string(f.ImageJPEG) != "\xff\xd8\xff\xd9" {
 		t.Fatal(f, err)
+	}
+	if bad, err := c.CaptureDesktop(ctx, 640); err == nil || bad.ScreenEpoch != 0 || len(bad.ImageJPEG) != 0 {
+		t.Fatal("malformed frame hash returned usable frame", bad, err)
 	}
 	got, err := c.PerformDesktopAction(ctx, contract.DesktopAction{
 		Kind: contract.DesktopTypeText, Text: "你好", ControlEpoch: 5, ScreenEpoch: f.ScreenEpoch,

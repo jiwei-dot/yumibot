@@ -3,10 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -19,7 +25,7 @@ type fakeDesktop struct {
 	width, height     int
 	queries, maxWidth int
 	commands          [][]string
-	text              string
+	text, hash        string
 	failClipboard     bool
 	onCommand         func(context.Context, []string) error
 }
@@ -29,10 +35,18 @@ func (f *fakeDesktop) geometry(context.Context) (int, int, error) {
 	return f.width, f.height, nil
 }
 
-func (f *fakeDesktop) capture(_ context.Context, maxWidth int) (contract.DesktopFrame, error) {
+func (f *fakeDesktop) capture(_ context.Context, _ *captureWorker, maxWidth int) (capturedFrame, error) {
 	f.maxWidth = maxWidth
 	width := min(maxWidth, f.width)
-	return contract.DesktopFrame{Width: width, Height: f.height * width / f.width, ImageJPEG: []byte("jpeg")}, nil
+	if f.hash == "" {
+		f.hash = "0000000000000001"
+	}
+	return capturedFrame{
+		sourceWidth: f.width, sourceHeight: f.height,
+		DesktopFrame: contract.DesktopFrame{
+			Width: width, Height: f.height * width / f.width, FrameHash: f.hash, ImageJPEG: []byte("jpeg"),
+		},
+	}, nil
 }
 
 func (f *fakeDesktop) xdotool(ctx context.Context, args ...string) error {
@@ -98,11 +112,16 @@ func TestDesktopActions(t *testing.T) {
 		{"double", contract.DesktopAction{Kind: contract.DesktopDoubleClick, X: 1000, Y: 1000}, "mousemove 1599 899 click --repeat 2 --delay 80 1"},
 		{"right", contract.DesktopAction{Kind: contract.DesktopRightClick, X: 1, Y: 5}, "mousemove 2 5 click 3"},
 		{"move", contract.DesktopAction{Kind: contract.DesktopMove}, "mousemove 0 0"},
+		{"move center", contract.DesktopAction{Kind: contract.DesktopMove, X: 500, Y: 500}, "mousemove 800 450"},
+		{"drag edges", contract.DesktopAction{Kind: contract.DesktopDrag, X: 1000, ToY: 1000}, "mousemove 1599 0 mousedown 1 mousemove 0 899 mouseup 1"},
 		{"drag", contract.DesktopAction{Kind: contract.DesktopDrag, X: 250, Y: 500, ToX: 1000, ToY: 1}, "mousemove 400 450 mousedown 1 mousemove 1599 1 mouseup 1"},
 		{"scroll down", contract.DesktopAction{Kind: contract.DesktopScroll, Y: 500, DeltaY: 20}, "mousemove 0 450 click --repeat 12 5"},
 		{"scroll up", contract.DesktopAction{Kind: contract.DesktopScroll, DeltaY: -3}, "click --repeat 3 4"},
 		{"scroll minimum", contract.DesktopAction{Kind: contract.DesktopScroll, DeltaY: 1}, "click --repeat 1 5"},
 		{"keys", contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{"ctrl", "Shift_L", "t"}}, "key --clearmodifiers ctrl+Shift_L+t"},
+		{"eight keys", contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{"a", "b", "c", "d", "e", "f", "g", "h"}}, "key --clearmodifiers a+b+c+d+e+f+g+h"},
+		{"8192 bytes", contract.DesktopAction{Kind: contract.DesktopTypeText, Text: strings.Repeat("𠀀", 2048)}, "key --clearmodifiers ctrl+v"},
+		{"escaped text", contract.DesktopAction{Kind: contract.DesktopTypeText, Text: strings.Repeat("&", 8192)}, "key --clearmodifiers ctrl+v"},
 		{"paste", contract.DesktopAction{Kind: contract.DesktopTypeText, Text: "你好\x00 🌍\n$(date)"}, "key --clearmodifiers ctrl+v"},
 		{"release", contract.DesktopAction{Kind: contract.DesktopReleaseAll}, releaseCommand},
 	} {
@@ -133,7 +152,7 @@ func TestDesktopEpochs(t *testing.T) {
 	for query, maxWidth := range map[string]int{"": 1280, "?max_width=1": 320, "?max_width=960": 960, "?max_width=2500": 1920} {
 		var frame contract.DesktopFrame
 		desktopRequest(t, h, "/desktop/frame"+query, nil, 200, &frame)
-		if frame.ScreenEpoch != 1 || f.maxWidth != maxWidth || frame.Width != min(maxWidth, 1600) || frame.Height != frame.Width*9/16 || string(frame.ImageJPEG) != "jpeg" {
+		if frame.ScreenEpoch != 1 || frame.FrameHash != "0000000000000001" || f.maxWidth != maxWidth || frame.Width != min(maxWidth, 1600) || frame.Height != frame.Width*9/16 || string(frame.ImageJPEG) != "jpeg" {
 			t.Fatal(query, frame)
 		}
 	}
@@ -185,10 +204,10 @@ func TestDesktopRejectInvalidInput(t *testing.T) {
 		{Kind: contract.DesktopDrag, ToX: -1},
 		{Kind: contract.DesktopDrag, ToY: 1001},
 		{Kind: contract.DesktopScroll, X: -1},
-		{Kind: contract.DesktopTypeText, Text: strings.Repeat("文", 667)},
+		{Kind: contract.DesktopTypeText, Text: strings.Repeat("𠀀", 2048) + "a"},
 		{Kind: contract.DesktopTypeText, Text: "\x00"},
 		{Kind: contract.DesktopPressKey},
-		{Kind: contract.DesktopPressKey, Keys: []string{"a", "b", "c", "d", "e", "f"}},
+		{Kind: contract.DesktopPressKey, Keys: []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}},
 		{Kind: contract.DesktopPressKey, Keys: []string{"ctrl", "a;ls"}},
 		{Kind: contract.DesktopPressKey, Keys: []string{"--repeat"}},
 		{Kind: contract.DesktopPressKey, Keys: []string{strings.Repeat("a", 41)}},
@@ -308,5 +327,160 @@ func TestDesktopConcurrentActionsUseFrameOnce(t *testing.T) {
 	}
 	if applied != 1 || len(f.commands) != 1 {
 		t.Fatalf("applied %d, ran %v", applied, f.commands)
+	}
+}
+
+func TestDesktopExternalChange(t *testing.T) {
+	f := &fakeDesktop{width: 1600, height: 900, hash: "1111111111111111"}
+	h := newHandlerWithDesktop("", "test-secret", f)
+	var before, after contract.DesktopFrame
+	desktopRequest(t, h, "/desktop/frame", nil, 200, &before)
+	f.hash = "2222222222222222" // The page changed without a runner action.
+	for range 2 {
+		desktopRequest(t, h, "/desktop/frame", nil, 200, &after)
+		if after.FrameHash != f.hash || after.ScreenEpoch != before.ScreenEpoch+1 {
+			t.Fatalf("before %+v after %+v", before, after)
+		}
+	}
+	a := contract.DesktopAction{Kind: contract.DesktopDrag, ScreenEpoch: before.ScreenEpoch}
+	var got contract.DesktopActionResult
+	desktopRequest(t, h, "/desktop/act", a, 200, &got)
+	if got != (contract.DesktopActionResult{Stale: true, Reason: "stale screen_epoch", ScreenEpoch: after.ScreenEpoch}) || len(f.commands) != 0 {
+		t.Fatal(got, f.commands)
+	}
+}
+
+func TestDesktopWorkerRecovery(t *testing.T) {
+	// Simulate the pipe protocol and scrot without requiring X11 or Pillow.
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("PATH", dir)
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var img, reply bytes.Buffer
+	if err := jpeg.Encode(&img, image.NewGray(image.Rect(0, 0, 320, 180)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := binary.Write(&reply, binary.BigEndian, []uint32{1600, 900, uint32(img.Len())}); err != nil {
+		t.Fatal(err)
+	}
+	reply.WriteString("12345678")
+	reply.Write(img.Bytes())
+	write("reply", reply.Bytes())
+	write("scrot", []byte(`#!/bin/sh
+[ "$1" = -o ] && cp "$HOME/reply" "$2"
+`))
+	write("python3", []byte(`#!/bin/sh
+if [ "$#" = 5 ]; then
+    [ "$5" = 320 ] && cat "$4"
+    exit
+fi
+while read width; do
+    case "$width" in
+        320) cat "$HOME/reply";;
+        321) exec sleep 30;;
+        *) exit 1;;
+    esac
+done
+`))
+	d := &desktop{ops: x11Ops{}}
+	defer d.worker.stop()
+	capture := func() {
+		t.Helper()
+		f, err := d.snapshot(t.Context(), 320)
+		if err != nil || f.FrameHash != "3132333435363738" || f.ScreenEpoch != 1 || f.Width != 320 || f.Height != 180 || d.width != 1600 || d.height != 900 {
+			t.Fatalf("got %dx%d %q epoch %d, err %v", f.Width, f.Height, f.FrameHash, f.ScreenEpoch, err)
+		}
+	}
+	capture()
+	first := d.worker.cmd
+	capture()
+	if first == nil || d.worker.cmd != first {
+		t.Fatal("worker was not reused")
+	}
+	if err := first.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	capture()
+	if d.worker.cmd != nil || first.ProcessState == nil {
+		t.Fatal("crashed worker not reaped after fallback")
+	}
+	capture()
+	if d.worker.cmd == nil {
+		t.Fatal("worker did not restart")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := d.snapshot(ctx, 321); !errors.Is(err, context.DeadlineExceeded) || d.worker.cmd != nil {
+		t.Fatal("hung worker not canceled", err)
+	}
+	capture()
+}
+
+func TestDesktopPerceptualHash(t *testing.T) {
+	if err := exec.Command("python3", "-c", "from PIL import Image, ImageGrab; Image.Resampling.BOX").Run(); err != nil {
+		t.Skip("Python with Pillow unavailable")
+	}
+	// No requests on stdin, so the script never accesses a real display.
+	cmd := exec.CommandContext(t.Context(), "python3", "-c", captureScript+`
+screen = Image.new("RGB", (1600, 900), "white")
+emit(screen, 1280)
+screen.paste("black", (10, 10, 11, 26))
+emit(screen, 320)
+screen.paste("black", (100, 100, 300, 200))
+emit(screen, 320)
+`)
+	data, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := bytes.NewReader(data)
+	hash := func() string {
+		t.Helper()
+		f, err := readCapture(r)
+		if err != nil || len(f.FrameHash) != 16 {
+			t.Fatalf("hash %q, error %v", f.FrameHash, err)
+		}
+		return f.FrameHash
+	}
+	before, caret, popup := hash(), hash(), hash()
+	if before != caret || before == popup {
+		t.Fatalf("before %q, caret %q, popup %q", before, caret, popup)
+	}
+}
+
+type blockedCapture struct {
+	fakeDesktop
+	started chan struct{}
+}
+
+func (b *blockedCapture) capture(ctx context.Context, _ *captureWorker, _ int) (capturedFrame, error) {
+	close(b.started)
+	<-ctx.Done()
+	return capturedFrame{}, ctx.Err()
+}
+
+func TestDesktopResetDuringCapture(t *testing.T) {
+	b := &blockedCapture{started: make(chan struct{})}
+	d := &desktop{ops: b}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.snapshot(ctx, 1280)
+		done <- err
+	}()
+	<-b.started
+	desktopRequest(t, http.HandlerFunc(d.control), "/desktop/control", map[string]int{"control_epoch": 2}, 204, nil)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal("reset waited for capture timeout", err)
+	}
+	if len(b.commands) != 1 || !slices.Equal(b.commands[0], strings.Fields(releaseCommand)) {
+		t.Fatal(b.commands)
 	}
 }

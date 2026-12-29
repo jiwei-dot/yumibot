@@ -36,9 +36,14 @@ func (c *RunnerClient) Health(ctx context.Context) error {
 	return c.call(ctx, http.MethodGet, "/health", nil, nil)
 }
 
-func (c *RunnerClient) CaptureDesktop(ctx context.Context, maxWidth int) (out contract.DesktopFrame, err error) {
-	err = c.call(ctx, http.MethodGet, "/desktop/frame?max_width="+strconv.Itoa(maxWidth), nil, &out)
-	return
+func (c *RunnerClient) CaptureDesktop(ctx context.Context, maxWidth int) (contract.DesktopFrame, error) {
+	var frame contract.DesktopFrame
+	path := "/desktop/frame?max_width=" + strconv.Itoa(maxWidth)
+	if err := c.call(ctx, http.MethodGet, path, nil, &frame); err != nil {
+		// Never expose an epoch or image from a partially decoded frame.
+		return contract.DesktopFrame{}, err
+	}
+	return frame, nil
 }
 
 func (c *RunnerClient) PerformDesktopAction(ctx context.Context, action contract.DesktopAction) (out contract.DesktopActionResult, err error) {

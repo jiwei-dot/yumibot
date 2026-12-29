@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"image/jpeg"
@@ -21,9 +23,15 @@ import (
 
 type desktopOps interface {
 	geometry(context.Context) (int, int, error)
-	capture(context.Context, int) (contract.DesktopFrame, error)
+	capture(context.Context, *captureWorker, int) (capturedFrame, error)
 	xdotool(context.Context, ...string) error
 	clipboard(context.Context, string) error
+}
+
+// The source dimensions, unlike the JPEG dimensions, are used for input.
+type capturedFrame struct {
+	contract.DesktopFrame
+	sourceWidth, sourceHeight int
 }
 
 type desktop struct {
@@ -31,26 +39,45 @@ type desktop struct {
 
 	// Serialize snapshots and actions through completion, including the
 	// geometry check. The screen size is independent of the JPEG size.
-	mu            sync.Mutex
+	initGate      sync.Once
+	gate          chan struct{}
+	worker        captureWorker
+	frameHash     string
 	width, height int
 	screenEpoch   int64
 
-	// Reset must be able to interrupt an action while it holds mu.
+	// Reset must be able to interrupt an action while it holds the gate.
 	controlMu     sync.Mutex
 	controlEpoch  int64
 	cancelAndWait func()
 }
 
-func (d *desktop) refresh(ctx context.Context) error {
-	width, height, err := d.ops.geometry(ctx)
-	if err != nil {
+func (d *desktop) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if d.width != width || d.height != height {
-		d.width, d.height = width, height
+	d.initGate.Do(func() { d.gate = make(chan struct{}, 1) })
+	select {
+	case d.gate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *desktop) unlock() { <-d.gate }
+
+func (d *desktop) observe(width, height int, hash string) {
+	// Count a resize and a simultaneous visual change once. Geometry-only
+	// checks before actions must preserve the last observed hash.
+	changed := hash != "" && d.frameHash != "" && hash != d.frameHash
+	if d.width != width || d.height != height || changed {
 		d.screenEpoch++
 	}
-	return nil
+	d.width, d.height = width, height
+	if hash != "" {
+		d.frameHash = hash
+	}
 }
 
 func (d *desktop) frame(w http.ResponseWriter, r *http.Request) {
@@ -69,20 +96,24 @@ func (d *desktop) frame(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *desktop) snapshot(ctx context.Context, maxWidth int) (contract.DesktopFrame, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if err := d.refresh(ctx); err != nil {
+	if err := d.lock(ctx); err != nil {
 		return contract.DesktopFrame{}, err
 	}
-	frame, err := d.ops.capture(ctx, maxWidth)
+	defer d.unlock()
+	frame, err := d.ops.capture(ctx, &d.worker, maxWidth)
+	if err != nil {
+		return contract.DesktopFrame{}, err
+	}
+	d.observe(frame.sourceWidth, frame.sourceHeight, frame.FrameHash)
 	frame.ScreenEpoch = d.screenEpoch
-	return frame, err
+	return frame.DesktopFrame, nil
 }
 
 func decodeDesktop(w http.ResponseWriter, r *http.Request, v any) bool {
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	// JSON escaping can expand each of the 8192 input bytes to six bytes.
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil || json.Unmarshal(data, v) != nil {
 		http.Error(w, "invalid desktop request", http.StatusBadRequest)
 		return false
@@ -111,8 +142,10 @@ func (d *desktop) act(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (contract.DesktopActionResult, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	if err := d.lock(ctx); err != nil {
+		return contract.DesktopActionResult{}, err
+	}
+	defer d.unlock()
 	stale := func(reason string) contract.DesktopActionResult {
 		return contract.DesktopActionResult{Stale: true, Reason: reason, ScreenEpoch: d.screenEpoch}
 	}
@@ -145,9 +178,11 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (contra
 	if mismatch() {
 		return stale("stale screen_epoch"), nil
 	}
-	if err := d.refresh(ctx); err != nil {
+	width, height, err := d.ops.geometry(ctx)
+	if err != nil {
 		return contract.DesktopActionResult{}, err
 	}
+	d.observe(width, height, "")
 	if mismatch() {
 		return stale("stale screen_epoch"), nil
 	}
@@ -200,7 +235,7 @@ func (d *desktop) execute(ctx context.Context, a contract.DesktopAction) error {
 	switch a.Kind {
 	case contract.DesktopTypeText:
 		text := strings.ReplaceAll(a.Text, "\x00", "")
-		if len(text) == 0 || len(text) > 2000 {
+		if len(text) == 0 || len(text) > 8192 {
 			return errInvalidAction
 		}
 		if err := d.ops.clipboard(ctx, text); err != nil {
@@ -208,7 +243,7 @@ func (d *desktop) execute(ctx context.Context, a contract.DesktopAction) error {
 		}
 		return d.ops.xdotool(ctx, "key", "--clearmodifiers", "ctrl+v")
 	case contract.DesktopPressKey:
-		if len(a.Keys) == 0 || len(a.Keys) > 5 {
+		if len(a.Keys) == 0 || len(a.Keys) > 8 {
 			return errInvalidAction
 		}
 		for _, key := range a.Keys {
@@ -279,40 +314,148 @@ func (x11Ops) geometry(ctx context.Context) (int, int, error) {
 	return 0, 0, errors.New("invalid X11 dimensions")
 }
 
-const resizeJPEG = `
-import sys
+// Both paths hash the original pixels, before resizing or JPEG compression.
+// Pillow's XCB backend reads the root window directly, without a subprocess.
+const captureScript = `
+import hashlib, io, os, struct, sys
 from PIL import Image
 
-with Image.open(sys.argv[1]) as image:
-    width = int(sys.argv[2])
+def emit(image, width):
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    grid = image.convert("L").resize((32, 18), Image.Resampling.BOX)
+    digest = hashlib.blake2b(bytes(v >> 3 for v in grid.tobytes()), digest_size=8).digest()
+    source = image.size
     if image.width > width:
         height = max(1, round(image.height * width / image.width))
         image = image.resize((width, height), Image.Resampling.BILINEAR)
-    image.convert("RGB").save(sys.stdout.buffer, "JPEG", quality=72)
+    buf = io.BytesIO()
+    image.save(buf, "JPEG", quality=72)
+    data = buf.getbuffer()
+    out = sys.stdout.buffer
+    out.write(struct.pack(">III8s", *source, len(data), digest))
+    out.write(data)
+    out.flush()
+
+if len(sys.argv) > 1:
+    with Image.open(sys.argv[1]) as image:
+        emit(image, int(sys.argv[2]))
+else:
+    from PIL import ImageGrab
+    for line in sys.stdin:
+        emit(ImageGrab.grab(xdisplay=os.environ["DISPLAY"]), int(line))
 `
 
-func (x11Ops) capture(ctx context.Context, maxWidth int) (contract.DesktopFrame, error) {
-	var frame contract.DesktopFrame
-	f, err := os.CreateTemp("", "desktop-*.png")
-	if err != nil {
-		return frame, err
+func readCapture(r io.Reader) (capturedFrame, error) {
+	var header struct {
+		Width, Height, Length uint32
+		Hash                  [8]byte
 	}
-	defer os.Remove(f.Name())
-	if err := f.Close(); err != nil {
-		return frame, err
+	if err := binary.Read(r, binary.BigEndian, &header); err != nil {
+		return capturedFrame{}, err
 	}
-	if err := desktopCommand(ctx, "scrot", "-o", f.Name()).Run(); err != nil {
-		return frame, err
+	if header.Width == 0 || header.Height == 0 || header.Length > 12<<20 {
+		return capturedFrame{}, errors.New("invalid desktop capture header")
 	}
-	data, err := desktopCommand(ctx, "python3", "-I", "-c", resizeJPEG, f.Name(), strconv.Itoa(maxWidth)).Output()
-	if err != nil {
-		return frame, err
+	data := make([]byte, header.Length)
+	if _, err := io.ReadFull(r, data); err != nil {
+		return capturedFrame{}, err
 	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
+		return capturedFrame{}, err
+	}
+	return capturedFrame{
+		sourceWidth: int(header.Width), sourceHeight: int(header.Height),
+		DesktopFrame: contract.DesktopFrame{
+			Width: cfg.Width, Height: cfg.Height, ImageJPEG: data,
+			FrameHash: hex.EncodeToString(header.Hash[:]),
+		},
+	}, nil
+}
+
+// One worker per desktop, used only under the snapshot/action gate.
+type captureWorker struct {
+	cmd *exec.Cmd
+	in  io.WriteCloser
+	out io.ReadCloser
+}
+
+func (w *captureWorker) start() error {
+	cmd := desktopCommand(context.Background(), "python3", "-I", "-c", captureScript)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		in.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	w.cmd, w.in, w.out = cmd, in, out
+	return nil
+}
+
+func (w *captureWorker) stop() {
+	if w.cmd != nil {
+		_ = w.cmd.Process.Kill()
+		_ = w.cmd.Wait()
+		*w = captureWorker{}
+	}
+}
+
+func (w *captureWorker) capture(ctx context.Context, maxWidth int) (capturedFrame, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if w.cmd == nil {
+		if err := w.start(); err != nil {
+			return capturedFrame{}, err
+		}
+	}
+	// Killing the worker unblocks either pipe. Never reuse a stream after
+	// cancellation or a partial reply, even if the next request has the same width.
+	process := w.cmd.Process
+	stop := context.AfterFunc(ctx, func() { _ = process.Kill() })
+	_, err := io.WriteString(w.in, strconv.Itoa(maxWidth)+"\n")
+	var frame capturedFrame
+	if err == nil {
+		frame, err = readCapture(w.out)
+	}
+	if !stop() {
+		err = ctx.Err()
+	}
+	if err != nil {
+		w.stop()
+	}
+	return frame, err
+}
+
+func (x11Ops) capture(ctx context.Context, worker *captureWorker, maxWidth int) (capturedFrame, error) {
+	frame, err := worker.capture(ctx, maxWidth)
+	if err == nil || ctx.Err() != nil {
 		return frame, err
 	}
-	return contract.DesktopFrame{Width: cfg.Width, Height: cfg.Height, ImageJPEG: data}, nil
+	// XCB unavailable, worker crashed or timed out. Retry the worker on
+	// the next snapshot, using the remaining deadline for scrot this time.
+	f, err := os.CreateTemp("", "desktop-*.png")
+	if err != nil {
+		return capturedFrame{}, err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Close(); err != nil {
+		return capturedFrame{}, err
+	}
+	if err := desktopCommand(ctx, "scrot", "-o", f.Name()).Run(); err != nil {
+		return capturedFrame{}, err
+	}
+	data, err := desktopCommand(ctx, "python3", "-I", "-c", captureScript, f.Name(), strconv.Itoa(maxWidth)).Output()
+	if err != nil {
+		return capturedFrame{}, err
+	}
+	return readCapture(bytes.NewReader(data))
 }
 
 func (x11Ops) xdotool(ctx context.Context, args ...string) error {
