@@ -31,7 +31,12 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
   const listening = !live.muted || live.pushing
   const speaking = live.speaking || live.state === "speaking"
   const acting = working(live.state)
-  const { ask, notice } = live
+  const { ask, notice, listenState } = live
+  const clarify = ask?.ask_kind === "clarify"
+  const status = {
+    off: "Talk or type", listening: live.pushing ? "按住说话" : live.browserASR ? "浏览器听写中" : "免提常开",
+    speech: "正在聆听…", decoding: "正在识别…", unavailable: "语音识别不可用",
+  }[listenState]
   const output = live.voiceOut ? "Disable voice output" : "Enable voice output"
   const label = notice?.text?.replace(/^\s*\[?\d+\s*\/\s*\d+\]?\s+/, "")
   const step = label || live.hud?.label || notice?.goal || live.goal || "正在执行…"
@@ -42,17 +47,27 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
     <div ref={bar} data-slot="command-capsule" tabIndex={-1} className="group/capsule relative mx-auto max-w-xs outline-none">
       <IridescentFrame phase={phase} className={cn("pointer-events-auto w-full", !ask && "rounded-full")} innerClassName="p-1">
         {ask && (
-          <div role="group" aria-label="Confirm action" className="flex min-w-0 basis-full flex-wrap items-center gap-2 border-b p-2">
-            <p role="status" className="max-h-[25dvh] min-w-32 flex-1 overflow-y-auto text-sm wrap-anywhere">{ask.text}</p>
-            <Button size="sm" variant="ghost" onClick={() => live.confirm(false)}>取消</Button>
-            <Button size="sm" onClick={() => live.confirm(true)}>确认</Button>
+          <div role="group" aria-label={clarify ? "Clarification" : "Confirm action"}
+            className="flex min-w-0 basis-full flex-wrap items-center gap-2 border-b p-2">
+            <div className="min-w-32 flex-1">
+              <p role="status" className="max-h-[25dvh] overflow-y-auto text-sm wrap-anywhere">{ask.text}</p>
+              <p className="mt-1 text-xs text-muted-foreground">{clarify ? "直接说出或输入回答" : "说「确认」或「取消」"}</p>
+            </div>
+            {clarify ? (
+              <Button size="icon-sm" variant="ghost" aria-label="Dismiss question" onClick={() => live.interrupt("esc")}>×</Button>
+            ) : (
+              <>
+                <Button size="sm" variant="ghost" onClick={() => live.confirm(false)}>取消</Button>
+                <Button size="sm" onClick={() => live.confirm(true)}>确认</Button>
+              </>
+            )}
           </div>
         )}
         <div className="flex items-center gap-1 pl-3">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             {done && <Check className="size-4 shrink-0 text-brand" />}
             <div className="relative min-w-0 flex-1">
-              <input aria-label="Live command" placeholder="Talk or type" value={draft}
+              <input aria-label="Live command" placeholder={speaking ? "正在播报…" : status} value={draft}
                 disabled={!live.active} enterKeyHint="send" autoComplete="off"
                 className={cn("h-9 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground",
                   caption && "placeholder:text-transparent")}
@@ -76,7 +91,7 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
             acting && "overflow-hidden group-focus-within/capsule:w-auto group-hover/capsule:w-auto [@media(hover:hover)]:w-0")}>
             <Button size="icon-sm" variant={listening ? "default" : "ghost"} className="rounded-full"
               aria-label="Live Voice" aria-pressed={listening} disabled={!live.active}
-              title={listening ? "Mute microphone" : live.micActivated ? "Live Voice · Hold Space to talk" : "Live Voice"} onClick={event => {
+              title={listening ? status + " · Mute microphone" : live.micActivated ? "Live Voice · Hold Space to talk" : "Live Voice"} onClick={event => {
                 if (listening && event.detail) bar.current?.focus()
                 live.toggleMute()
               }}>

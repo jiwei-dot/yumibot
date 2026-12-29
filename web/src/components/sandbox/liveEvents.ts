@@ -1,11 +1,12 @@
-import type { LiveAnnotation, LiveInterruptReason, LiveServerEvent, LiveState } from "@/api/liveTypes"
+import type { LiveAnnotation, LiveInterruptReason, LiveListenState, LiveServerEvent, LiveState } from "@/api/liveTypes"
 
 type Delivery = "reply" | "canvas" | "blocked" | "complete" | null
 
 export const initial = {
   active: false, state: "idle" as LiveState, transcript: "", goal: "", spoken: "", speaking: false,
   hud: null as LiveServerEvent | null, notice: null as LiveServerEvent | null, ask: null as LiveServerEvent | null,
-  voiceOut: false, muted: true, micActivated: false, pushing: false, level: 0, error: "", completion: 0,
+  listenState: "off" as LiveListenState, browserASR: false, voiceOut: false,
+  muted: true, micActivated: false, pushing: false, level: 0, error: "", completion: 0,
   annotations: [] as LiveAnnotation[], reply: null as LiveServerEvent | null, delivery: null as Delivery,
 }
 export type Snapshot = typeof initial
@@ -25,22 +26,26 @@ export function interruptedView(view: Snapshot, reason: LiveInterruptReason): Pa
 
 // A delivery is provisional until idle. Never infer a new success from a still-visible overlay.
 export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snapshot> {
-  const { state, text = "" } = event
+  const { state, text = "", listen_state } = event
+  const listening = listen_state && !view.browserASR ? { listenState: listen_state } : {}
   switch (event.type) {
     case "state":
-      if (!state) return {}
+      if (!state) return listening
       if (state === "idle" && (view.delivery === "canvas" || view.delivery === "reply") && !view.error) {
-        return { state, ask: null, delivery: "complete", completion: view.completion + 1 }
+        return { ...listening, state, ask: null, delivery: "complete", completion: view.completion + 1 }
       }
       if (working(state) && !working(view.state)) {
-        return { state, ask: null, error: "", delivery: null, notice: view.notice?.done ? null : view.notice }
+        return { ...listening, state, ask: null, error: "", delivery: null, notice: view.notice?.done ? null : view.notice }
       }
-      return { state, ask: state === "waiting" ? view.ask : null }
-    case "transcript":
+      return { ...listening, state, ask: state === "waiting" ? view.ask : null }
+    case "transcript": {
+      const ready = view.muted && !view.pushing ? "off" : "listening"
       if (event.empty || event.final) {
-        return !event.empty && text.trim() ? command(text.trim()) : { transcript: "", state: "idle" }
+        const result = !event.empty && text.trim() ? command(text.trim()) : { transcript: "" }
+        return { ...result, listenState: listen_state ?? ready }
       }
-      return { transcript: text, error: "" }
+      return { transcript: text, listenState: listen_state ?? "speech", error: "" }
+    }
     case "notice":
       return { notice: event, error: "", goal: event.goal || view.goal, delivery: event.done === true ? "complete" : null,
         ...(event.done === true ? { state: "idle", ask: null, completion: view.completion + 1 } : {}) }
