@@ -6,7 +6,7 @@ import { act, createElement, useState } from "react"
 import { mounted } from "./mounted.mjs"
 
 const click = { type: "hud", kind: "click", x: 625, y: 201, box: [500, 100, 730, 280], label: "点击：导出" }
-const controls = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+const controls = { echoCancellation: true, noiseSuppression: true, autoGainControl: false, channelCount: 1 }
 
 test("Live Voice in Desktop Theater", async t => {
   const { window, server, createRoot, find, byName, press, key, action, input } = await mounted(t)

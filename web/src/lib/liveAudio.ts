@@ -166,7 +166,7 @@ export function microphone(events: Capture, suppress: () => boolean) {
       if (context.state === "suspended") await context.resume()
       if (closed) return
       stream = await window.navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false, channelCount: 1 },
       })
       if (closed) {
         stream.getTracks().forEach(track => track.stop())

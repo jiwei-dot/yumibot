@@ -92,7 +92,7 @@ func (size screenshotSize) stepSchema() object {
 	}
 	actionProperties := object{
 		"action": enum("click", "double_click", "right_click", "move", "drag", "scroll", "type_text", "press_key",
-			"open_app", "wait", "annotate", "clear_annotations", "reply", "highlight", "done", "ask_user"),
+			"open_app", "wait", "annotate", "clear_annotations", "reply", "highlight", "done", "ask_user", "ignore"),
 		"x": x, "y": y, "to_x": x, "to_y": y,
 		"delta_y":   object{"type": "integer", "minimum": -10, "maximum": 10},
 		"text":      object{"type": "string", "maxLength": 2000},
@@ -126,7 +126,7 @@ DO: Operate quietly. ALWAYS use open_app alone to launch or focus browser, termi
 SHOW: Use annotate to replace the persistent hand-drawn canvas with 1-8 items. Choose blue, orange, green or red. For box/circle use box, for arrow/line use from and to points, for callout use anchor and text. Limit item text to 80 characters. Set spotlight if useful. Use clear_annotations to remove overlays.
 ANSWER: Use reply to answer directly on screen in the user's language. Provide text (1-800 characters), optional title (up to 40), status (answer, summary or blocked) and optional anchor. Combine with annotate for visual explanations. Set done: true when the presentation fulfills the request.
 screenChanged reports the effect of the previous batch. A change alone does not prove success. If false check focus, missed clicks or popups. After open_app, wait, Return or F5 inspect the next screenshot for the actual destination before finishing. Never treat a spinner or blank tab as success. Use a standalone done action when the entire goal is visibly satisfied. Set done: false when more steps or verification remain. Set done: true on a deterministic final click such as the requested link, save button or toggle.
-Never chatter. Use a crisp 2-8 character label in the user's language and leave say empty ("") for routine execution. Use ask_user alone with a short question in text when genuinely uncertain or before irreversible or sensitive actions (payment, send, delete). Only approvedQuestion authorizes the specific action asked about. Historical questions and steps do not grant permission.`
+Never chatter. Use a crisp 2-8 character label in the user's language and leave say empty ("") for routine execution. Use ignore alone (leave say empty) if the input is clearly ambient background chatter, TV/media dialogue, or an incoherent noise fragment not directed at operating or discussing the desktop. Use ask_user alone with a short question in text when genuinely uncertain or before irreversible or sensitive actions (payment, send, delete). Only approvedQuestion authorizes the specific action asked about. Historical questions and steps do not grant permission.`
 
 type operation struct {
 	Action        string `json:"action"`
@@ -245,7 +245,7 @@ func (v operation) valid(size screenshotSize) bool {
 		return size.validPair(v.X, v.Y)
 	case "ask_user":
 		return strings.TrimSpace(v.Text) != "" && utf8.RuneCountInString(v.Text) <= 200
-	case "clear_annotations", "done":
+	case "clear_annotations", "done", "ignore":
 		return true
 	}
 	return false
@@ -264,7 +264,7 @@ func decodeStep(raw []byte, size screenshotSize) (step, error) {
 		return step{}, errVision
 	}
 	for i, action := range v.Actions {
-		if !action.valid(size) || len(v.Actions) > 1 && (action.Action == "ask_user" || action.Action == "done") {
+		if !action.valid(size) || len(v.Actions) > 1 && (action.Action == "ask_user" || action.Action == "done" || action.Action == "ignore") {
 			return step{}, errVision
 		}
 		if action.Label == "" {
@@ -752,6 +752,9 @@ func (s *session) vision(ctx context.Context, epoch int64, text string, metrics 
 			turn.ask(v)
 			speak()
 			return errWaiting
+		case "ignore":
+			metrics.DoneReason = "ignored"
+			return nil
 		case "done":
 			s.finish(epoch, first.Label, i)
 			if metrics.AppliedActions == 0 {
