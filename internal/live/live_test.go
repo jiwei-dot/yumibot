@@ -519,7 +519,7 @@ func TestStepExhaustion(t *testing.T) {
 	send(t, c, "utterance", "找到页面底部的设置")
 	for i := 1; i <= maxSteps+1; i++ {
 		ev := readUntil(t, c, "notice")
-		if ev.Step != min(i, maxSteps) || ev.MaxSteps != maxSteps || ev.Done || i == maxSteps+1 && ev.Text != "已达步数上限，请继续指示" {
+		if ev.Step != min(i, maxSteps) || ev.MaxSteps != maxSteps || ev.Done || i == maxSteps+1 && ev.Text != "暂时停在这里，需要继续请告诉我" {
 			t.Fatal(i, ev)
 		}
 	}

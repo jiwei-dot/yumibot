@@ -581,7 +581,7 @@ func (s *session) vision(ctx context.Context, epoch int64, text string) error {
 			return nil
 		}
 	}
-	s.notice(epoch, "已达步数上限，请继续指示", maxSteps, maxSteps, false)
+	s.notice(epoch, "暂时停在这里，需要继续请告诉我", maxSteps, maxSteps, false)
 	return nil
 }
 
