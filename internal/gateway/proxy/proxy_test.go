@@ -256,6 +256,71 @@ func TestUnauthorizedRefreshOnce(t *testing.T) {
 	}
 }
 
+func TestUnauthorizedRefreshFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"timeout", 0, "", store.Healthy},
+		{"unavailable", 503, "<html>unavailable</html>", store.Healthy},
+		{"rate limited", 429, `{"error":"rate_limited"}`, store.Healthy},
+		{"revoked", 400, `{"error":"invalid_grant"}`, store.Unhealthy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, lease := testServer(t)
+			add(t, s, "sub", contract.EngineCodex, contract.AuthOAuthSubscription, 1)
+			s.oauth = oauth.New(s.db, map[contract.EngineKind]oauth.Refresher{
+				contract.EngineCodex: oauth.TokenEndpoint{
+					Guard: loginPolicy{netguard.New("up.example"), s.client}, Endpoint: "https://up.example/token",
+				},
+			})
+			rejections, refreshes := 0, 0
+			s.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/token" {
+					refreshes++
+					if rejections != refreshes || r.ParseForm() != nil || r.Form.Get("refresh_token") != "refresh-sub" {
+						t.Fatal("expected one refresh per rejected access token")
+					}
+					if refreshes == 1 {
+						if tc.status == 0 {
+							return nil, context.DeadlineExceeded
+						}
+						return response(tc.status, tc.body), nil
+					}
+					return response(200, `{"access_token":"renewed","expires_in":3600}`), nil
+				}
+				switch r.Header.Get("Authorization") {
+				case "Bearer access-sub":
+					rejections++
+					return response(401, ""), nil
+				case "Bearer renewed":
+					return response(200, "{}"), nil
+				default:
+					t.Fatal("unexpected credential")
+					return nil, nil
+				}
+			})
+			request := func() int { return send(s, "POST", "/openai/v1/responses", lease, "{}").Code }
+			if code := request(); code != 503 || rejections != 1 || refreshes != 1 {
+				t.Fatalf("first request returned %d, rejections=%d refreshes=%d", code, rejections, refreshes)
+			}
+			a, err := s.db.Account("sub")
+			if err != nil || a.Status != tc.want {
+				t.Fatalf("account status = %q, want %q, err=%v", a.Status, tc.want, err)
+			}
+			if tc.want == store.Healthy {
+				if code := request(); code != 200 || refreshes != 2 {
+					t.Fatalf("recovery returned %d, refreshes=%d", code, refreshes)
+				}
+			} else if code := request(); code != 503 || rejections != 1 || refreshes != 1 {
+				t.Fatal("retried a revoked credential")
+			}
+		})
+	}
+}
+
 func TestLiveStreamRevocation(t *testing.T) {
 	s, token := testServer(t)
 	add(t, s, "private-api", contract.EngineGrok, contract.AuthAPIKey, 1)

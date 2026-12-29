@@ -355,7 +355,12 @@ func (s *Server) try(w http.ResponseWriter, call *inference, a store.Account) bo
 			rejected = used
 			continue
 		}
-		if failure == pool.Other && result.Status != "refresh_failed" {
+		if failure == pool.Other {
+			if result.Status == "refresh_failed" {
+				// No inference was sent on this attempt. Try another account
+				// without cooling this one down for subsequent requests.
+				return false
+			}
 			http.Error(w, "upstream request failed", 502)
 			return true
 		}
@@ -378,7 +383,7 @@ func (s *Server) forward(w http.ResponseWriter, call inference, a store.Account,
 	if err != nil {
 		if errors.Is(err, oauth.ErrRefresh) {
 			result.Status = "refresh_failed"
-			if rejected != "" {
+			if errors.Is(err, oauth.ErrRefreshInvalid) {
 				return pool.Unauthorized, "", "", false
 			}
 		}

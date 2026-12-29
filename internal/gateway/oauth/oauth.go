@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -23,7 +24,20 @@ type Refresher interface {
 	Refresh(context.Context, string) (store.Credential, error)
 }
 
-var ErrRefresh = errors.New("subscription refresh unavailable")
+var (
+	ErrRefresh          = errors.New("subscription refresh unavailable")
+	ErrRefreshInvalid   = fmt.Errorf("%w: invalid credentials", ErrRefresh)
+	ErrRefreshTransient = fmt.Errorf("%w: retry later", ErrRefresh)
+)
+
+// Only explicit credential rejection warrants eviction. Never expose raw
+// provider errors, which may contain tokens or request parameters.
+func refreshFailure(err error) error {
+	if errors.Is(err, ErrRefreshInvalid) {
+		return ErrRefreshInvalid
+	}
+	return ErrRefreshTransient
+}
 
 type Manager struct {
 	db        *store.Store
@@ -71,8 +85,11 @@ func (m *Manager) Credential(ctx context.Context, a store.Account, rejected stri
 		}
 		provider = p
 	}
-	if provider == nil || c.RefreshToken == "" {
-		return store.Credential{}, ErrRefresh
+	if c.RefreshToken == "" {
+		return store.Credential{}, ErrRefreshInvalid
+	}
+	if provider == nil {
+		return store.Credential{}, ErrRefreshTransient
 	}
 	// Once the provider is rotating a single-use token, client cancellation
 	// must not prevent us from saving its replacement.
@@ -84,7 +101,7 @@ func (m *Manager) Credential(ctx context.Context, a store.Account, rejected stri
 	defer cancel()
 	next, err := provider.Refresh(refreshCtx, c.RefreshToken)
 	if err != nil || next.AccessToken == "" || (!next.ExpiresAt.IsZero() && !next.ExpiresAt.After(time.Now())) {
-		return store.Credential{}, ErrRefresh
+		return store.Credential{}, refreshFailure(err)
 	}
 	next.TokenURL, next.ClientID, next.ClientSecret = c.TokenURL, c.ClientID, c.ClientSecret
 	if next.ChatGPTAccountID == "" {
@@ -112,10 +129,13 @@ type TokenEndpoint struct {
 }
 
 func (p TokenEndpoint) Refresh(ctx context.Context, refresh string) (store.Credential, error) {
+	if refresh == "" {
+		return store.Credential{}, ErrRefreshInvalid
+	}
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {p.ClientID}}
 	c, _, err := p.exchange(ctx, form)
 	if err != nil {
-		return store.Credential{}, ErrRefresh
+		return store.Credential{}, refreshFailure(err)
 	}
 	return c, nil
 }
@@ -176,6 +196,9 @@ func (p TokenEndpoint) exchange(ctx context.Context, form url.Values) (store.Cre
 		return store.Credential{}, "", ErrFlow
 	}
 	errCode := grant.code()
+	if form.Get("grant_type") == "refresh_token" && invalidRefresh(status, errCode) {
+		return store.Credential{}, "", ErrRefreshInvalid
+	}
 	if status != http.StatusOK || errCode != "" {
 		switch errCode {
 		case "authorization_pending", "slow_down":
@@ -192,6 +215,19 @@ func (p TokenEndpoint) exchange(ctx context.Context, form url.Values) (store.Cre
 		c.ChatGPTAccountID = chatGPTAccount(grant.Access, grant.ID)
 	}
 	return c, "", nil
+}
+
+func invalidRefresh(status int, code string) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return false
+	}
+	switch code {
+	case "invalid_grant", "invalid_token", "invalid_client", "unauthorized_client",
+		"token_expired", "expired_token", "invalid_refresh_token", "refresh_token_expired",
+		"refresh_token_revoked", "refresh_token_reused":
+		return true
+	}
+	return false
 }
 
 var accountID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
