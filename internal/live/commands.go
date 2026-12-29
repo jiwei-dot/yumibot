@@ -9,7 +9,7 @@ import (
 
 // ParseCommand matches whole utterances only. An empty, matched action is a
 // stop, so it never reaches either the desktop action endpoint or the model.
-func ParseCommand(text string) (action contract.DesktopAction, sayText, hudKind string, matched bool) {
+func ParseCommand(text string) (action contract.DesktopAction, label, hudKind string, matched bool) {
 	text = strings.Map(func(r rune) rune {
 		if unicode.IsPunct(r) {
 			return ' '
@@ -25,21 +25,21 @@ func ParseCommand(text string) (action contract.DesktopAction, sayText, hudKind 
 	case "往上滚", "往上滑", "向上滚", "向上滑", "上一页", "scrollup", "pageup":
 		return contract.DesktopAction{Kind: contract.DesktopScroll, DeltaY: -5}, "向上滚动", "scroll", true
 	case "返回", "后退", "返回上一页", "goback", "back":
-		key, sayText = "alt+Left", "返回上一页"
+		key, label = "alt+Left", "返回上一页"
 	case "前进", "goforward":
-		key, sayText = "alt+Right", "前进"
+		key, label = "alt+Right", "前进"
 	case "刷新", "重新加载", "refresh", "reload":
-		key, sayText = "F5", "刷新页面"
-	case "回车", "确认", "按回车", "pressenter", "enter":
-		key, sayText = "Return", "按回车"
-	case "退出", "取消", "按esc", "escape":
-		key, sayText = "Escape", "取消"
+		key, label = "F5", "刷新页面"
+	case "回车", "按回车", "pressenter", "enter":
+		key, label = "Return", "按回车"
+	case "退出", "取消", "按esc", "esc", "escape":
+		key, label = "Escape", "取消"
 	case "关闭标签", "关闭当前标签", "closetab":
-		key, sayText = "ctrl+w", "关闭当前标签"
+		key, label = "ctrl+w", "关闭当前标签"
 	case "新建标签", "开个新标签", "newtab":
-		key, sayText = "ctrl+t", "新建标签"
+		key, label = "ctrl+t", "新建标签"
 	default:
 		return action, "", "", false
 	}
-	return contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{key}}, sayText, "cursor", true
+	return contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{key}}, label, "cursor", true
 }
