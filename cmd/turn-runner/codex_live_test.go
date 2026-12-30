@@ -27,6 +27,23 @@ var liveSpec = contract.LiveCodexSpec{
 	MCPURL: "http://127.0.0.1:1/internal/live/mcp", MCPToken: "test-desktop",
 }
 
+func TestLiveCodexDesktopApprovals(t *testing.T) {
+	args := liveCodexArgs(liveSpec)
+	for _, tool := range []string{"desktop_inspect", "desktop_act", "desktop_annotate"} {
+		config := `mcp_servers.yumibot_desktop.tools.` + tool + `.approval_mode="approve"`
+		if i := slices.Index(args, config); i < 1 || args[i-1] != "-c" {
+			t.Errorf("missing -c %s", config)
+		}
+	}
+	spec := liveSpec
+	spec.MCPURL = ""
+	for _, arg := range liveCodexArgs(spec) {
+		if strings.HasPrefix(arg, "mcp_servers.yumibot_desktop.") {
+			t.Errorf("unexpected desktop configuration without MCP URL: %s", arg)
+		}
+	}
+}
+
 type codexReady struct {
 	PID, Child int
 	Home       string

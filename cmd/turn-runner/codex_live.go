@@ -65,8 +65,13 @@ func liveCodexArgs(spec contract.LiveCodexSpec) []string {
 		args = append(args, "-c", "model_reasoning_effort="+strconv.Quote(spec.Effort))
 	}
 	if spec.MCPURL != "" {
+		// With approvalPolicy=never, Codex needs explicit approval for each
+		// desktop tool even in the read-only sandbox.
 		args = append(args, "-c", "mcp_servers.yumibot_desktop.url="+strconv.Quote(spec.MCPURL),
-			"-c", `mcp_servers.yumibot_desktop.bearer_token_env_var="CODEX_MCP_TOKEN"`)
+			"-c", `mcp_servers.yumibot_desktop.bearer_token_env_var="CODEX_MCP_TOKEN"`,
+			"-c", `mcp_servers.yumibot_desktop.tools.desktop_inspect.approval_mode="approve"`,
+			"-c", `mcp_servers.yumibot_desktop.tools.desktop_act.approval_mode="approve"`,
+			"-c", `mcp_servers.yumibot_desktop.tools.desktop_annotate.approval_mode="approve"`)
 	}
 	return args
 }

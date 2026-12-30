@@ -83,6 +83,14 @@ func TestDesktopMCPProtocol(t *testing.T) {
 			t.Fatal(tools[i])
 		}
 	}
+	inspect := tools[0].InputSchema
+	flag := inspect["properties"].(object)["include_screenshot"].(object)
+	if flag["type"] != "boolean" || flag["default"] != false || inspect["required"] != nil {
+		t.Fatal(inspect)
+	}
+	if required := tools[1].InputSchema["required"].([]any); len(required) != 1 || required[0] != "action" {
+		t.Fatal(required)
+	}
 	for _, tc := range []struct {
 		method, body string
 		status       int
@@ -98,7 +106,7 @@ func TestDesktopMCPProtocol(t *testing.T) {
 			t.Fatal(w.Code)
 		}
 	}
-	for _, args := range []object{{"user_id": "user"}, {"sandbox_id": "sandbox"}, {"control_epoch": 42}} {
+	for _, args := range []object{{"user_id": "user"}, {"sandbox_id": "sandbox"}, {"control_epoch": 42}, {"include_screenshot": "true"}} {
 		if got := desktopRPC(t, s, "tools/call", "desktop_inspect", args); got.Error == nil || got.Error.Code != -32602 {
 			t.Fatal("accepted untrusted fields")
 		}
@@ -110,10 +118,33 @@ func TestDesktopMCPProtocol(t *testing.T) {
 
 func TestDesktopMCPInspect(t *testing.T) {
 	s, d := captureFixture(t)
+	for _, args := range []object{{}, {"include_screenshot": false}} {
+		res := desktopRPC(t, s, "tools/call", "desktop_inspect", args).Result
+		var info object
+		if len(res.Content) != 1 || res.Content[0].Type != "text" || json.Unmarshal([]byte(res.Content[0].Text), &info) != nil {
+			t.Fatal("expected only accessibility JSON")
+		}
+		id, _ := info["snapshot_id"].(string)
+		if id == "" || id != res.StructuredContent["snapshot_id"] || s.snapshot(id, false) == nil || info["available"] != true {
+			t.Fatal("missing accessible snapshot")
+		}
+		items := info["elements"].([]any)
+		if len(items) != 3 || items[0].(object)["name"] != "Search" || items[0].(object)["x"] != float64(250) || items[1].(object)["name"] != "" {
+			t.Fatal("missing normalized or scrubbed controls")
+		}
+	}
+	d.tree.Elements = nil
+	if res := desktopRPC(t, s, "tools/call", "desktop_inspect", object{}).Result; len(res.Content) != 1 || res.Content[0].Type != "text" {
+		t.Fatal("empty tree triggered an automatic screenshot")
+	}
+}
+
+func TestDesktopMCPInspectScreenshot(t *testing.T) {
+	s, d := captureFixture(t)
 	for range 100 {
 		d.tree.Elements = append(d.tree.Elements, contract.DesktopA11yElement{Name: strings.Repeat("x", 1000)})
 	}
-	res := desktopRPC(t, s, "tools/call", "desktop_inspect", object{}).Result
+	res := desktopRPC(t, s, "tools/call", "desktop_inspect", object{"include_screenshot": true}).Result
 	info := res.StructuredContent
 	if len(res.Content) != 2 || res.Content[0].Type != "text" || res.Content[1].Type != "image" || res.Content[1].MimeType != "image/jpeg" || !json.Valid([]byte(res.Content[0].Text)) {
 		t.Fatal("missing text or image")
@@ -127,11 +158,18 @@ func TestDesktopMCPInspect(t *testing.T) {
 	if len(items) != 64 || first["x"] != float64(250) || first["y"] != float64(250) || items[1].(object)["name"] != "" || len(items[3].(object)["name"].(string)) != 80 {
 		t.Fatal("unbounded or unnormalized controls")
 	}
+}
 
-	d.tree.Elements[1].Focused = true
-	blocked := desktopRPC(t, s, "tools/call", "desktop_inspect", object{}).Result
-	if !blocked.IsError || len(blocked.Content) != 1 || blocked.Content[0].Type != "text" || !strings.Contains(blocked.Content[0].Text, "manually") || blocked.StructuredContent != nil || s.snapshots != nil {
-		t.Fatal("blocked inspect exposed an image or left the prior snapshot usable")
+func TestDesktopMCPInspectSensitiveFocus(t *testing.T) {
+	for i, args := range []object{{}, {"include_screenshot": true}} {
+		s, d := captureFixture(t)
+		inspectID(t, s)
+		before := d.captures.Load()
+		d.tree.Elements[i+1].Focused = true // Password role or explicit sensitive flag.
+		blocked := desktopRPC(t, s, "tools/call", "desktop_inspect", args).Result
+		if !blocked.IsError || len(blocked.Content) != 1 || blocked.Content[0].Type != "text" || !strings.Contains(blocked.Content[0].Text, "manually") || blocked.StructuredContent != nil || s.snapshots != nil || d.captures.Load() != before {
+			t.Fatal("blocked inspect captured pixels or left the prior snapshot usable")
+		}
 	}
 }
 
@@ -179,6 +217,7 @@ func TestDesktopMCPActionGuards(t *testing.T) {
 		{"kind": "double_click", "x": 100, "y": 100}, // Submit order.
 		{"kind": "type_text", "text": "rm -rf /tmp/test"},
 		{"kind": "type_text", "text": "确认支付"},
+		{"kind": "type_text", "text": "line one\nline two"},
 		{"kind": "press_key", "keys": []string{"ctrl+Return"}},
 		{"kind": "press_key", "keys": []string{"Delete"}},
 	} {
@@ -204,6 +243,113 @@ func TestDesktopMCPActionGuards(t *testing.T) {
 	}
 	if len(d.actions) != 0 || len(s.out) != 0 {
 		t.Fatal("blocked actions had side effects")
+	}
+}
+
+func TestDesktopMCPActWithoutSnapshot(t *testing.T) {
+	s, d := captureFixture(t)
+	call := func(action object) desktopRPCResponse {
+		return desktopRPC(t, s, "tools/call", "desktop_act", object{"action": action})
+	}
+	for _, action := range []object{
+		{"kind": "click", "x": 250, "y": 250}, {"kind": "double_click", "x": 0, "y": 0},
+		{"kind": "right_click", "x": 0, "y": 0}, {"kind": "scroll", "delta_y": 1},
+		{"kind": "press_key", "keys": []string{"ctrl+l"}}, {"kind": "type_text", "text": "hello"},
+	} {
+		if got := call(action).Result.StructuredContent; got["stale"] != true || got["applied"] != false {
+			t.Fatal("input without snapshot", action, got)
+		}
+	}
+	for _, action := range []object{
+		{"kind": "open_app", "app": "unknown"}, {"kind": "open_app", "app": "browser", "url": "file:///tmp"},
+		{"kind": "open_app", "app": "files", "path": "relative"}, {"kind": "open_app", "app": "terminal", "url": "https://example.org"},
+		{"kind": "wait", "wait_ms": 99}, {"kind": "wait", "wait_ms": 5001},
+	} {
+		if got := call(action); got.Error == nil || got.Error.Code != -32602 {
+			t.Fatal("invalid direct action", action)
+		}
+	}
+	for _, action := range []object{
+		{"kind": "open_app", "app": "browser", "url": "https://example.org/submit"},
+		{"kind": "open_app", "app": "files", "path": "/tmp/delete"},
+	} {
+		if got := call(action).Result.StructuredContent; got["needs_confirmation"] != true || got["applied"] != false {
+			t.Fatal("unsafe direct navigation", got)
+		}
+	}
+	open := object{"kind": "open_app", "app": "browser"}
+	if got := actRPC(t, s, "stale", open).Result.StructuredContent; got["stale"] != true || len(d.actions) != 0 {
+		t.Fatal("blocked action reached runner or stale ID ignored")
+	}
+	for _, app := range []string{"browser", "terminal", "files", "file_manager"} {
+		got := call(object{"kind": "open_app", "app": app}).Result.StructuredContent
+		if got["applied"] != true || len(d.actions) != 1 {
+			t.Fatal(app, got)
+		}
+		if app == "files" {
+			app = "file_manager"
+		}
+		if a := <-d.actions; a.Kind != contract.DesktopOpenApp || a.App != app || a.ControlEpoch != 42 || a.ScreenEpoch != 0 {
+			t.Fatal(a)
+		}
+	}
+	for _, ms := range []int{100, 2001, 5000} {
+		got := call(object{"kind": "wait", "wait_ms": ms}).Result.StructuredContent
+		total := 0
+		for len(d.actions) > 0 {
+			a := <-d.actions
+			if a.Kind != contract.DesktopWait || a.ControlEpoch != 42 || a.WaitMS < 100 || a.WaitMS > 2000 {
+				t.Fatal(a)
+			}
+			total += a.WaitMS
+		}
+		if got["applied"] != true || total != ms {
+			t.Fatal(ms, total, got)
+		}
+	}
+	if n := d.captures.Load(); n != 0 {
+		t.Fatalf("unexpected desktop captures: %d", n)
+	}
+}
+
+func TestDesktopMCPDirectNavigation(t *testing.T) {
+	s, d := captureFixture(t)
+	previous := inspectID(t, s)
+	before := d.captures.Load()
+	open := object{"kind": "open_app", "app": "browser", "url": "https://example.org"}
+	got := desktopRPC(t, s, "tools/call", "desktop_act", object{"action": open}).Result.StructuredContent
+	if got["applied"] != true || len(d.actions) != 4 || d.captures.Load() != before || s.snapshot(previous, false) != nil {
+		t.Fatal("unexpected navigation or prior snapshot still usable", got)
+	}
+	for i, kind := range []contract.DesktopActionKind{contract.DesktopOpenApp, contract.DesktopPressKey, contract.DesktopTypeText, contract.DesktopPressKey} {
+		a := <-d.actions
+		if a.Kind != kind || a.ControlEpoch != 42 || a.ScreenEpoch != int64(i) {
+			t.Fatal("navigation lost epoch", a)
+		}
+		if kind == contract.DesktopTypeText && a.Text != open["url"] {
+			t.Fatal("wrong browser destination")
+		}
+	}
+}
+
+func TestDesktopMCPDirectActionTakeover(t *testing.T) {
+	for _, action := range []object{
+		{"kind": "open_app", "app": "browser", "url": "https://example.org"},
+		{"kind": "wait", "wait_ms": 5000},
+	} {
+		for _, stale := range []bool{true, false} {
+			s, d := captureFixture(t)
+			d.apply = func(context.Context, contract.DesktopAction) (contract.DesktopActionResult, error) {
+				if !stale {
+					s.epoch.Add(1)
+				}
+				return contract.DesktopActionResult{Applied: !stale, Stale: stale, ScreenEpoch: 10}, nil
+			}
+			got := desktopRPC(t, s, "tools/call", "desktop_act", object{"action": action}).Result.StructuredContent
+			if got["stale"] != true || got["applied"] != false || len(d.actions) != 1 || d.captures.Load() != 0 {
+				t.Fatal("did not stop on takeover", action, got)
+			}
+		}
 	}
 }
 
