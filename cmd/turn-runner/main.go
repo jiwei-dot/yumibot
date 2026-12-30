@@ -35,9 +35,10 @@ func main() {
 }
 
 type runner struct {
-	workspace string
-	mu        sync.Mutex
-	runs      map[string]*run
+	codexBinary string
+	workspace   string
+	mu          sync.Mutex
+	runs        map[string]*run
 }
 
 type run struct {
@@ -49,8 +50,25 @@ type run struct {
 }
 
 func newHandler(workspace, token string) http.Handler {
-	s := &runner{workspace: workspace, runs: make(map[string]*run)}
+	return newHandlerWithDesktop(workspace, token, x11Ops{})
+}
+
+func newHandlerWithDesktop(workspace, token string, ops desktopOps) http.Handler {
+	return newRunnerHandler(workspace, token, &desktop{ops: ops, a11yHelper: "/usr/local/bin/yumi-a11y"})
+}
+
+func newRunnerHandler(workspace, token string, d *desktop) http.Handler {
+	s := &runner{workspace: workspace, codexBinary: "codex", runs: make(map[string]*run)}
+	return s.handler(token, d)
+}
+
+func (s *runner) handler(token string, d *desktop) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /desktop/frame", d.frame)
+	mux.HandleFunc("GET /desktop/a11y", d.a11y)
+	mux.HandleFunc("POST /desktop/act", d.act)
+	mux.HandleFunc("POST /desktop/control", d.control)
+	mux.HandleFunc("POST /live/codex", s.liveCodex)
 	mux.HandleFunc("POST /runs", s.start)
 	mux.HandleFunc("GET /runs/{id}/stream", s.stream)
 	mux.HandleFunc("POST /runs/kill-tree/{id}", s.killTree)
@@ -178,6 +196,20 @@ func prepareDSH(cmd *exec.Cmd, spec contract.RunSpec) (func(), error) {
 	return cleanup, nil
 }
 
+// Keep the runner token out of child processes, including the clipboard owner.
+func childEnv() []string {
+	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}
+	for _, key := range []string{
+		"HOME", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+		"ACCESSIBILITY_ENABLED", "GTK_MODULES", "QT_ACCESSIBILITY", "NO_AT_BRIDGE",
+	} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
 func (s *runner) start(w http.ResponseWriter, r *http.Request) {
 	var spec contract.RunSpec
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
@@ -191,12 +223,7 @@ func (s *runner) start(w http.ResponseWriter, r *http.Request) {
 	cmd := exec.Command(spec.Command, spec.Args...)
 	cmd.Dir, cmd.Stdin = s.workspace, strings.NewReader(spec.Stdin)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}
-	for _, key := range []string{"HOME", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"} {
-		if value, ok := os.LookupEnv(key); ok {
-			cmd.Env = append(cmd.Env, key+"="+value)
-		}
-	}
+	cmd.Env = childEnv()
 	for key, value := range spec.Env {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
@@ -290,7 +317,7 @@ func (p *run) append(chunk contract.RunChunk) {
 func (s *runner) stream(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	p := s.runs[r.PathValue("id")]
-	if p == nil {
+	if p == nil || p.changed == nil { // Live streams have no replay history.
 		s.mu.Unlock()
 		http.NotFound(w, r)
 		return

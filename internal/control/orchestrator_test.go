@@ -307,6 +307,62 @@ func TestRootTurn(t *testing.T) {
 	}
 }
 
+type transientTerminalStore struct {
+	TurnStore
+	attempts int
+}
+
+func (s *transientTerminalStore) CommitEvent(ctx context.Context, event *contract.TurnEvent) error {
+	if event.Kind == contract.EventStatus && event.Status != contract.TurnRunning {
+		s.attempts++
+		if s.attempts == 1 {
+			return errors.New("database busy")
+		}
+	}
+	return s.TurnStore.CommitEvent(ctx, event)
+}
+
+func TestTerminalCommitRetry(t *testing.T) {
+	for _, status := range []contract.TurnStatus{contract.TurnSucceeded, contract.TurnFailed, contract.TurnCanceled} {
+		t.Run(string(status), func(t *testing.T) {
+			f := setup(false)
+			store := &transientTerminalStore{TurnStore: f.s}
+			f.o.cfg.Store = store
+			run := f.root(t)
+			id := run.spec.TurnID
+			switch status {
+			case contract.TurnSucceeded:
+				run.output <- "done"
+			case contract.TurnFailed:
+				run.output <- "error"
+			case contract.TurnCanceled:
+				if err := f.o.CancelTurn("owner", id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			receive(t, f.released)
+			if store.attempts != 2 || f.s.turns[id].Status != status {
+				t.Fatalf("after %d terminal attempts got %+v", store.attempts, f.s.turns[id])
+			}
+			events := f.s.events[id]
+			for i, ev := range events {
+				if ev.Sequence != int64(i+1) || (ev.Status == status) != (i == len(events)-1) {
+					t.Fatal(events)
+				}
+			}
+			var published int
+			for _, update := range f.s.updates {
+				if update.Status == status {
+					published++
+				}
+			}
+			if published != 1 {
+				t.Fatalf("published %d terminal updates, want 1", published)
+			}
+		})
+	}
+}
+
 func TestDelegationAttribution(t *testing.T) {
 	f := setupCatalog()
 	root := f.root(t)

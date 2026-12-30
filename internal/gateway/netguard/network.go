@@ -134,19 +134,24 @@ func (g *Guard) tunnel(r *http.Request, proxy *url.URL) (*http.Response, error) 
 	}
 	t := n.tunnels[host]
 	if t == nil {
-		d := &net.Dialer{Timeout: 15 * time.Second}
-		t = &http.Transport{
-			Proxy: http.ProxyURL(proxy), DialContext: d.DialContext,
-			TLSClientConfig:     &tls.Config{ServerName: host},
-			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 2 * time.Minute,
-			IdleConnTimeout: 90 * time.Second, MaxIdleConns: 64, MaxResponseHeaderBytes: 64 << 10,
-		}
-		if proxy.Scheme == "https" {
-			// The outer TLS session authenticates the proxy independently.
-			t.DialTLSContext = (&tls.Dialer{NetDialer: d}).DialContext
-		}
+		t = proxyTransport(host, proxy)
 		n.tunnels[host] = t
 	}
 	n.Unlock()
 	return t.RoundTrip(r)
+}
+
+func proxyTransport(host string, proxy *url.URL) *http.Transport {
+	d := &net.Dialer{Timeout: 15 * time.Second}
+	t := &http.Transport{
+		Proxy: http.ProxyURL(proxy), DialContext: d.DialContext,
+		TLSClientConfig:     &tls.Config{ServerName: host},
+		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 2 * time.Minute,
+		IdleConnTimeout: 90 * time.Second, MaxIdleConns: 64, MaxResponseHeaderBytes: 64 << 10,
+	}
+	if proxy.Scheme == "https" {
+		// The outer TLS session authenticates the proxy independently.
+		t.DialTLSContext = (&tls.Dialer{NetDialer: d}).DialContext
+	}
+	return t
 }

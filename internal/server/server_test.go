@@ -371,6 +371,7 @@ func TestAuthAndAdminAccess(t *testing.T) {
 	contains(t, me, false, "password", "hash", a.cookie.Value)
 	for _, s := range []string{"GET policy", "PUT policy", "GET users", "PUT quotas/" + b.ID, "GET usage", "GET pools", "POST accounts", "DELETE accounts/x", "PUT pools/x",
 		"GET runtime", "PUT runtime", "GET quotas/default", "PUT quotas/default", "GET network", "PUT network",
+		"GET realtime", "PUT realtime", "POST realtime/test",
 		"POST oauth/start", "POST oauth/complete", "POST accounts/x/test"} {
 		method, name, _ := strings.Cut(s, " ")
 		f.call(t, b, method, "/api/admin/"+name, "{}", 403)
@@ -1071,6 +1072,48 @@ func TestGatewayAdminRoutes(t *testing.T) {
 	}
 }
 
+func TestRealtimeAdmin(t *testing.T) {
+	f := setup(t)
+	a := f.register(t, "admin")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer control-key" || r.Header.Get("Cookie") != "" {
+			t.Error("control auth")
+		}
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET /control/realtime":
+		case "PUT /control/realtime":
+			var in contract.RealtimeUpdateRequest
+			if json.NewDecoder(r.Body).Decode(&in) != nil || in.APIKey == nil || *in.APIKey != "private" || in.Voice != "Tina" {
+				t.Error("write-only credential not forwarded")
+			}
+		case "POST /control/realtime/test":
+			if r.ContentLength != 0 {
+				t.Error("unexpected probe override")
+			}
+			io.WriteString(w, `{"ok":true,"latency_ms":142,"api_key":"private"}`)
+			return
+		default:
+			t.Error("wrong path")
+		}
+		io.WriteString(w, `{"voice":"Tina","api_key_configured":true,"api_key":"private"}`)
+	}))
+	defer upstream.Close()
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	for _, method := range []string{"GET", "PUT"} {
+		body := ""
+		if method == "PUT" {
+			body = `{"voice":"Tina","api_key":"private"}`
+		}
+		resp := f.call(t, a, method, "/api/admin/realtime", body, 200)
+		contains(t, resp, true, `"voice":"Tina"`, `"api_key_configured":true`)
+		contains(t, resp, false, "private", `"api_key"`)
+	}
+	resp := f.call(t, a, "POST", "/api/admin/realtime/test", `{"endpoint":"private"}`, 200)
+	contains(t, resp, true, `"latency_ms":142`)
+	contains(t, resp, false, "private")
+	f.call(t, a, "PUT", "/api/admin/realtime", "null", 400)
+}
+
 func TestGatewayAdminErrors(t *testing.T) {
 	f := setup(t)
 	a := f.register(t, "admin")
@@ -1455,5 +1498,120 @@ func TestGatewayDenialHTTPWebSocketAndReplay(t *testing.T) {
 	}
 	if len(f.rt.runs) != 0 || f.turns.ActiveRootCount(a.ID) != 0 {
 		t.Fatal("denied lease left a run or reservation")
+	}
+}
+
+func TestLiveJobsSurviveDisconnectAndReconcile(t *testing.T) {
+	f := setup(t)
+	owner := f.register(t, "live-owner")
+	other := f.register(t, "other")
+	_, err := f.db.CreateThread(t.Context(), other.ID, "Live Tasks")
+	check(t, err)
+	bridge := &liveJobs{server: f.Server, userID: owner.ID}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer f.turns.Shutdown(t.Context())
+	job, err := bridge.Start(ctx, "write a report")
+	check(t, err)
+	spec := <-f.rt.runs
+	rows, err := f.db.Threads(ctx, owner.ID)
+	check(t, err)
+	if len(rows) != 1 || rows[0].Title != "Live Tasks" || job.ID != spec.TurnID || job.Status != "started" {
+		t.Fatal("missing durable thread or wrong job")
+	}
+	thread := rows[0].ID
+	row, err := f.db.Turn(ctx, owner.ID, thread, job.ID)
+	check(t, err)
+	if row.RequestedMode != "auto" || row.SandboxID != "box-"+owner.ID || row.Prompt != "write a report" || row.ID != row.RootTurnID {
+		t.Fatal("unexpected root identity")
+	}
+	watch, err := bridge.Watch(ctx, job.ID)
+	check(t, err)
+	cancel()
+	select {
+	case _, ok := <-watch:
+		if ok {
+			t.Fatal("disconnect reported a terminal result")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("watch did not exit")
+	}
+	if f.turns.ActiveRootCount(owner.ID) != 1 {
+		t.Fatal("disconnect canceled durable job")
+	}
+	check(t, f.turns.CancelUserTurns(t.Context(), owner.ID))
+	// Terminal status was committed before the subscription.
+	watch, err = bridge.Watch(t.Context(), job.ID)
+	check(t, err)
+	select {
+	case ev := <-watch:
+		if ev.JobID != job.ID || ev.Status != "canceled" || ev.Summary != "" {
+			t.Fatal("missed committed cancellation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing reconciliation")
+	}
+	next := &liveJobs{server: f.Server, userID: owner.ID}
+	second, err := next.Start(t.Context(), "second task")
+	check(t, err)
+	_, err = f.db.Turn(t.Context(), owner.ID, thread, second.ID)
+	check(t, err)
+	if _, err = next.Watch(t.Context(), job.ID); err == nil {
+		t.Fatal("unrelated job accepted")
+	}
+	watch, err = next.Watch(t.Context(), second.ID)
+	check(t, err)
+	check(t, f.turns.CancelUserTurns(t.Context(), owner.ID))
+	select {
+	case ev := <-watch:
+		if ev.Status != "canceled" || ev.JobID != second.ID {
+			t.Fatal("wrong active watch result")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing event")
+	}
+}
+
+func TestLiveJobResultProjection(t *testing.T) {
+	row := store.TurnRecord{Turn: contract.Turn{ID: "root", RootTurnID: "root", Status: contract.TurnSucceeded}, Events: []contract.TurnEvent{
+		{TurnID: "root", Kind: contract.EventDetail, Text: "internal"},
+		{TurnID: "root", Kind: contract.EventAnswer, Text: "Bea"},
+		{TurnID: "root", Kind: contract.EventAnswer, Text: "rer private\n" + strings.Repeat("字", 260)},
+	}}
+	event, done := jobResult(contract.ProductPolicy{ShowExecutionDetails: true}, row)
+	if !done || event.Status != "done" || !strings.HasPrefix(event.Summary, "[redacted]\n字") || len([]rune(event.Summary)) != 240 {
+		t.Fatal("unsafe or unbounded job result")
+	}
+	row.Status = contract.TurnFailed
+	if ev, _ := jobResult(contract.ProductPolicy{}, row); ev.Status != "failed" || ev.Summary != "" {
+		t.Fatal("failure exposed answer")
+	}
+}
+
+func TestLiveRealtimeEnabled(t *testing.T) {
+	f := setup(t)
+	var enabled, configured, invited atomic.Bool
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/control/realtime" || r.Header.Get("Authorization") != "Bearer control" {
+			t.Error("wrong control request")
+		}
+		json.NewEncoder(w).Encode(contract.RealtimePublicSettings{APIKeyConfigured: configured.Load(), RealtimeConfig: contract.RealtimeConfig{Enabled: enabled.Load(), AllowInvited: invited.Load()}})
+	}))
+	defer gateway.Close()
+	f.admin = newAdminClient(gateway.URL, "control")
+	if f.realtimeEnabled(t.Context(), "admin") {
+		t.Fatal("default on")
+	}
+	enabled.Store(true)
+	if f.realtimeEnabled(t.Context(), "admin") {
+		t.Fatal("unconfigured key")
+	}
+	configured.Store(true)
+	if !f.realtimeEnabled(t.Context(), "admin") || f.realtimeEnabled(t.Context(), "user") {
+		t.Fatal("wrong role gating")
+	}
+	invited.Store(true)
+	if !f.realtimeEnabled(t.Context(), "user") {
+		t.Fatal("invited user denied")
 	}
 }

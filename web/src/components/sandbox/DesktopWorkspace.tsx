@@ -12,28 +12,18 @@ type Props = ReturnType<typeof useWorkspace>["workspace"] & {
   onRunningChange: (running: boolean) => void
 }
 
-export function DesktopWorkspace({ initial, mode, changeMode, request, setRequest, setCopilotHost, deliver, onRunningChange }: Props) {
+export function DesktopWorkspace({ initial, mode, changeMode, interactive, control, chatPhase, setCopilotHost, deliver, onRunningChange }: Props) {
   const session = useSandboxSession(initial, mode !== "closed")
   const { running, busy, wake } = session
-  const vnc = useVnc(mode !== "closed" && running && !busy)
   const [snipping, setSnipping] = useState(false)
-  const { control, connection, interactive, setResizeEnabled } = vnc
+  const vnc = useVnc(mode !== "closed" && running && !busy, mode === "theater" && interactive && !snipping, control)
 
   useLayoutEffect(() => onRunningChange(running), [running, onRunningChange])
   useLayoutEffect(() => {
-    if (connection !== "connected") setSnipping(false)
-    if (request === undefined) return
-    if (request && mode === "theater" && connection === "connecting") return
-    control(request && mode === "theater" && !snipping)
-    setRequest(undefined)
-  }, [request, setRequest, mode, control, connection, snipping])
-
-  useLayoutEffect(() => {
-    setResizeEnabled(mode === "theater" && interactive && !snipping)
-  }, [mode, interactive, snipping, setResizeEnabled])
+    if (vnc.connection !== "connected") setSnipping(false)
+  }, [vnc.connection])
 
   function switchTo(next: DesktopMode) {
-    control(false)
     setSnipping(false)
     changeMode(next)
   }
@@ -43,7 +33,7 @@ export function DesktopWorkspace({ initial, mode, changeMode, request, setReques
   if (mode === "closed") return null
   if (mode === "pip") return <DesktopPip stage={stage} expand={() => switchTo("theater")} exit={exit} />
   return (
-    <DesktopTheater stage={stage} state={session.state} setCopilotHost={setCopilotHost}
+    <DesktopTheater stage={stage} state={session.state} setCopilotHost={setCopilotHost} chatPhase={chatPhase}
       snipping={snipping} setSnipping={setSnipping} deliver={deliver}
       reset={() => session.reset(vnc.whenDisconnected())} minimize={() => switchTo("pip")} exit={exit} />
   )

@@ -32,7 +32,7 @@ export function MiniConversation({ roots, resumed, threadId, disabled, onSend }:
       onScroll={({ currentTarget: el }) => { sticky.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48 }}>
       <div ref={content} className="space-y-4 px-1 py-2 text-sm">
         {!roots.length && <p className="text-center text-xs text-muted-foreground">Your messages will appear here.</p>}
-        {roots.slice(-6).map(turn => {
+        {roots.map(turn => {
           const { answer, handoff, error } = deriveTurnView(turn, false)
           return (
             <div key={turn.turn_id} className="space-y-2">

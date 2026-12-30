@@ -115,7 +115,7 @@ export function ChatThread({ config, id, onCreated, openProviders, openUsage }: 
         </div>
       </div>
       {bridge.copilotHost && !chat.loading && createPortal(
-        <CopilotPill draft={draft} roots={roots} threadId={id} details={details} resumed={resumed} />,
+        <CopilotPill onPhase={bridge.reportChatPhase} draft={draft} roots={roots} threadId={id} details={details} resumed={resumed} />,
         bridge.copilotHost,
       )}
       {details && selected?.parent_turn_id && (

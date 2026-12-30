@@ -68,3 +68,37 @@ type WorkspaceRoot interface {
 	MkdirAll(name string) error
 	StatRegular(name string) (fs.FileInfo, error)
 }
+
+// DesktopA11yWindow identifies the inspected window. All accessibility
+// bounds are [x, y, width, height] in source screen pixels.
+type DesktopA11yWindow struct {
+	App    string `json:"app"`
+	Title  string `json:"title"`
+	Bounds [4]int `json:"bounds"`
+}
+
+// DesktopA11yElement IDs are local to a single snapshot. CX and CY are
+// screen pixels within the visible portion of the control.
+type DesktopA11yElement struct {
+	ID        string `json:"id"`
+	Role      string `json:"role"`
+	Name      string `json:"name"`
+	Value     string `json:"value"`
+	Focused   bool   `json:"focused"`
+	Sensitive bool   `json:"sensitive,omitempty"`
+	Bounds    [4]int `json:"bounds"`
+	CX        int    `json:"cx"`
+	CY        int    `json:"cy"`
+}
+
+// DesktopA11yTree is a bounded AT-SPI2 snapshot. When unavailable, callers
+// can fall back to a desktop frame.
+type DesktopA11yTree struct {
+	Available   bool                 `json:"available"`
+	ElapsedMS   int                  `json:"elapsed_ms"`
+	ScreenEpoch int64                `json:"screen_epoch"`
+	Window      *DesktopA11yWindow   `json:"window,omitempty"`
+	Elements    []DesktopA11yElement `json:"elements"`
+	Truncated   bool                 `json:"truncated"`
+	Reason      string               `json:"reason,omitempty"`
+}

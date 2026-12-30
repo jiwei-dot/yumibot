@@ -1,6 +1,6 @@
 import type {
   Account, AccountTest, Attachment, AuthStatus, Bootstrap, ConnectedAccount, CreatedInvite, CreateInvite,
-  Directory, Engine, Invite, NetworkSettings, ProviderCatalog,
+  Directory, Engine, Invite, NetworkSettings, ProviderCatalog, RealtimeConfig, RealtimePublicSettings, RealtimeTestResult,
   OAuthComplete, OAuthStartResult, OAuthStart, Pool, QuotaSnapshot, RuntimeSettings, Sandbox, Thread,
   Turn, TurnInput, TurnUsageSummary, UsageSummary, User, UserQuota, UserStatus,
 } from "./types"
@@ -35,7 +35,7 @@ async function request<T = void>(path: string, method = "GET", data?: unknown, s
     try {
       const error = JSON.parse(payload).error
       const signIn = path === "/admin/oauth/start" || path === "/admin/oauth/complete"
-      if (typeof error?.message === "string" && !path.startsWith("/admin/accounts")
+      if (typeof error?.message === "string" && !path.startsWith("/admin/accounts") && !path.startsWith("/admin/realtime")
         && (!signIn || oauthDiagnostics.has(error.code))) {
         message = signIn ? error.message.replaceAll("System & Network", "Settings → Network") : error.message
       }
@@ -130,6 +130,10 @@ export const admin = {
   resetQuota: (id: string) => request("/admin/quotas/" + encode(id), "DELETE"),
   defaultQuota: () => request<UserQuota>("/admin/quotas/default"),
   saveDefaultQuota: (data: UserQuota) => request("/admin/quotas/default", "PUT", data),
+  realtime: () => request<RealtimePublicSettings>("/admin/realtime"),
+  saveRealtime: (data: RealtimeConfig & { api_key?: string }) =>
+    request<RealtimePublicSettings>("/admin/realtime", "PUT", data),
+  testRealtime: () => request<RealtimeTestResult>("/admin/realtime/test", "POST"),
   network: () => request<NetworkSettings>("/admin/network"),
   saveNetwork: ({ outbound_proxy, allowed_hosts }: Omit<NetworkSettings, "default_hosts">) =>
     request("/admin/network", "PUT", { outbound_proxy, allowed_hosts }),

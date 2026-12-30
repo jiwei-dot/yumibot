@@ -16,6 +16,7 @@ import (
 	"github.com/jiwei-dot/yumibot/internal/auth"
 	"github.com/jiwei-dot/yumibot/internal/contract"
 	"github.com/jiwei-dot/yumibot/internal/control"
+	"github.com/jiwei-dot/yumibot/internal/live"
 	"github.com/jiwei-dot/yumibot/internal/modelcatalog"
 	"github.com/jiwei-dot/yumibot/internal/policy"
 	"github.com/jiwei-dot/yumibot/internal/sandbox"
@@ -25,6 +26,11 @@ import (
 // SandboxRuntime accepts authenticated user IDs. AcquireVNC returns the private
 // RFB stream and an activity release function, both owned by the caller.
 type SandboxRuntime interface {
+	sandboxRuntime
+	AcquireDesktop(context.Context, string) (contract.DesktopClient, func(), error)
+}
+
+type sandboxRuntime interface {
 	ValidateSkillsDir(string) error
 	UpdateRuntime(sandbox.Config)
 	Status(context.Context, string) (contract.SandboxInfo, error)
@@ -36,7 +42,8 @@ type SandboxRuntime interface {
 
 type Config struct {
 	Store   *store.Store
-	Sandbox SandboxRuntime
+	Sandbox sandboxRuntime
+	Live    live.Config
 	// Supply Gateway, Acquire, Resolve, optional operator model restrictions
 	// and internal URLs. New wires storage, policy, history and live delivery.
 	Control                        control.Config
@@ -48,7 +55,8 @@ type Config struct {
 type Server struct {
 	db           *store.Store
 	auth         *auth.Service
-	sandbox      SandboxRuntime
+	sandbox      sandboxRuntime
+	drive        *live.Hub
 	turns        *control.Orchestrator
 	gateway      contract.GatewayControlClient
 	restrictions []string
@@ -64,7 +72,7 @@ func New(c Config) *Server {
 	if cfg.Gateway == nil {
 		cfg.Gateway = control.NewGatewayClient(c.GatewayEndpoint, c.GatewaySecret)
 	}
-	s := &Server{db: c.Store, auth: auth.New(c.Store, c.SecureCookies), sandbox: c.Sandbox, gateway: cfg.Gateway,
+	s := &Server{drive: live.NewHub(c.Live), db: c.Store, auth: auth.New(c.Store, c.SecureCookies), sandbox: c.Sandbox, gateway: cfg.Gateway,
 		restrictions: cfg.AllowedModels, admin: newAdminClient(c.GatewayEndpoint, c.GatewaySecret)}
 	cfg.Store, cfg.History, cfg.Policy, cfg.Emit = c.Store, c.Store.LoadHandoff, s.currentPolicy, s.Emit
 	cfg.UserQuota, cfg.PrepareLease = s.db.EffectiveQuota, s.syncQuota
@@ -149,6 +157,7 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/sandbox/media", s.media)
 	api("GET /api/sandbox/source", s.source)
 	api("GET /api/sandbox/vnc", s.vnc)
+	api("GET /api/sandbox/live", s.liveDesktop)
 	api("GET /api/events", s.events)
 	admin := func(pattern string, fn endpoint) { m.HandleFunc(pattern, s.protected(true, fn)) }
 	admin("GET /api/admin/policy", s.settings)
@@ -163,7 +172,9 @@ func (s *Server) Handler() http.Handler {
 		admin(method+" /api/admin/providers/{engine}/models", s.providerModels)
 		admin(method+" /api/admin/quotas/default", s.manageDefaultQuota)
 		admin(method+" /api/admin/network", s.network)
+		admin(method+" /api/admin/realtime", s.realtime)
 	}
+	admin("POST /api/admin/realtime/test", s.realtimeTest)
 	admin("POST /api/admin/oauth/start", s.startOAuth)
 	admin("POST /api/admin/oauth/complete", s.completeOAuth)
 	admin("POST /api/admin/accounts/{id}/test", s.testAccount)
@@ -195,6 +206,8 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) DelegateHandler() http.Handler {
 	m := http.NewServeMux()
 	m.Handle("/internal/mcp", s.turns.MCPHandler())
+	m.HandleFunc("GET /internal/live/realtime/{ticket}", s.drive.HandleCodexRealtime)
+	m.HandleFunc("POST /internal/live/mcp", s.drive.HandleDesktopMCP)
 	return m
 }
 

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -396,6 +397,104 @@ func TestTurnTreeAndHandoff(t *testing.T) {
 	must(t, s.DeleteThread(ctx, a.ID, th.ID))
 }
 
+func TestReconcileOrphanedTurnsAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "restart.db")
+	s, err := Open(path)
+	must(t, err)
+	u := user(t, s, "owner")
+	th, err := s.CreateThread(ctx, u.ID, "restart")
+	must(t, err)
+	root := func(id string, status contract.TurnStatus) contract.Turn {
+		return contract.Turn{ID: id, RootTurnID: id, UserID: u.ID, ThreadID: th.ID, Status: status}
+	}
+	must(t, s.CreateTurn(ctx, root("paused", contract.TurnRunning), "pause"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "paused", Sequence: 1, Kind: contract.EventStatus,
+		Status: contract.TurnWaitingForUser, Handoff: &contract.HumanHandoffRequest{Instruction: "Sign in"}}))
+	must(t, s.CreateTurn(ctx, root("running", contract.TurnRunning), "work"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "running", Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnRunning}))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: "running", Sequence: 2, Kind: contract.EventAnswer, Text: "partial"}))
+	child := root("child", contract.TurnRunning)
+	child.ParentTurnID, child.RootTurnID = "running", "running"
+	must(t, s.CreateTurn(ctx, child, "help"))
+	must(t, s.CreateTurn(ctx, root("pending", contract.TurnPending), "queued"))
+	before, err := s.Thread(ctx, u.ID, th.ID)
+	must(t, err)
+	must(t, s.Close())
+
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	for _, want := range []int{3, 0} {
+		count, err := s.ReconcileOrphanedTurns(ctx)
+		must(t, err)
+		if count != want {
+			t.Fatalf("recovered %d turns, want %d", count, want)
+		}
+	}
+	after, err := s.Thread(ctx, u.ID, th.ID)
+	must(t, err)
+	if after.Status != contract.TurnFailed || after.Revision != before.Revision+2 || !after.UpdatedAt.After(before.UpdatedAt) {
+		t.Fatalf("thread before %+v, after %+v", before, after)
+	}
+	for id, prior := range map[string]int{"running": 2, "pending": 0, "child": 0} {
+		got, err := s.Turn(ctx, u.ID, th.ID, id)
+		must(t, err)
+		if got.Status != contract.TurnFailed || len(got.Events) != prior+2 {
+			t.Fatal(got)
+		}
+		failure, terminal := got.Events[prior], got.Events[prior+1]
+		if failure.Kind != contract.EventError || !strings.Contains(failure.Text, "restart") || failure.Sequence != int64(prior+1) ||
+			terminal.Kind != contract.EventStatus || terminal.Status != contract.TurnFailed || terminal.Sequence != failure.Sequence+1 {
+			t.Fatal(got.Events)
+		}
+		if id == "pending" && (terminal.ThreadStatus != after.Status || terminal.ThreadRevision != after.Revision) {
+			t.Fatal(terminal)
+		}
+	}
+	paused, err := s.Turn(ctx, u.ID, th.ID, "paused")
+	must(t, err)
+	if paused.Status != contract.TurnWaitingForUser || len(paused.Events) != 1 || paused.Events[0].Handoff == nil || paused.Events[0].Handoff.Instruction != "Sign in" {
+		t.Fatal(paused)
+	}
+	next := root("next", contract.TurnRunning)
+	next.ResumeOfTurnID = paused.ID
+	must(t, s.CreateTurn(ctx, next, "continue"))
+	must(t, s.AppendEvent(ctx, contract.TurnEvent{TurnID: next.ID, Sequence: 1, Kind: contract.EventStatus, Status: contract.TurnSucceeded}))
+	must(t, s.DeleteThread(ctx, u.ID, th.ID))
+}
+
+func TestReconcileOrphanedTurnsRollback(t *testing.T) {
+	ctx := t.Context()
+	s := database(t)
+	u := user(t, s, "owner")
+	th, err := s.CreateThread(ctx, u.ID, "interrupted")
+	must(t, err)
+	for _, id := range []string{"a", "b"} {
+		must(t, s.CreateTurn(ctx, contract.Turn{ID: id, RootTurnID: id, UserID: u.ID, ThreadID: th.ID, Status: contract.TurnRunning}, "work"))
+	}
+	before, err := s.Thread(ctx, u.ID, th.ID)
+	must(t, err)
+	_, err = s.db.Exec(`CREATE TRIGGER fail BEFORE INSERT ON turn_events WHEN NEW.turn_id='b' AND NEW.kind='status'
+ BEGIN SELECT RAISE(ABORT,'terminal write failed'); END`)
+	must(t, err)
+	if count, err := s.ReconcileOrphanedTurns(ctx); err == nil || count != 0 {
+		t.Fatal(count, err)
+	}
+	after, err := s.Thread(ctx, u.ID, th.ID)
+	must(t, err)
+	if after != before {
+		t.Fatal(after)
+	}
+	turns, err := s.Turns(ctx, u.ID, th.ID)
+	must(t, err)
+	for _, turn := range turns {
+		if turn.Status != contract.TurnRunning || len(turn.Events) != 0 {
+			t.Fatal(turn)
+		}
+	}
+}
+
 func TestEventRollback(t *testing.T) {
 	s := database(t)
 	ctx := context.Background()
@@ -780,5 +879,68 @@ func TestThreadMetadataUpgrade(t *testing.T) {
 			t.Fatal(old)
 		}
 		must(t, s.Close())
+	}
+}
+
+func TestVoiceprintAccountLifecycle(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "voiceprint.db")
+	s, err := Open(path)
+	must(t, err)
+	id := user(t, s, "alice").ID
+	other := user(t, s, "bob").ID
+	check := func(uid string, embedding []float32, enabled bool) {
+		t.Helper()
+		v, ok, err := s.GetVoiceprint(ctx, uid)
+		must(t, err)
+		if ok != (embedding != nil) || !reflect.DeepEqual(v.Embedding, embedding) || v.Enabled != enabled {
+			t.Fatalf("unexpected voiceprint, enrolled=%t enabled=%t dimensions=%d", ok, v.Enabled, len(v.Embedding))
+		}
+	}
+	check(id, nil, false)
+	vector := make([]float32, 512)
+	vector[7], vector[25] = 0.6, -0.8
+	must(t, s.SaveVoiceprint(ctx, id, vector, true))
+	check(id, vector, true)
+	check(other, nil, false)
+	must(t, s.SetVoiceprintEnabled(ctx, id, false))
+	must(t, s.Close())
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	check(id, vector, false)
+	must(t, s.SetVoiceprintEnabled(ctx, id, true))
+	check(id, vector, true)
+	vector[7] = -0.6
+	must(t, s.SaveVoiceprint(ctx, id, vector, true))
+	check(id, vector, true)
+	must(t, s.DeleteVoiceprint(ctx, id))
+	check(id, nil, false)
+	must(t, s.SaveVoiceprint(ctx, other, vector, true))
+	must(t, s.DeleteUser(ctx, other))
+	check(other, nil, false)
+}
+
+func TestVoiceprintInvalidEmbedding(t *testing.T) {
+	s := database(t)
+	ctx := t.Context()
+	id := user(t, s, "alice").ID
+	for _, size := range []int{128, 1024} {
+		v := make([]float32, size)
+		v[0] = 1
+		must(t, s.SaveVoiceprint(ctx, id, v, true))
+	}
+	for _, v := range [][]float32{nil, make([]float32, 127), make([]float32, 1025),
+		append(make([]float32, 127), float32(math.Inf(1))), append(make([]float32, 127), float32(math.NaN()))} {
+		if s.SaveVoiceprint(ctx, id, v, true) == nil {
+			t.Error("invalid embedding saved")
+		}
+	}
+	for _, raw := range []string{"[]", "invalid", "[" + strings.Repeat("0,", 127) + "null]", "[" + strings.Repeat("0,", 127) + "1e100]"} {
+		_, err := s.db.ExecContext(ctx, "UPDATE user_voiceprints SET embedding_json=? WHERE user_id=?", raw, id)
+		must(t, err)
+		if _, ok, err := s.GetVoiceprint(ctx, id); err == nil || ok {
+			t.Error("corrupt embedding accepted")
+		}
 	}
 }

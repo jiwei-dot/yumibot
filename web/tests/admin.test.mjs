@@ -61,7 +61,7 @@ test("account probes use a bodyless POST and return the gateway verdict", async 
 
 test("credential-bearing endpoints never echo rejected payloads in errors", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ error: { message: "sensitive" } }, { status: 400 }))
-  for (const operation of [admin.startOAuth, admin.completeOAuth, admin.saveAccount]) {
+  for (const operation of [admin.startOAuth, admin.completeOAuth, admin.saveAccount, admin.saveRealtime, admin.testRealtime]) {
     await assert.rejects(operation({}), error => !error.message.includes("sensitive"))
   }
 })
@@ -587,6 +587,58 @@ test("mounted settings", async t => {
     assert.equal(action("Apply personal limits"), undefined)
   })
 
+  await t.test("Live voice saves only changed credentials and probes the saved configuration", async t => {
+    const config = {
+      enabled: false, provider: "qwen-omni-realtime", model: "qwen3.8-omni-flash-realtime",
+      endpoint_url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime", voice: "Tina", allow_invited: true,
+      idle_timeout_seconds: 60, image_min_interval_ms: 500, daily_budget_micros: 5e6,
+      vad_threshold: 0.5, silence_duration_ms: 600,
+    }
+    const initial = { ...config, api_key_configured: true, api_key_hint: "••••abcd" }
+    const changed = { ...config, enabled: true, daily_budget_micros: 1250000 }
+    const { sent } = await shell(t, initial, { ...initial, ...changed }, { ok: true, latency_ms: 142 },
+      { ok: false, error: "Connection failed." }, { ...changed, api_key_configured: false },
+      { ...changed, api_key_configured: true, api_key_hint: "••••wxyz" })
+    await press(byName("Live voice"))
+    assert.deepEqual(sent[0], ["GET", "/api/admin/realtime", undefined])
+    assert.equal(find("#model").value, config.model)
+    const key = find("#realtime-key")
+    assert.equal(key.type, "password")
+    assert.equal(key.value, "")
+    assert.equal(key.placeholder, "Configured (••••abcd)")
+    assert.equal(action("Apply changes"), undefined)
+    await press(find("#enabled"))
+    assert.equal(action("Test connection").disabled, true)
+    await search("silence guardrails")
+    assert.equal(action("Cost & silence guardrails").getAttribute("aria-expanded"), "true")
+    const budget = find("#daily_budget_micros")
+    const budgetRow = budget.closest('[data-slot="settings-row"]')
+    assert.match(budgetRow.textContent, /Global UTC daily cap in USD\. Use 0 to pause sessions or -1 for unlimited\./)
+    assert.doesNotMatch(budgetRow.textContent, /not yet enforced/)
+    assert.equal(budget.value, "5")
+    await input(budget, "1.25")
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/realtime", changed])
+    assert.equal(action("Apply changes"), undefined)
+    await press(action("Test connection"))
+    assert.deepEqual(sent.at(-1), ["POST", "/api/admin/realtime/test", undefined])
+    assert.match(document.body.textContent, /Connected in 142 ms/)
+    await press(action("Test connection"))
+    assert.match(document.body.textContent, /Connection failed/)
+    await press(action("Clear key"))
+    await press(action("Undo"))
+    assert.equal(action("Apply changes"), undefined)
+    await press(action("Clear key"))
+    await press(action("Apply changes"))
+    assert.deepEqual(sent.at(-1), ["PUT", "/api/admin/realtime", { ...changed, api_key: "" }])
+    assert.equal(action("Test connection").disabled, true)
+    await input(key, "new-key-wxyz")
+    await press(action("Apply changes"))
+    assert.equal(sent.at(-1)[2].api_key, "new-key-wxyz")
+    assert.equal(key.value, "")
+    assert.equal(key.placeholder, "Configured (••••wxyz)")
+  })
+
   await t.test("network submits normalized domains without built-ins and only when changed", async t => {
     const { sent } = await shell(t, network)
     await press(byName("Network"))
@@ -893,7 +945,7 @@ test("mounted settings", async t => {
     await key(byName("Message"), ",", { metaKey: true })
     assert.ok(byName("Usage & limits"))
     assert.ok(byName("General"))
-    for (const label of ["Providers", "Users & quotas", "Usage", "Network", "Access", "Runtime"]) {
+    for (const label of ["Providers", "Live voice", "Users & quotas", "Usage", "Network", "Access", "Runtime"]) {
       assert.equal(byName(label), null)
     }
     await input(byName("Search settings"), "proxy")

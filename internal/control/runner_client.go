@@ -8,7 +8,9 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 )
@@ -16,6 +18,7 @@ import (
 type RunnerClient struct{ internalClient }
 
 var _ contract.TurnRunnerClient = (*RunnerClient)(nil)
+var _ contract.DesktopClient = (*RunnerClient)(nil)
 
 func NewRunnerClient(endpoint, runnerToken string) *RunnerClient {
 	return &RunnerClient{newInternalClient(endpoint, runnerToken)}
@@ -32,6 +35,36 @@ func (c *RunnerClient) KillTree(ctx context.Context, id string) error {
 
 func (c *RunnerClient) Health(ctx context.Context) error {
 	return c.call(ctx, http.MethodGet, "/health", nil, nil)
+}
+
+func (c *RunnerClient) CaptureDesktop(ctx context.Context, maxWidth int) (contract.DesktopFrame, error) {
+	var frame contract.DesktopFrame
+	path := "/desktop/frame?max_width=" + strconv.Itoa(maxWidth)
+	if err := c.call(ctx, http.MethodGet, path, nil, &frame); err != nil {
+		// Never expose an epoch or image from a partially decoded frame.
+		return contract.DesktopFrame{}, err
+	}
+	return frame, nil
+}
+
+// Older runners and desktops without AT-SPI2 still support pixel vision.
+func (c *RunnerClient) InspectA11y(ctx context.Context) (contract.DesktopA11yTree, error) {
+	ctx, cancel := context.WithTimeout(ctx, 650*time.Millisecond)
+	defer cancel()
+	var tree contract.DesktopA11yTree
+	if err := c.call(ctx, http.MethodGet, "/desktop/a11y", nil, &tree); err != nil {
+		return contract.DesktopA11yTree{}, nil
+	}
+	return tree, nil
+}
+
+func (c *RunnerClient) PerformDesktopAction(ctx context.Context, action contract.DesktopAction) (out contract.DesktopActionResult, err error) {
+	err = c.call(ctx, http.MethodPost, "/desktop/act", action, &out)
+	return
+}
+
+func (c *RunnerClient) ResetDesktopControl(ctx context.Context, controlEpoch int64) error {
+	return c.call(ctx, http.MethodPost, "/desktop/control", map[string]int64{"control_epoch": controlEpoch}, nil)
 }
 
 // StreamRun requires an explicit exit chunk. A disconnected stream must never

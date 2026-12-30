@@ -166,6 +166,18 @@ func (m *Manager) Acquire(ctx context.Context, userID, sandboxID string) (contra
 	return d.runner, release, nil
 }
 
+func (m *Manager) AcquireDesktop(ctx context.Context, userID string) (contract.DesktopClient, func(), error) {
+	d, release, err := m.acquire(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if dc, ok := any(d.runner).(contract.DesktopClient); ok {
+		return dc, release, nil
+	}
+	release()
+	return nil, nil, errors.New("desktop control unavailable")
+}
+
 func (m *Manager) AcquireVNC(ctx context.Context, userID string) (addr, password string, release func(), err error) {
 	d, release, err := m.acquire(ctx, userID)
 	if err != nil {

@@ -441,3 +441,35 @@ func (c *adminClient) callWithHeaders(ctx context.Context, method, path string, 
 	}
 	return nil
 }
+
+// Keep the write-only credential out of sandboxd settings and project both
+// read and write responses onto strictly public fields.
+func (s *Server) realtime(w http.ResponseWriter, r *http.Request, _ store.User) error {
+	var body []byte
+	if r.Method == http.MethodPut {
+		in := &contract.RealtimeUpdateRequest{RealtimeConfig: contract.DefaultRealtimeConfig()}
+		if err := decode(w, r, &in); err != nil || in == nil {
+			return control.ErrInvalidRequest
+		}
+		var err error
+		body, err = json.Marshal(in)
+		if err != nil {
+			return control.ErrInvalidRequest
+		}
+	}
+	var result contract.RealtimePublicSettings
+	if err := s.admin.call(r.Context(), r.Method, "realtime", body, &result); err != nil {
+		return err
+	}
+	reply(w, http.StatusOK, result)
+	return nil
+}
+
+func (s *Server) realtimeTest(w http.ResponseWriter, r *http.Request, _ store.User) error {
+	var result contract.RealtimeTestResult
+	if err := s.admin.call(r.Context(), http.MethodPost, "realtime/test", nil, &result); err != nil {
+		return err
+	}
+	reply(w, http.StatusOK, result)
+	return nil
+}

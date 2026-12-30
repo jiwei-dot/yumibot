@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"database/sql"
@@ -60,6 +61,10 @@ func Open(path string, key []byte) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err = s.ReconcileRealtime(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -98,6 +103,16 @@ func (s *Store) initialize() error {
 const schema = `
 CREATE TABLE IF NOT EXISTS key_check(value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS gateway_settings(name TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS realtime_daily(
+ day TEXT PRIMARY KEY, spent_micros INTEGER NOT NULL, reserved_micros INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS realtime_charges(
+ session_id TEXT NOT NULL, response_id TEXT NOT NULL, user_id TEXT NOT NULL,
+ day TEXT NOT NULL REFERENCES realtime_daily(day), model TEXT NOT NULL,
+ pricing_version TEXT NOT NULL, reserved_micros INTEGER NOT NULL, cost_micros INTEGER NOT NULL,
+ status TEXT NOT NULL, PRIMARY KEY(session_id,response_id)
+);
+CREATE INDEX IF NOT EXISTS realtime_pending ON realtime_charges(session_id,day) WHERE status='reserved';
 CREATE TABLE IF NOT EXISTS account_pools(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts(
  id TEXT PRIMARY KEY, pool_id TEXT NOT NULL REFERENCES account_pools(id),

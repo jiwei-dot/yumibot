@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS users (
  username TEXT NOT NULL COLLATE NOCASE UNIQUE, password_hash BLOB NOT NULL,
  role TEXT NOT NULL CHECK(role IN ('admin','user')), created_at DATETIME NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_voiceprints (
+ user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+ embedding_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS user_quotas (
  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
  daily_api_micros INTEGER NOT NULL, root_turn_api_micros INTEGER NOT NULL,

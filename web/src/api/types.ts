@@ -362,3 +362,29 @@ export interface OAuthComplete {
 export type ConnectedAccount =
   | { status: "pending"; interval_seconds?: number }
   | { status: "healthy"; account_id: string; engine_family: Engine }
+
+export interface RealtimeConfig {
+  enabled: boolean
+  provider: string
+  model: string
+  endpoint_url: string
+  voice: string
+  allow_invited: boolean
+  idle_timeout_seconds: number
+  image_min_interval_ms: number
+  daily_budget_micros: number
+  vad_threshold: number
+  silence_duration_ms: number
+}
+
+export interface RealtimePublicSettings extends RealtimeConfig {
+  api_key_configured: boolean
+  api_key_hint?: string
+}
+
+export interface RealtimeTestResult {
+  ok: boolean
+  latency_ms: number
+  session_id?: string
+  error?: string
+}

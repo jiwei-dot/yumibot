@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react"
 import type { DesktopMode, WorkspaceBridgeValue } from "@/components/layout/WorkspaceBridge"
+import type { VisualPhase } from "@/components/ui/iridescent-frame"
 
 type Receiver = (file: File) => void
 
@@ -7,15 +8,16 @@ export function useWorkspace() {
   const [filesOpen, setFilesOpen] = useState(false)
   const [desktopMode, setDesktopMode] = useState<DesktopMode>("closed")
   const [copilotHost, setCopilotHost] = useState<HTMLElement | null>(null)
-  const [request, setRequest] = useState<boolean>()
+  const [interactive, control] = useState(true)
+  const [chatPhase, reportChatPhase] = useState<VisualPhase>("ready")
   const receivers = useRef(new Set<Receiver>())
 
   const openDesktop = useCallback<WorkspaceBridgeValue["openDesktop"]>(options => {
     setDesktopMode("theater")
-    setRequest(!!options?.interactive)
+    control(options?.interactive ?? true)
   }, [])
   const takeOver = useCallback(() => openDesktop({ interactive: true }), [openDesktop])
-  const releaseControl = useCallback(() => setRequest(false), [])
+  const releaseControl = useCallback(() => control(false), [])
   const openFiles = useCallback(() => setFilesOpen(true), [])
   const registerSnip = useCallback((receive: Receiver) => {
     receivers.current.add(receive)
@@ -31,18 +33,18 @@ export function useWorkspace() {
   }
 
   function changeMode(mode: DesktopMode) {
-    setRequest(undefined)
+    if (mode === "closed") control(true)
     setDesktopMode(mode)
   }
 
   const bridge = useMemo(() => ({
-    desktopMode, copilotHost, openDesktop, openFiles, takeOver, releaseControl, registerSnip,
-  }), [desktopMode, copilotHost, openDesktop, openFiles, takeOver, releaseControl, registerSnip])
+    desktopMode, copilotHost, reportChatPhase, openDesktop, openFiles, takeOver, releaseControl, registerSnip,
+  }), [desktopMode, copilotHost, reportChatPhase, openDesktop, openFiles, takeOver, releaseControl, registerSnip])
 
   return {
     bridge,
     drawer: { open: filesOpen, onOpenChange: setFilesOpen },
-    workspace: { mode: desktopMode, changeMode, setCopilotHost, request, setRequest, deliver },
+    workspace: { mode: desktopMode, changeMode, setCopilotHost, interactive, control, chatPhase, deliver },
   }
 }
 
