@@ -1,15 +1,7 @@
 import { socketURL } from "@/api/events"
 import type { LiveClientEvent, LiveInterruptReason, LiveServerEvent } from "@/api/liveTypes"
-import { browserRecognition, cancelSpeech, microphone, speak } from "@/lib/liveAudio"
-import { command, initial, interruptedView, liveEvent, working, type Snapshot } from "./liveEvents"
-
-const preference = "yumibot.live.handsFree"
-function handsFree(value?: boolean) {
-  try {
-    if (value !== undefined) localStorage.setItem(preference, String(value))
-    return localStorage.getItem(preference) === "true"
-  } catch { return false }
-}
+import { browserRecognition, cancelSpeech, createAudioPlayer, microphone, speak } from "@/lib/liveAudio"
+import { audioInput, command, handsFree, initial, interruptedView, liveEvent, working, type Snapshot } from "./liveEvents"
 
 // Socket, keyboard and audio callbacks must see interrupts before React renders the next frame.
 export function connect(render: (value: Snapshot) => void, disconnected: () => void) {
@@ -19,10 +11,11 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   let closed = false, suspended = false
   let fade: number | undefined, retry: number | undefined
   let epoch = 0, interrupted = -1
-  let asr: boolean | undefined
+  let asr: boolean | undefined, voiceChoice: boolean | undefined
   let mic: ReturnType<typeof microphone> | undefined
-  let single = "", lastFinal = ""
+  const input = audioInput(send)
   const pending: string[] = []
+  const player = createAudioPlayer({ onPlaying: speaking => update({ speaking }) })
 
   function update(change: Partial<Snapshot>) {
     if (closed) return
@@ -43,9 +36,10 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     send({ type: "interrupt", reason })
     pending.length = 0
     interrupted = epoch
-    single = ""
+    input.interrupt()
     window.clearTimeout(fade)
-    const speaking = view.speaking
+    player.flush()
+    const speaking = !view.realtimeActive && view.speaking
     update(interruptedView(view, reason))
     if (speaking) {
       cancelSpeech()
@@ -70,7 +64,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     browser.setEnabled(false)
     setMode()
   }
-  const suppress = () => view.voiceOut && (view.speaking || !!window.speechSynthesis?.speaking)
+  const suppress = () => !view.realtimeActive && view.voiceOut && (view.speaking || !!window.speechSynthesis?.speaking)
   function ready() {
     if (!view.muted) handsFree(true)
     update({ listenState: "listening", browserASR: asr === false })
@@ -102,17 +96,9 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     const local = enabled && asr !== false && socket.readyState === 1
     if (local && !mic) {
       mic = microphone({
-        onReady() {
-          ready()
-          single = view.pushing ? crypto.randomUUID() : ""
-          send(single ? { type: "audio_start", mode: "single", utterance_id: single, sample_rate: 16000 }
-            : { type: "audio_start", mode: "continuous", sample_rate: 16000 })
-        },
+        onReady() { ready(); input.start(view.pushing) },
         onAudio: send,
-        onStop(commit) {
-          if (commit && single) send({ type: "audio_commit", utterance_id: single })
-          else { single = ""; send({ type: "audio_stop" }) }
-        },
+        onStop: input.stop,
         onLevel: level => { if (level !== view.level) update({ level }) },
         onError,
       }, suppress)
@@ -156,12 +142,14 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     if (enrolling) update({ notice: null, voiceprint: { ...view.voiceprint, enrolling: false } })
   }
   function toggleVoiceOut() {
-    if (view.voiceOut && view.speaking) {
+    voiceChoice = !view.voiceOut
+    if (!voiceChoice && view.realtimeActive) player.flush(0)
+    else if (!voiceChoice && view.speaking) {
       update({ speaking: false })
       cancelSpeech()
       listen()
     }
-    update({ voiceOut: !view.voiceOut })
+    update({ voiceOut: voiceChoice })
     setMode()
   }
   function confirm(approved: boolean) {
@@ -172,7 +160,9 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   }
   function receive(event: LiveServerEvent) {
     if (event.type === "voiceprint") return update(liveEvent(view, event))
-    const available = event.asr_available ?? (asr === undefined && event.type === "state" ? true : undefined)
+    if (event.type === "audio_clear") return player.flush(event.generation ?? 0)
+    const realtime = event.realtime_active ?? view.realtimeActive
+    const available = realtime ? true : event.asr_available ?? (asr === undefined && event.type === "state" ? true : undefined)
     if (available !== undefined && available !== asr) {
       asr = available
       if (!asr) update({ transcript: "", listenState: "unavailable" })
@@ -187,25 +177,33 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
       if (event.control_epoch <= interrupted || event.control_epoch < epoch) return
       epoch = event.control_epoch
     }
-    if (event.type === "transcript") {
-      const id = event.utterance_id
-      if (asr === false || browser.speaking || (view.muted && !view.pushing && !single && id)) return
-      if (id && (id === lastFinal || (single && id !== single))) return
-      if (single && (event.empty || event.final)) {
-        lastFinal = id ?? ""
-        single = ""
+    if (event.type === "audio") {
+      if (view.realtimeActive && view.voiceOut && event.audio_pcm16_b64) {
+        player.enqueue(event.audio_pcm16_b64, event.sample_rate, event.generation)
       }
+      if (event.done) player.finish(event.generation)
+      return
     }
-    update(liveEvent(view, event))
+    if (event.type === "transcript" && (asr === false || browser.speaking || !input.accepts(view, event))) return
+    const change = liveEvent(view, event, voiceChoice)
+    if (change.realtimeActive !== undefined) {
+      if (view.realtimeActive) player.flush(0)
+      else if (view.speaking) cancelSpeech()
+    }
+    update(change)
+    if (change.voiceOut !== undefined) {
+      if (asr === false) listen()
+      setMode()
+    }
     if (event.type === "hud") {
       window.clearTimeout(fade)
       if (view.hud) fade = window.setTimeout(() => update({ hud: null }), 1800)
     }
-    if (event.type === "say" && event.text && view.voiceOut) {
+    if (event.type === "say" && event.text && view.voiceOut && !view.realtimeActive) {
       // Suppress echo without closing the continuous PCM stream.
       listen()
       const ended = () => {
-        if (closed || !view.speaking || window.speechSynthesis?.pending) return
+        if (closed || view.realtimeActive || !view.speaking || window.speechSynthesis?.pending) return
         update({ speaking: false })
         listen()
       }
@@ -215,6 +213,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   function close(reason: "disconnect" | "reset") {
     if (closed) return
     interrupt(reason)
+    player.stop()
     closed = true
     window.clearInterval(retry)
     socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null

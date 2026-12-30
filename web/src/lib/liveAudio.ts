@@ -269,3 +269,185 @@ export function speak(text: string, ended: () => void) {
 export function cancelSpeech() {
   window.speechSynthesis?.cancel()
 }
+
+// Chrome uses remote WebRTC playout as the echo reference for the microphone.
+// Hold the first buffers until the local call can play, so negotiation can't clip a word.
+function openLoopback(context: AudioContext, route: (destination: AudioNode) => void) {
+  const peers: RTCPeerConnection[] = []
+  let output: MediaStreamAudioDestinationNode | undefined
+  let audio: HTMLAudioElement | undefined
+  let closed = false
+  const timeout = window.setTimeout(fallback, 1500)
+
+  function close() {
+    if (closed) return
+    closed = true
+    window.clearTimeout(timeout)
+    if (audio) {
+      audio.muted = true
+      audio.srcObject = null
+      audio.remove()
+    }
+    for (const peer of peers) peer.close()
+    output?.stream.getTracks().forEach(track => track.stop())
+  }
+  function fallback() {
+    if (closed) return
+    close()
+    route(context.destination)
+  }
+  async function negotiate() {
+    const destination = output = context.createMediaStreamDestination()
+    const sender = new window.RTCPeerConnection()
+    peers.push(sender)
+    const receiver = new window.RTCPeerConnection()
+    peers.push(receiver)
+    const element = audio = document.createElement("audio")
+    element.hidden = element.autoplay = true
+    document.body.append(element)
+
+    let playable = false, routed = false
+    function ready() {
+      // play() can resolve on a silent remote stream before ICE has connected.
+      if (closed || routed || !playable || receiver.connectionState !== "connected") return
+      routed = true
+      window.clearTimeout(timeout)
+      route(destination)
+    }
+    for (const peer of peers) {
+      const other = peer === sender ? receiver : sender
+      peer.onicecandidate = ({ candidate }) => {
+        if (candidate && !closed) void other.addIceCandidate(candidate).catch(fallback)
+      }
+      peer.onconnectionstatechange = () => {
+        if (peer.connectionState === "failed" || peer.connectionState === "disconnected") fallback()
+        else ready()
+      }
+    }
+    receiver.ontrack = ({ streams }) => {
+      if (closed) return
+      element.srcObject = streams[0]
+      void element.play().then(() => {
+        playable = true
+        ready()
+      }).catch(fallback)
+    }
+    for (const track of destination.stream.getTracks()) sender.addTrack(track, destination.stream)
+    // Queue each remote description before trickled ICE candidates can arrive.
+    const offer = await sender.createOffer()
+    await Promise.all([sender.setLocalDescription(offer), receiver.setRemoteDescription(offer)])
+    const answer = await receiver.createAnswer()
+    await Promise.all([receiver.setLocalDescription(answer), sender.setRemoteDescription(answer)])
+  }
+  void negotiate().catch(fallback)
+  return close
+}
+
+function decodePCM16(b64: string) {
+  let bytes: string
+  try { bytes = atob(b64) } catch { return }
+  if (!bytes.length || bytes.length % 2) return
+  const samples = new Float32Array(bytes.length / 2)
+  for (let i = 0; i < samples.length; i++) {
+    const value = bytes.charCodeAt(i * 2) | (bytes.charCodeAt(i * 2 + 1) << 8)
+    samples[i] = (value >= 32768 ? value - 65536 : value) / 32768
+  }
+  return samples
+}
+
+export function createAudioPlayer(callbacks: { onPlaying?: (playing: boolean) => void } = {}) {
+  let context: AudioContext | undefined, destination: AudioNode | undefined
+  let closeLoopback: (() => void) | undefined
+  const pending: AudioBuffer[] = []
+  const sources = new Set<AudioBufferSourceNode>()
+  let nextStart = 0, minGeneration = 0, currentGeneration = 0
+  let playing = false, finished = false, stopped = false
+
+  function setPlaying(value: boolean) {
+    if (playing === value) return
+    playing = value
+    callbacks.onPlaying?.(value)
+  }
+  function drained() {
+    if (finished && !sources.size && !pending.length) setPlaying(false)
+  }
+  function schedule(buffer: AudioBuffer) {
+    if (!context || !destination) {
+      pending.push(buffer)
+      return
+    }
+    const source = context.createBufferSource()
+    source.buffer = buffer
+    source.connect(destination)
+    sources.add(source)
+    source.onended = () => {
+      source.disconnect()
+      sources.delete(source)
+      drained()
+    }
+    if (nextStart <= context.currentTime) nextStart = context.currentTime + 0.06
+    source.start(nextStart)
+    nextStart += buffer.duration
+  }
+  function route(output: AudioNode) {
+    destination = output
+    // If a running loopback fails, switch the existing timeline to direct output.
+    for (const source of sources) {
+      source.disconnect()
+      source.connect(output)
+    }
+    for (const buffer of pending.splice(0)) schedule(buffer)
+  }
+  function enqueue(b64: string, rate = 24000, generation = 0) {
+    if (stopped || generation < minGeneration || !window.AudioContext) return
+    const samples = decodePCM16(b64)
+    if (!samples) return
+    let buffer: AudioBuffer
+    try {
+      context ??= new window.AudioContext()
+      if (context.state === "suspended") void context.resume().catch(() => flush())
+      buffer = context.createBuffer(1, samples.length, rate)
+      buffer.getChannelData(0).set(samples)
+    } catch { return }
+    if (!destination && !closeLoopback) {
+      if (typeof window.RTCPeerConnection === "function" && typeof context.createMediaStreamDestination === "function") {
+        closeLoopback = openLoopback(context, route)
+      } else destination = context.destination
+    }
+    currentGeneration = generation
+    finished = false
+    schedule(buffer)
+    setPlaying(true)
+  }
+  function finish(generation = 0) {
+    if (generation !== currentGeneration || generation < minGeneration) return
+    finished = true
+    drained()
+  }
+  // A local interrupt can beat audio_clear over the socket. Reject in-flight
+  // chunks of that numbered response. Muting passes 0 to allow resuming it.
+  function flush(nextGeneration = playing && currentGeneration > 0 ? currentGeneration + 1 : 0) {
+    minGeneration = Math.max(minGeneration, nextGeneration)
+    pending.length = 0
+    for (const source of sources) {
+      source.onended = null
+      source.stop()
+      source.disconnect()
+    }
+    sources.clear()
+    nextStart = 0
+    finished = false
+    // Discard any audio already buffered by the remote jitter buffer, too.
+    closeLoopback?.()
+    closeLoopback = undefined
+    if (destination !== context?.destination) destination = undefined
+    setPlaying(false)
+  }
+  function stop() {
+    if (stopped) return
+    stopped = true
+    flush()
+    void context?.close()
+  }
+  return { enqueue, finish, flush, stop }
+}

@@ -53,6 +53,11 @@ export interface LiveAnnotation {
 
 export interface LiveServerEvent {
   type: "state" | "transcript" | "hud" | "canvas" | "reply" | "notice" | "ask" | "say" | "voiceprint" | "error"
+    | "audio" | "audio_clear"
+  realtime_active?: boolean
+  audio_pcm16_b64?: string
+  sample_rate?: number
+  generation?: number
   state?: LiveState
   listen_state?: LiveListenState
   control_epoch?: number

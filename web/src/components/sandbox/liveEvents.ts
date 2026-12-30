@@ -1,17 +1,52 @@
-import type { LiveAnnotation, LiveInterruptReason, LiveListenState, LiveServerEvent, LiveState } from "@/api/liveTypes"
+import type { LiveAnnotation, LiveClientEvent, LiveInterruptReason, LiveListenState, LiveServerEvent, LiveState } from "@/api/liveTypes"
+
+const preference = "yumibot.live.handsFree"
+export function handsFree(value?: boolean) {
+  try {
+    if (value !== undefined) localStorage.setItem(preference, String(value))
+    return localStorage.getItem(preference) === "true"
+  } catch { return false }
+}
 
 type Delivery = "reply" | "canvas" | "blocked" | "complete" | null
 
 export const initial = {
   active: false, state: "idle" as LiveState, transcript: "", goal: "", spoken: "", speaking: false,
   hud: null as LiveServerEvent | null, notice: null as LiveServerEvent | null, ask: null as LiveServerEvent | null,
-  listenState: "off" as LiveListenState, browserASR: false, voiceOut: false,
+  listenState: "off" as LiveListenState, browserASR: false, voiceOut: false, realtimeActive: false,
   voiceprint: { available: false, enrolled: false, enabled: false, enrolling: false },
   muted: true, micActivated: false, pushing: false, level: 0, error: "", completion: 0,
   annotations: [] as LiveAnnotation[], reply: null as LiveServerEvent | null, delivery: null as Delivery,
 }
 export type Snapshot = typeof initial
 export const working = (state: LiveState) => state === "thinking" || state === "acting"
+
+// Continuous streams can reuse an ID. Push-to-talk accepts only the current utterance's final.
+export function audioInput(send: (event: LiveClientEvent) => void) {
+  let single = "", lastFinal = ""
+  return {
+    start(pushing: boolean) {
+      single = pushing ? crypto.randomUUID() : ""
+      send(single ? { type: "audio_start", mode: "single", utterance_id: single, sample_rate: 16000 }
+        : { type: "audio_start", mode: "continuous", sample_rate: 16000 })
+    },
+    stop(commit: boolean) {
+      if (commit && single) send({ type: "audio_commit", utterance_id: single })
+      else { single = ""; send({ type: "audio_stop" }) }
+    },
+    interrupt() { single = "" },
+    accepts(view: Snapshot, event: LiveServerEvent) {
+      const id = event.utterance_id
+      if (id && view.muted && !view.pushing && !single) return false
+      if (id && (id === lastFinal || (single && id !== single))) return false
+      if (single && (event.empty || event.final)) {
+        lastFinal = id ?? ""
+        single = ""
+      }
+      return true
+    },
+  }
+}
 
 export function command(goal: string): Partial<Snapshot> {
   return { goal, error: "", notice: null, transcript: "", spoken: "", ask: null, state: "idle",
@@ -26,9 +61,8 @@ export function interruptedView(view: Snapshot, reason: LiveInterruptReason): Pa
 }
 
 // A delivery is provisional until idle. Never infer a new success from a still-visible overlay.
-export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snapshot> {
+export function liveEvent(view: Snapshot, event: LiveServerEvent, voiceChoice?: boolean): Partial<Snapshot> {
   const { state, text = "", listen_state } = event
-  const listening = listen_state && !view.browserASR ? { listenState: listen_state } : {}
   switch (event.type) {
     case "voiceprint":
       return { voiceprint: {
@@ -37,7 +71,13 @@ export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snaps
         enabled: event.voiceprint_enabled ?? view.voiceprint.enabled,
         enrolling: event.voiceprint_enrolling ?? view.voiceprint.enrolling,
       } }
-    case "state":
+    case "state": {
+      const listening: Partial<Snapshot> = listen_state && !view.browserASR ? { listenState: listen_state } : {}
+      if (event.realtime_active !== undefined && event.realtime_active !== view.realtimeActive) {
+        listening.realtimeActive = event.realtime_active
+        listening.voiceOut = voiceChoice ?? event.realtime_active
+        listening.speaking = false
+      }
       if (!state) return listening
       if (state === "idle" && (view.delivery === "canvas" || view.delivery === "reply") && !view.error) {
         return { ...listening, state, ask: null, delivery: "complete", completion: view.completion + 1 }
@@ -46,6 +86,7 @@ export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snaps
         return { ...listening, state, ask: null, error: "", delivery: null, notice: view.notice?.done ? null : view.notice }
       }
       return { ...listening, state, ask: state === "waiting" ? view.ask : null }
+    }
     case "transcript": {
       const ready = view.muted && !view.pushing ? "off" : "listening"
       if (event.empty || event.final) {
@@ -78,7 +119,7 @@ export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snaps
     case "hud":
       return { hud: event.kind === "clear" ? null : event }
     case "say":
-      return text ? { spoken: text, transcript: "", error: "", speaking: view.voiceOut } : {}
+      return text ? { spoken: text, transcript: "", error: "", speaking: view.realtimeActive ? view.speaking : view.voiceOut } : {}
     default:
       return {}
   }

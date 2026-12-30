@@ -11,7 +11,7 @@ const controls = { echoCancellation: true, noiseSuppression: true, autoGainContr
 test("Live Voice in Desktop Theater", async t => {
   const { window, server, createRoot, find, byName, press, key, action, input } = await mounted(t)
   const { DesktopTheater } = await server.ssrLoadModule("/src/components/sandbox/DesktopTheater.tsx")
-  const { pcmCapture } = await server.ssrLoadModule("/src/lib/liveAudio.ts")
+  const { createAudioPlayer, pcmCapture } = await server.ssrLoadModule("/src/lib/liveAudio.ts")
   const slot = name => find(`[data-slot="${name}"]`)
   const bar = () => slot("command-capsule")
   const hud = () => slot("desktop-hud")
@@ -101,7 +101,7 @@ test("Live Voice in Desktop Theater", async t => {
 
   async function mount(t) {
     localStorage.removeItem(preference)
-    const sockets = [], spoken = [], contexts = [], tracks = [], requests = [], recognizers = []
+    const sockets = [], spoken = [], contexts = [], tracks = [], requests = [], recognizers = [], sources = []
     const canvas = document.createElement("canvas")
     let rect = { left: 10, top: 50, width: 900, height: 600 }
     canvas.getBoundingClientRect = () => rect
@@ -132,6 +132,22 @@ test("Live Voice in Desktop Theater", async t => {
     delete window.AudioWorkletNode
     window.AudioContext = class {
       sampleRate = 48000
+      currentTime = 1
+      destination = {}
+      createBuffer(channels, length, sampleRate) {
+        assert.equal(channels, 1)
+        const samples = new Float32Array(length)
+        return { sampleRate, duration: length / sampleRate, getChannelData: () => samples }
+      }
+      createBufferSource() {
+        const source = {
+          connect(output) { this.output = output },
+          start(time) { this.time = time },
+          disconnect: t.mock.fn(), stop: t.mock.fn(),
+        }
+        sources.push(source)
+        return source
+      }
       close = t.mock.fn()
       constructor() { contexts.push(this) }
       createBiquadFilter() { throw new Error("unexpected speech filter") }
@@ -139,7 +155,7 @@ test("Live Voice in Desktop Theater", async t => {
       createScriptProcessor() { return this.node = { connect() {}, disconnect() {} } }
     }
     const feed = (ms, value) => act(async () => {
-      const { node, sampleRate } = contexts.at(-1)
+      const { node, sampleRate } = contexts.findLast(ctx => ctx.node)
       const samples = new Float32Array(ms * sampleRate / 1000).fill(value)
       for (let i = 0; i < samples.length; i += 512) {
         node.onaudioprocess({ inputBuffer: { getChannelData: () => samples.subarray(i, i + 512) } })
@@ -196,7 +212,7 @@ test("Live Voice in Desktop Theater", async t => {
     }
     return {
       canvas, reset, connection: value => act(async () => connection(value)),
-      sockets, synth, spoken, tracks, contexts, requests, media, feed, exit, recognizers, start, unmount,
+      sockets, synth, spoken, tracks, contexts, sources, requests, media, feed, exit, recognizers, start, unmount,
       resize(width) { rect = { ...rect, width }; resize.forEach(callback => callback()) },
     }
   }
@@ -812,6 +828,201 @@ test("Live Voice in Desktop Theater", async t => {
       assert.equal(socket.sent.at(-1).byteLength, 1280)
     }
     assert.deepEqual(socket.sent.filter(e => e.type === "audio_start"), [continuous])
+  })
+
+  const chunk = { type: "audio", generation: 4, audio_pcm16_b64: Buffer.from([0, 128, 0, 0, 255, 127, 0, 64]).toString("base64") }
+
+  await t.test("realtime defaults to voice on, sends mic PCM during playback and honors explicit mute", async t => {
+    const { start, feed, spoken, contexts, sources, recognizers } = await mount(t)
+    const socket = await start()
+    const realtime = { type: "state", realtime_active: true, asr_available: false }
+    await socket.receive(realtime)
+    assert.deepEqual(socket.sent.at(-1), { type: "set_mode", hands_free: true, voice_out: true })
+    await socket.receive({ type: "say", text: "收到" })
+    assert.deepEqual(spoken, [])
+    assert.equal(byName("Stop action"), null)
+    assert.equal(contexts.length, 1)
+    await socket.receive(chunk)
+    await socket.receive({ type: "state", state: "idle" })
+    await socket.receive({ type: "say", text: "继续" })
+    assert.deepEqual(spoken, [])
+    assert.ok(byName("Stop action"))
+    const sent = socket.sent.length
+    await feed(80, 0.5)
+    assert.deepEqual(socket.sent.slice(sent).map(frame => frame.byteLength), [1280, 1280])
+    assert.equal(recognizers.length, 0)
+    await press(byName("Disable voice output"))
+    assert.equal(sources[0].stop.mock.callCount(), 1)
+    assert.equal(byName("Stop action"), null)
+    assert.equal(socket.sent.at(-1).voice_out, false)
+    await socket.receive(realtime)
+    await socket.receive({ type: "state", realtime_active: false, asr_available: true })
+    await socket.receive(realtime)
+    await socket.receive(chunk)
+    assert.equal(sources.length, 1)
+    await press(byName("Enable voice output"))
+    await socket.receive(chunk)
+    assert.equal(sources.length, 2)
+    assert.deepEqual(socket.sent.filter(e => e.type === "audio_start"), [continuous])
+  })
+
+  await t.test("PCM16-LE uses one jitter lead, drains on done and clears stale generations immediately", async t => {
+    const { start, contexts, sources, unmount } = await mount(t)
+    const socket = await start(true, false)
+    await socket.receive({ type: "state", realtime_active: true })
+    await socket.receive(chunk)
+    await socket.receive({ ...chunk, sample_rate: 16000 })
+    const [first, second] = sources
+    assert.equal(first.output, contexts[0].destination)
+    assert.equal(first.buffer.sampleRate, 24000)
+    assert.deepEqual([...first.buffer.getChannelData(0)], [-1, 0, 32767 / 32768, 0.5])
+    assert.equal(first.time, 1.06)
+    assert.equal(second.time, first.time + 4 / 24000)
+    assert.equal(second.buffer.sampleRate, 16000)
+    await socket.receive({ type: "audio", generation: 4, done: true })
+    await act(async () => first.onended())
+    assert.ok(byName("Stop action"))
+    await act(async () => second.onended())
+    assert.equal(byName("Stop action"), null)
+
+    await socket.receive(chunk)
+    await socket.receive(chunk)
+    await act(async () => {
+      socket.onmessage({ data: JSON.stringify({ type: "audio_clear", generation: 6 }) })
+      for (const source of sources.slice(2)) assert.equal(source.stop.mock.callCount(), 1)
+    })
+    assert.equal(byName("Stop action"), null)
+    await socket.receive({ type: "audio_clear", generation: 5 })
+    const decode = t.mock.method(globalThis, "atob")
+    await socket.receive({ ...chunk, generation: 5 })
+    assert.equal(decode.mock.callCount(), 0)
+    contexts[0].currentTime = 2
+    await socket.receive({ ...chunk, generation: 6 })
+    assert.equal(sources[4].time, 2.06)
+    await socket.receive({ type: "audio", generation: 4, done: true })
+    await act(async () => sources[4].onended())
+    assert.ok(byName("Stop action"))
+    await socket.receive({ type: "audio", generation: 6, done: true })
+    assert.equal(byName("Stop action"), null)
+    await socket.receive({ ...chunk, generation: 7, done: true })
+    await unmount()
+    assert.equal(sources[5].stop.mock.callCount(), 1)
+    assert.equal(contexts[0].close.mock.callCount(), 1)
+  })
+
+  function loopback(t) {
+    const peers = [], track = { stop: t.mock.fn() }
+    const destination = { stream: { getTracks: () => [track] } }
+    window.AudioContext.prototype.createMediaStreamDestination = () => destination
+    t.mock.method(window.HTMLMediaElement.prototype, "play", async () => {})
+    window.RTCPeerConnection = class {
+      constructor() { peers.push(this) }
+      addTrack = t.mock.fn()
+      addIceCandidate = t.mock.fn(async () => {})
+      async createOffer() { return { type: "offer" } }
+      async createAnswer() { return { type: "answer" } }
+      async setLocalDescription(desc) { this.local = desc }
+      async setRemoteDescription(desc) { this.remote = desc }
+      close = t.mock.fn()
+    }
+    t.after(() => { delete window.RTCPeerConnection })
+    return { peers, destination, track }
+  }
+
+  await t.test("local WebRTC waits for playout and ICE, then releases peers, stream and element on close", async t => {
+    const { start, sources, contexts, unmount } = await mount(t)
+    const { peers, destination, track } = loopback(t)
+    const socket = await start(true, false)
+    await socket.receive({ type: "state", realtime_active: true })
+    await socket.receive(chunk)
+    await socket.receive({ ...chunk, done: true })
+    assert.equal(peers.length, 2)
+    const [sender, receiver] = peers
+    assert.deepEqual(sender.addTrack.mock.calls[0].arguments, [track, destination.stream])
+    assert.equal(sender.local.type, "offer")
+    assert.equal(receiver.remote, sender.local)
+    assert.equal(receiver.local.type, "answer")
+    assert.equal(sender.remote, receiver.local)
+    sender.onicecandidate({ candidate: "a" })
+    receiver.onicecandidate({ candidate: "b" })
+    assert.deepEqual(receiver.addIceCandidate.mock.calls[0].arguments, ["a"])
+    assert.deepEqual(sender.addIceCandidate.mock.calls[0].arguments, ["b"])
+    const audio = find("audio"), remote = {}
+    assert.ok(audio.autoplay && audio.hidden)
+    await act(async () => receiver.ontrack({ streams: [remote] }))
+    assert.equal(audio.srcObject, remote)
+    assert.equal(sources.length, 0)
+    receiver.connectionState = "connected"
+    receiver.onconnectionstatechange()
+    assert.equal(sources.length, 2)
+    assert.equal(sources[0].output, destination)
+    assert.equal(sources[1].time, sources[0].time + sources[0].buffer.duration)
+    await unmount()
+    assert.ok(sources.every(source => source.stop.mock.callCount() === 1))
+    assert.ok(peers.every(peer => peer.close.mock.callCount() === 1))
+    assert.equal(track.stop.mock.callCount(), 1)
+    assert.equal(audio.srcObject, null)
+    assert.equal(find("audio"), null)
+    assert.equal(contexts[0].close.mock.callCount(), 1)
+  })
+
+  await t.test("flush during WebRTC setup discards pending PCM and rejected playout falls back to direct audio", async t => {
+    const { sources, contexts } = await mount(t)
+    const { peers } = loopback(t)
+    const changes = []
+    const player = createAudioPlayer({ onPlaying: value => changes.push(value) })
+    player.enqueue(chunk.audio_pcm16_b64)
+    const oldReceiver = peers[1]
+    player.flush(1)
+    oldReceiver.ontrack({ streams: [{}] })
+    assert.equal(find("audio"), null)
+    assert.equal(sources.length, 0)
+    player.enqueue(chunk.audio_pcm16_b64, 24000, 1)
+    player.finish(1)
+    window.HTMLMediaElement.prototype.play.mock.mockImplementation(async () => { throw new Error("autoplay denied") })
+    await act(async () => peers[3].ontrack({ streams: [{}] }))
+    assert.ok(peers.every(peer => peer.close.mock.callCount() === 1))
+    assert.equal(find("audio"), null)
+    assert.equal(sources.length, 1)
+    assert.equal(sources[0].output, contexts[0].destination)
+    sources[0].onended()
+    assert.deepEqual(changes, [true, false, true, false])
+    player.stop()
+    player.stop()
+    player.enqueue(chunk.audio_pcm16_b64, 24000, 2)
+    assert.equal(sources.length, 1)
+    assert.equal(contexts[0].close.mock.callCount(), 1)
+  })
+
+  await t.test("Stop, Escape and typed barge-in flush native speech and legacy mode stays opt-in", async t => {
+    const { start, sources, spoken } = await mount(t)
+    const socket = await start(true, false)
+    await socket.receive(chunk)
+    assert.equal(sources.length, 0)
+    await socket.receive({ type: "state", realtime_active: true })
+    let generation = 4
+    for (const [reason, dispatch] of [
+      ["stop", () => press(byName("Stop action"))],
+      ["esc", escape],
+      ["barge_in", async () => {
+        const command = byName("Live command")
+        await input(command, "暂停")
+        await key(command, "Enter")
+      }],
+    ]) {
+      await socket.receive({ ...chunk, generation })
+      await dispatch()
+      assert.equal(socket.sent.findLast(e => e.type === "interrupt").reason, reason)
+      await socket.receive({ ...chunk, generation }) // in flight before the server sees the interrupt
+      assert.equal(sources.at(-1).stop.mock.callCount(), 1)
+      generation++
+    }
+    await socket.receive({ type: "state", realtime_active: false })
+    await socket.receive({ type: "say", text: "silent again" })
+    assert.deepEqual(spoken, [])
+    await press(byName("Enable voice output"))
+    await socket.receive({ type: "say", text: "Ready" })
+    assert.equal(spoken[0].text, "Ready")
   })
 
   await t.test("voice output gates speaker bleed, manual interrupts remain immediate", async t => {
