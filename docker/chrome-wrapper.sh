@@ -15,11 +15,13 @@ done
 if [ "$detach" = 1 ]; then
   exec setsid -f "$CHROME_BIN" \
     --no-sandbox --disable-dev-shm-usage --disable-gpu \
+    --test-type --disable-session-crashed-bubble --hide-crash-restore-bubble \
     --no-first-run --no-default-browser-check --password-store=basic \
     "$@" </dev/null >/dev/null 2>&1
 fi
 
 exec "$CHROME_BIN" \
   --no-sandbox --disable-dev-shm-usage --disable-gpu \
+  --test-type --disable-session-crashed-bubble --hide-crash-restore-bubble \
   --no-first-run --no-default-browser-check --password-store=basic \
   "$@"

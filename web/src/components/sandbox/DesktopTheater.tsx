@@ -51,7 +51,7 @@ export function DesktopTheater({ stage, setCopilotHost, chatPhase = "ready", sni
         }}
         className="block h-dvh w-screen max-w-none overflow-hidden rounded-none border-0 p-0 outline-none focus:outline-none sm:max-w-none data-[state=open]:animate-none">
         <DialogTitle className="sr-only">Cloud desktop</DialogTitle>
-        <VncCanvas {...stage} onHumanInput={() => live.interrupt("human_input")} />
+        <VncCanvas {...stage} snipping={snipping} onHumanInput={() => live.interrupt("human_input")} />
         {!snipping && connected && <>
           {live.hud && <DesktopHud hud={live.hud} canvas={canvas} />}
           {live.annotations.length > 0 && <DesktopAnnotations items={live.annotations} canvas={canvas}
@@ -64,7 +64,7 @@ export function DesktopTheater({ stage, setCopilotHost, chatPhase = "ready", sni
           <DesktopDock {...actions} reset={reset} vnc={vnc} busy={!!stage.busy} snip={() => setSnipping(true)} />
         </div>
         <div ref={capsule} hidden={snipping}
-          className="pointer-events-none absolute inset-x-3 bottom-[calc(env(safe-area-inset-bottom,0px)+clamp(3rem,6dvh,3.75rem))] z-10 mx-auto max-w-md">
+          className="pointer-events-none absolute inset-x-3 bottom-[calc(env(safe-area-inset-bottom,0px)+clamp(4.25rem,8dvh,5rem))] z-10 mx-auto max-w-md">
           {chat && <div data-slot="copilot-host" ref={setCopilotHost} className="mb-2 empty:hidden" />}
           <CommandCapsule {...visual} live={live} chat={chat} toggleChat={() => setChat(open => !open)} />
         </div>

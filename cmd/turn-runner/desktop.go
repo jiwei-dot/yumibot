@@ -9,6 +9,7 @@ import (
 	"errors"
 	"image/jpeg"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -58,6 +59,10 @@ type desktop struct {
 	controlMu     sync.Mutex
 	controlEpoch  int64
 	cancelAndWait func()
+
+	// Reset holds controlMu while waiting for the action to finish.
+	keysMu      sync.Mutex
+	pressedKeys map[string]struct{}
 }
 
 func (d *desktop) lock(ctx context.Context) error {
@@ -150,7 +155,7 @@ func (d *desktop) act(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(result)
 }
 
-func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (contract.DesktopActionResult, error) {
+func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (result contract.DesktopActionResult, err error) {
 	if err := d.lock(ctx); err != nil {
 		return contract.DesktopActionResult{}, err
 	}
@@ -180,6 +185,10 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (contra
 		cancel()
 		close(done)
 		d.controlMu.Lock()
+		// A concurrent reset owns cleanup if it already waited for us.
+		if d.cancelAndWait != nil && err != nil && err != errInvalidAction {
+			d.releaseInput()
+		}
 		d.cancelAndWait = nil
 		d.controlMu.Unlock()
 	}()
@@ -232,21 +241,73 @@ func (d *desktop) control(w http.ResponseWriter, r *http.Request) {
 		d.controlEpoch = *req.Epoch
 		if d.cancelAndWait != nil {
 			d.cancelAndWait()
+			d.cancelAndWait = nil
 		}
-		// Finish releasing input before another action can start, even
-		// when the caller disconnects during the reset.
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		_ = d.releaseAll(ctx)
-		cancel()
+		d.releaseInput()
 	}
 	d.controlMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// Finish cleanup before the next action starts, even after caller cancellation.
+func (d *desktop) releaseInput() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = d.releaseAll(ctx)
+}
+
 func (d *desktop) releaseAll(ctx context.Context) error {
+	d.keysMu.Lock()
+	defer d.keysMu.Unlock()
+	return d.releaseAllLocked(ctx)
+}
+
+func (d *desktop) releaseAllLocked(ctx context.Context) error {
 	// The default inter-key delay adds 84 ms to every control interrupt.
-	return d.ops.xdotool(ctx, "mouseup", "1", "mouseup", "2", "mouseup", "3",
-		"keyup", "--delay", "0", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L")
+	args := []string{"mouseup", "1", "mouseup", "2", "mouseup", "3",
+		"keyup", "--delay", "0", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L"}
+	if len(d.pressedKeys) > 0 {
+		// Keep the chord in one argument so tokens cannot become xdotool commands.
+		args = append(args, strings.Join(slices.Sorted(maps.Keys(d.pressedKeys)), "+"))
+	}
+	if err := d.ops.xdotool(ctx, args...); err != nil {
+		return err // A canceled release can still be retried during cleanup.
+	}
+	clear(d.pressedKeys)
+	return nil
+}
+
+const maxPressedKeys = 256
+
+func (d *desktop) pressKeys(ctx context.Context, chord string) error {
+	if err := d.trackKeys(ctx, strings.Split(chord, "+")); err != nil {
+		return err
+	}
+	return d.ops.xdotool(ctx, "key", "--clearmodifiers", chord)
+}
+
+func (d *desktop) trackKeys(ctx context.Context, keys []string) error {
+	for _, key := range keys {
+		if key == "" || strings.HasPrefix(key, "-") {
+			return errInvalidAction
+		}
+	}
+	d.keysMu.Lock()
+	defer d.keysMu.Unlock()
+	// A validated chord fits by itself (at most 8 strings of 40 bytes).
+	// Flush prior keys instead of evicting a key that may still be down.
+	if len(d.pressedKeys)+len(keys) > maxPressedKeys {
+		if err := d.releaseAllLocked(ctx); err != nil {
+			return err
+		}
+	}
+	if d.pressedKeys == nil {
+		d.pressedKeys = make(map[string]struct{})
+	}
+	for _, key := range keys {
+		d.pressedKeys[key] = struct{}{}
+	}
+	return nil
 }
 
 var keyToken = regexp.MustCompile(`^[A-Za-z0-9_+:-]{1,40}$`)
@@ -272,17 +333,17 @@ func (d *desktop) execute(ctx context.Context, a contract.DesktopAction) error {
 		if err := d.ops.clipboard(ctx, text); err != nil {
 			return err
 		}
-		return d.ops.xdotool(ctx, "key", "--clearmodifiers", "ctrl+v")
+		return d.pressKeys(ctx, "ctrl+v")
 	case contract.DesktopPressKey:
 		if len(a.Keys) == 0 || len(a.Keys) > 8 {
 			return errInvalidAction
 		}
 		for _, key := range a.Keys {
-			if !keyToken.MatchString(key) || strings.HasPrefix(key, "-") {
+			if !keyToken.MatchString(key) {
 				return errInvalidAction
 			}
 		}
-		return d.ops.xdotool(ctx, "key", "--clearmodifiers", strings.Join(a.Keys, "+"))
+		return d.pressKeys(ctx, strings.Join(a.Keys, "+"))
 	case contract.DesktopReleaseAll:
 		return d.releaseAll(ctx)
 	}
@@ -510,8 +571,6 @@ func (w *captureWorker) stop() {
 }
 
 func (w *captureWorker) capture(ctx context.Context, maxWidth int) (capturedFrame, error) {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
 	if w.cmd == nil {
 		if err := w.start(); err != nil {
 			return capturedFrame{}, err
@@ -535,10 +594,28 @@ func (w *captureWorker) capture(ctx context.Context, maxWidth int) (capturedFram
 	return frame, err
 }
 
+func primaryCaptureTimeout(ctx context.Context) time.Duration {
+	const workerLimit = 1200 * time.Millisecond
+	// Allow time to kill and reap the worker before scrot's 1.2s reserve.
+	const fallbackReserve = 1200*time.Millisecond + 50*time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		// Waiting for the desktop gate already spent part of the snapshot budget.
+		return min(workerLimit, time.Until(deadline)-fallbackReserve)
+	}
+	return workerLimit
+}
+
 func (x11Ops) capture(ctx context.Context, worker *captureWorker, maxWidth int) (capturedFrame, error) {
-	frame, err := worker.capture(ctx, maxWidth)
-	if err == nil || ctx.Err() != nil {
-		return frame, err
+	if timeout := primaryCaptureTimeout(ctx); timeout > 0 {
+		primary, cancel := context.WithTimeout(ctx, timeout)
+		frame, err := worker.capture(primary, maxWidth)
+		cancel()
+		if err == nil {
+			return frame, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return capturedFrame{}, err
 	}
 	// XCB unavailable, worker crashed or timed out. Retry the worker on
 	// the next snapshot, using the remaining deadline for scrot this time.

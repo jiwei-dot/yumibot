@@ -14,6 +14,7 @@ test("mounted cloud computer", async t => {
   const { DesktopWorkspace } = await server.ssrLoadModule("/src/components/sandbox/DesktopWorkspace.tsx")
   const { FilesDrawer } = await server.ssrLoadModule("/src/components/sandbox/FilesDrawer.tsx")
   const { useWorkspace } = await server.ssrLoadModule("/src/components/sandbox/useWorkspace.ts")
+  const { WorkspaceBridgeContext } = await server.ssrLoadModule("/src/components/layout/WorkspaceBridge.tsx")
   const stage = () => find('[data-slot="desktop-stage"]')
   const dialog = () => find('[data-slot="dialog-content"]')
   const item = text => [...document.querySelectorAll('[role="menuitem"]')].find(el => el.textContent.trim() === text)
@@ -45,6 +46,26 @@ test("mounted cloud computer", async t => {
     assert.equal(onHumanInput.mock.callCount(), 1)
   })
 
+  await t.test("a connected read-only desktop offers an unlock button outside the inert canvas", async t => {
+    const { VncCanvas } = await server.ssrLoadModule("/src/components/sandbox/VncCanvas.tsx")
+    const app = createRoot(find("#root"))
+    t.after(() => act(async () => app.unmount()))
+    const control = t.mock.fn()
+    const render = (interactive, busy) => act(async () => app.render(
+      createElement(VncCanvas, { running: true, busy, vnc: { connection: "connected", interactive, control } })))
+    await render(false)
+    assert.match(stage().textContent, /只读模式/)
+    const unlock = action("解锁操作")
+    assert.ok(unlock)
+    assert.equal(unlock.closest("[inert]"), null)
+    await press(unlock)
+    assert.deepEqual(control.mock.calls.map(call => call.arguments), [[true]])
+    await render(true)
+    assert.equal(action("解锁操作"), undefined)
+    await render(false, "reset")
+    assert.equal(action("解锁操作"), undefined)
+  })
+
   async function mount(t, state = "running", surface = "desktop") {
     RFB.clients.length = 0
     const sandbox = { id: "test", state }
@@ -57,10 +78,9 @@ test("mounted cloud computer", async t => {
     function Harness() {
       const { workspace, bridge, drawer } = useWorkspace()
       control = bridge
-      return [
-        createElement(DesktopWorkspace, { key: "desktop", ...workspace, initial: sandbox, onRunningChange() {} }),
-        createElement(FilesDrawer, { key: "files", ...drawer }),
-      ]
+      return createElement(WorkspaceBridgeContext.Provider, { value: bridge },
+        createElement(DesktopWorkspace, { ...workspace, initial: sandbox, onRunningChange() {} }),
+        createElement(FilesDrawer, drawer))
     }
     const app = createRoot(find("#root"))
     t.after(async () => { await act(async () => app.unmount()); await settleFocus() })
@@ -114,6 +134,26 @@ test("mounted cloud computer", async t => {
     assert.equal(bridge().desktopMode, "closed")
     assert.equal(client.disconnects, 1)
     assert.equal(client.canvas.parentElement, null)
+  })
+
+  await t.test("unlock restores desktop input after release or PiP and stays out of region selection", async t => {
+    const { client, bridge } = await mount(t)
+    await connect(client)
+    await press(byName("Snip"))
+    assert.equal(action("解锁操作"), undefined)
+    await press(action("Cancel"))
+    await act(async () => bridge().releaseControl())
+    assert.equal(client.viewOnly, true)
+    await press(action("解锁操作"))
+    assert.equal(client.viewOnly, false)
+    assert.equal(action("解锁操作"), undefined)
+    await press(byName("PiP"))
+    await settleFocus()
+    assert.equal(client.viewOnly, true)
+    await press(action("解锁操作"))
+    assert.equal(bridge().desktopMode, "theater")
+    assert.equal(client.viewOnly, false)
+    assert.equal(RFB.clients.length, 1)
   })
 
   await t.test("reset confirms, restores menu focus, and drops VNC before resetting", async t => {

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -279,16 +280,20 @@ func TestDesktopRejectInvalidInput(t *testing.T) {
 		{Kind: contract.DesktopPressKey, Keys: []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}},
 		{Kind: contract.DesktopPressKey, Keys: []string{"ctrl", "a;ls"}},
 		{Kind: contract.DesktopPressKey, Keys: []string{"--repeat"}},
+		{Kind: contract.DesktopPressKey, Keys: []string{"ctrl+--repeat"}},
 		{Kind: contract.DesktopPressKey, Keys: []string{strings.Repeat("a", 41)}},
 	} {
 		desktopRequest(t, h, "/desktop/act", a, 400, nil)
 	}
 	desktopRequest(t, h, "/desktop/control", map[string]any{}, 400, nil)
+	if len(f.commands) != 0 {
+		t.Fatal("invalid actions reached X11", f.commands)
+	}
 	f.failClipboard = true
 	desktopRequest(t, h, "/desktop/act", contract.DesktopAction{Kind: contract.DesktopTypeText, Text: "中文"}, 500, nil)
 	var frame contract.DesktopFrame
 	desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
-	if frame.ScreenEpoch != 1 || len(f.commands) != 0 || len(f.launches) != 0 || f.text != "" {
+	if frame.ScreenEpoch != 1 || len(f.commands) != 1 || !slices.Equal(f.commands[0], strings.Fields(releaseCommand)) || len(f.launches) != 0 || f.text != "" {
 		t.Fatal(frame, f)
 	}
 }
@@ -567,6 +572,98 @@ func TestDesktopInterruptWaitAndOpenApp(t *testing.T) {
 	}
 }
 
+func TestDesktopResetReleasesInterruptedShortcut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeDesktop{width: 1600, height: 900}
+		d := &desktop{ops: f}
+		for _, a := range []contract.DesktopAction{
+			{Kind: contract.DesktopTypeText, Text: "example"},
+			{Kind: contract.DesktopPressKey, Keys: []string{"Return"}},
+		} {
+			if _, err := d.perform(t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.onCommand = func(ctx context.Context, args []string) error {
+			if args[0] == "key" {
+				<-ctx.Done()
+			}
+			return ctx.Err()
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := d.perform(t.Context(), contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{"ctrl+l"}})
+			done <- err
+		}()
+		synctest.Wait()
+		reset := func() {
+			desktopRequest(t, http.HandlerFunc(d.control), "/desktop/control", map[string]int{"control_epoch": 1}, 204, nil)
+		}
+		reset()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if len(f.commands) != 4 || !slices.Equal(f.commands[3], strings.Fields(releaseCommand+" Return+ctrl+l+v")) {
+			t.Fatal("missing interrupted or previously pressed keys", f.commands)
+		}
+		reset()
+		if len(f.commands) != 5 || !slices.Equal(f.commands[4], strings.Fields(releaseCommand)) {
+			t.Fatal("reset retained previously released keys", f.commands)
+		}
+	})
+}
+
+func TestDesktopPressedKeysBound(t *testing.T) {
+	f := &fakeDesktop{}
+	d := &desktop{ops: f}
+	for i := range maxPressedKeys {
+		if err := d.pressKeys(t.Context(), "U"+strconv.Itoa(1000+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.pressKeys(t.Context(), "ctrl+l"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.commands) != maxPressedKeys+2 || len(d.pressedKeys) != 2 {
+		t.Fatal("expected to release old keys before tracking the next chord")
+	}
+	release := f.commands[maxPressedKeys]
+	if release[0] != "mouseup" || len(strings.Split(release[len(release)-1], "+")) != maxPressedKeys {
+		t.Fatal("lost keys at the tracking limit", release)
+	}
+}
+
+func TestDesktopKeyFailureReleasesWithoutReset(t *testing.T) {
+	for _, reason := range []string{"error", "timeout", "cancel"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				f := &fakeDesktop{width: 1600, height: 900}
+				f.onCommand = func(cmdCtx context.Context, args []string) error {
+					if args[0] == "key" {
+						switch reason {
+						case "error":
+							return errors.New("xdotool failed")
+						case "cancel":
+							cancel()
+						}
+						<-cmdCtx.Done()
+					} else if cmdCtx.Err() != nil {
+						t.Fatal("cleanup reused canceled context")
+					}
+					return cmdCtx.Err()
+				}
+				d := &desktop{ops: f}
+				_, err := d.perform(ctx, contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{"ctrl", "l"}})
+				if err == nil || len(f.commands) != 2 || !slices.Equal(f.commands[1], strings.Fields(releaseCommand+" ctrl+l")) {
+					t.Fatal(err, f.commands)
+				}
+			})
+		})
+	}
+}
+
 func TestDesktopResetInterruptsAction(t *testing.T) {
 	started := make(chan struct{})
 	stopped := make(chan struct{})
@@ -693,6 +790,24 @@ func TestDesktopExternalChange(t *testing.T) {
 	}
 }
 
+func TestPrimaryCaptureBudgetAfterGateWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if got := primaryCaptureTimeout(ctx); got != 1200*time.Millisecond {
+			t.Fatal(got)
+		}
+		time.Sleep(time.Second)
+		if got := primaryCaptureTimeout(ctx); got <= 0 || got > 800*time.Millisecond {
+			t.Fatal(got)
+		}
+		time.Sleep(800 * time.Millisecond)
+		if got := primaryCaptureTimeout(ctx); got > 0 {
+			t.Fatal("worker would consume fallback reserve", got)
+		}
+	})
+}
+
 func TestDesktopWorkerRecovery(t *testing.T) {
 	// Simulate the pipe protocol and scrot without requiring X11 or Pillow.
 	dir := t.TempDir()
@@ -719,13 +834,14 @@ func TestDesktopWorkerRecovery(t *testing.T) {
 `))
 	write("python3", []byte(`#!/bin/sh
 if [ "$#" = 5 ]; then
-    [ "$5" = 320 ] && cat "$4"
+    case "$5" in 320|322) cat "$4";; *) exit 1;; esac
     exit
 fi
 while read width; do
     case "$width" in
         320) cat "$HOME/reply";;
         321) exec sleep 30;;
+        322) touch "$HOME/stalled"; exec sleep 30;;
         *) exit 1;;
     esac
 done
@@ -758,10 +874,20 @@ done
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := d.snapshot(ctx, 321); !errors.Is(err, context.DeadlineExceeded) || d.worker.cmd != nil {
+	if _, err := d.worker.capture(ctx, 321); !errors.Is(err, context.DeadlineExceeded) || d.worker.cmd != nil {
 		t.Fatal("hung worker not canceled", err)
 	}
 	capture()
+	t.Run("worker timeout leaves time for scrot", func(t *testing.T) {
+		hung := d.worker.cmd
+		frame, err := d.snapshot(t.Context(), 322)
+		if err != nil || frame.FrameHash != "3132333435363738" || d.worker.cmd != nil || hung.ProcessState == nil {
+			t.Fatalf("expected scrot frame after worker timeout, got hash %q, err %v", frame.FrameHash, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "stalled")); err != nil {
+			t.Fatal("primary worker did not attempt capture", err)
+		}
+	})
 }
 
 func TestDesktopPerceptualHash(t *testing.T) {
