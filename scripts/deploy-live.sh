@@ -10,7 +10,7 @@ fail() {
     exit 1
 }
 
-CASES=B01,B02,B03,B11,B12,B14,B15,B16,B17
+CASES=B01,B02,B03,B11,B12,B14,B15,B16,B17,B18
 with_image=false
 while (($#)); do
     case "$1" in
@@ -29,7 +29,7 @@ while (($#)); do
     esac
     shift
 done
-[[ $CASES =~ ^B(0[1-9]|1[0-7])(,B(0[1-9]|1[0-7]))*$ ]] || fail "expected comma-separated case IDs B01 through B17"
+[[ $CASES =~ ^B(0[1-9]|1[0-8])(,B(0[1-9]|1[0-8]))*$ ]] || fail "expected comma-separated case IDs B01 through B18"
 
 # Refuse to restart units pointed at another checkout.
 units=(yumibot-asr yumibot-gatewayd yumibot-sandboxd)
