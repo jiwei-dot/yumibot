@@ -28,6 +28,7 @@ import (
 
 type desktopStub struct {
 	captures  atomic.Int64
+	width     atomic.Int64
 	resets    chan int64
 	actions   chan contract.DesktopAction
 	stale     string
@@ -38,9 +39,7 @@ type desktopStub struct {
 }
 
 func (d *desktopStub) CaptureDesktop(_ context.Context, width int) (contract.DesktopFrame, error) {
-	if width != 1280 {
-		return contract.DesktopFrame{}, fmt.Errorf("width %d", width)
-	}
+	d.width.Store(int64(width))
 	n := d.captures.Add(1)
 	if d.frame != nil {
 		return d.frame(n), nil
@@ -723,11 +722,11 @@ func TestAutonomousPagesAndRollingMemory(t *testing.T) {
 		}
 		data, _, _ := strings.Cut(strings.TrimPrefix(prompt, "Session context: "), "\n")
 		var m workingMemory
-		if err := json.Unmarshal([]byte(data), &m); err != nil || len(m.Steps) != 16 || m.ActiveGoal != "跨页查询上海天气" {
+		if err := json.Unmarshal([]byte(data), &m); err != nil || len(m.Steps) != 10 || m.ActiveGoal != "跨页查询上海天气" {
 			t.Errorf("bad context %v %s", err, prompt)
 		}
 		for i, step := range m.Steps {
-			if step.Step != i+3 || step.Action == "" || step.Target == "" || step.Outcome != "applied" || step.Label == "" || step.ScreenChanged == nil || !*step.ScreenChanged {
+			if step.Step != i+9 || step.Action == "" || step.Target == "" || step.Outcome != "applied" || step.Label == "" || step.ScreenChanged == nil || !*step.ScreenChanged {
 				t.Errorf("bad step %+v", step)
 			}
 		}

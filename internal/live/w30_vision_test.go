@@ -78,7 +78,7 @@ func runVisionDecision(t *testing.T, text, plan string) (*session, *desktopStub,
 	s.epoch.Store(42)
 	s.memory.steer(text)
 	m := newTurnRecorder(time.Now(), false)
-	err := s.vision(t.Context(), s.epoch.Load(), text, m)
+	err := s.newVisionTurn(s.epoch.Load(), m).run(t.Context(), text, contract.DesktopFrame{}, step{})
 	close(s.out)
 	if m.VisionCalls != 1 {
 		t.Fatalf("expected a single decision, got %+v, err=%v", m.TurnMetrics, err)
@@ -129,10 +129,12 @@ func TestVisionBlockedReply(t *testing.T) {
 		blocked,
 		`{"action":"annotate","items":[{"kind":"box","box":[10,10,90,90]}]},` + blocked,
 		blocked + `,{"action":"click","x":10,"y":10}`,
+		`{"action":"click","x":10,"y":10},{"action":"type_text","text":"unsafe"},` + blocked,
+		`{"action":"press_key","keys":["Return"]},` + blocked + `,{"action":"click","x":1,"y":2}`,
 	} {
 		plan := `{"actions":[` + actions + `],"done":true}`
 		s, desktop, m, err := runVisionDecision(t, "查看订单", plan)
-		if err != nil || m.DoneReason != "blocked" || s.memory.completed || len(desktop.actions) != 0 {
+		if err != nil || m.DoneReason != "blocked" || m.AppliedActions != 0 || m.AnnotationCount != 0 || s.memory.completed || len(desktop.actions) != 0 {
 			t.Fatalf("unexpected blocked result: %+v, err=%v", m, err)
 		}
 		replies := 0
@@ -201,5 +203,40 @@ func TestVisionFinalLaunchUsesVerifiedFocus(t *testing.T) {
 	}
 	if done != 1 {
 		t.Fatalf("got %d completion notices", done)
+	}
+}
+
+func TestVisionCaptureWidth(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  int64
+	}{
+		{"", 960}, {"invalid", 960}, {"320", 640}, {" 1088 ", 1088}, {"1920", 1600},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv("LIVE_CAPTURE_WIDTH", tc.value)
+			_, desktop, _, err := runVisionDecision(t, "查看桌面", `{"action":"done"}`)
+			if err != nil || desktop.width.Load() != tc.want {
+				t.Fatalf("capture width=%d, want %d, err=%v", desktop.width.Load(), tc.want, err)
+			}
+		})
+	}
+}
+
+func TestVisionPreflightRequiresStableObservation(t *testing.T) {
+	before := contract.DesktopFrame{ScreenEpoch: 9, FrameHash: "same", Width: 960, Height: 540}
+	for _, tc := range []struct {
+		name   string
+		change func(*contract.DesktopFrame)
+	}{
+		{"intervening input", func(f *contract.DesktopFrame) { f.ScreenEpoch++ }},
+		{"new pixels", func(f *contract.DesktopFrame) { f.FrameHash = "changed" }},
+		{"resized", func(f *contract.DesktopFrame) { f.Height++ }},
+	} {
+		after := before
+		tc.change(&after)
+		if sameObservation(before, after) {
+			t.Errorf("accepted stale plan after %s", tc.name)
+		}
 	}
 }

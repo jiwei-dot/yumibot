@@ -16,28 +16,31 @@ import (
 // TurnMetrics is the turn log allowlist. Only generated IDs, fixed
 // categories, configured provider names, counts and timings belong here.
 type TurnMetrics struct {
-	TraceID          string              `json:"trace_id"`
-	Kind             string              `json:"kind"`
-	Engine           contract.EngineKind `json:"engine"`
-	Model            string              `json:"model"`
-	FallbackCount    int                 `json:"fallback_count"`
-	VisionCalls      int                 `json:"vision_calls"`
-	AppliedActions   int                 `json:"applied_actions"`
-	UnchangedBatches int                 `json:"unchanged_batches"`
-	RoutineSayCount  int                 `json:"routine_say_count"` // emitted speech outside questions
-	ReplyCount       int                 `json:"reply_count"`
-	AnnotationCount  int                 `json:"annotation_count"` // individual items
-	AskCount         int                 `json:"ask_count"`
-	DoneReason       string              `json:"done_reason"`
-	CaptureMS        int64               `json:"capture_ms"`
-	ModelTTFBMS      int64               `json:"model_ttfb_ms"`
-	DecisionReadyMS  int64               `json:"decision_ready_ms"`
-	ModelTotalMS     int64               `json:"model_total_ms"`
-	ActMS            int64               `json:"act_ms"`
-	SettleMS         int64               `json:"settle_ms"` // wall time including settle captures
-	TTFA_MS          int64               `json:"ttfa_ms"`
-	GoalMS           int64               `json:"goal_ms"`
-	FinishedMS       int64               `json:"finished_ms"`
+	TraceID              string              `json:"trace_id"`
+	Kind                 string              `json:"kind"`
+	Engine               contract.EngineKind `json:"engine"`
+	Model                string              `json:"model"`
+	FallbackCount        int                 `json:"fallback_count"`
+	VisionCalls          int                 `json:"vision_calls"`
+	AppliedActions       int                 `json:"applied_actions"`
+	UnchangedBatches     int                 `json:"unchanged_batches"`
+	RoutineSayCount      int                 `json:"routine_say_count"` // emitted speech outside questions
+	ReplyCount           int                 `json:"reply_count"`
+	AnnotationCount      int                 `json:"annotation_count"` // individual items
+	AskCount             int                 `json:"ask_count"`
+	DoneReason           string              `json:"done_reason"`
+	CaptureMS            int64               `json:"capture_ms"`
+	ModelTTFBMS          int64               `json:"model_ttfb_ms"`
+	DecisionReadyMS      int64               `json:"decision_ready_ms"`
+	ModelTotalMS         int64               `json:"model_total_ms"`
+	ActMS                int64               `json:"act_ms"`
+	SettleMS             int64               `json:"settle_ms"` // wall time including settle captures
+	TTFA_MS              int64               `json:"ttfa_ms"`
+	GoalMS               int64               `json:"goal_ms"`
+	FinishedMS           int64               `json:"finished_ms"`
+	FinalToFirstActionMS int64               `json:"final_to_first_action_ms"`
+	FinalToFinishMS      int64               `json:"final_to_finish_ms"`
+	ReusedPreflight      bool                `json:"reused_preflight"`
 }
 
 // Each worker owns its recorder, even while a new utterance interrupts it.
@@ -74,11 +77,17 @@ func (m *turnRecorder) modelCall(p provider, timing modelTiming) {
 	m.ModelTotalMS += time.Since(timing.start).Milliseconds()
 }
 
+// Count a delivered reply or annotation as a first result, without
+// inflating desktop action counts. A sub-millisecond result is valid.
+func (m *turnRecorder) firstResult(elapsed int64) {
+	if m.AppliedActions == 0 && m.ReplyCount == 0 && m.AnnotationCount == 0 {
+		m.TTFA_MS, m.FinalToFirstActionMS = elapsed, elapsed
+	}
+}
+
 func (m *turnRecorder) applied() {
 	m.GoalMS = time.Since(m.start).Milliseconds()
-	if m.AppliedActions == 0 {
-		m.TTFA_MS = m.GoalMS
-	}
+	m.firstResult(m.GoalMS)
 	m.AppliedActions++
 }
 
@@ -96,6 +105,7 @@ func (m *turnRecorder) finish(ctx context.Context, err error) {
 		m.DoneReason = "done"
 	}
 	m.FinishedMS = time.Since(m.start).Milliseconds()
+	m.FinalToFinishMS = m.FinishedMS
 	recentTurns.add(m.TurnMetrics)
 	queueMetrics(m.TurnMetrics)
 }
@@ -103,14 +113,17 @@ func (m *turnRecorder) finish(ctx context.Context, err error) {
 // UtteranceMetrics never carries a client ID, text, action, or error string.
 // A turn and its initiating utterance share a server-generated trace ID.
 type UtteranceMetrics struct {
-	TraceID       string `json:"trace_id"`
-	Source        string `json:"source"`
-	Outcome       string `json:"outcome"`
-	AudioFrames   int    `json:"audio_frames"`
-	Chars         int    `json:"chars"`
-	SwitchedEpoch bool   `json:"switched_epoch"`
-	CancelSource  string `json:"cancel_source"`
-	DurationMS    int64  `json:"duration_ms"`
+	TraceID              string `json:"trace_id"`
+	Source               string `json:"source"`
+	Outcome              string `json:"outcome"`
+	AudioFrames          int    `json:"audio_frames"`
+	Chars                int    `json:"chars"`
+	SwitchedEpoch        bool   `json:"switched_epoch"`
+	CancelSource         string `json:"cancel_source"`
+	DurationMS           int64  `json:"duration_ms"`
+	FinalToFirstActionMS int64  `json:"final_to_first_action_ms"`
+	FinalToFinishMS      int64  `json:"final_to_finish_ms"`
+	ReusedPreflight      bool   `json:"reused_preflight"`
 }
 
 func (m UtteranceMetrics) record(start time.Time, outcome string) {
@@ -121,8 +134,9 @@ func (m UtteranceMetrics) record(start time.Time, outcome string) {
 	m.DurationMS = time.Since(start).Milliseconds()
 	recentUtterances.add(m)
 	queueMetrics(m)
-	log.Printf("live trace_id=%s source=%s outcome=%s audio_frames=%d chars=%d switched_epoch=%t cancel_source=%s duration_ms=%d",
-		m.TraceID, m.Source, m.Outcome, m.AudioFrames, m.Chars, m.SwitchedEpoch, m.CancelSource, m.DurationMS)
+	log.Printf("live trace_id=%s source=%s outcome=%s audio_frames=%d chars=%d switched_epoch=%t cancel_source=%s duration_ms=%d f2fa_ms=%d f2fin_ms=%d reused_preflight=%t",
+		m.TraceID, m.Source, m.Outcome, m.AudioFrames, m.Chars, m.SwitchedEpoch, m.CancelSource, m.DurationMS,
+		m.FinalToFirstActionMS, m.FinalToFinishMS, m.ReusedPreflight)
 }
 
 type metric interface{ TurnMetrics | UtteranceMetrics }
@@ -217,5 +231,8 @@ func (m UtteranceMetrics) finish(turn *turnRecorder, result *execution, parentEr
 			outcome = "local"
 		}
 	}
+	m.FinalToFirstActionMS = turn.FinalToFirstActionMS
+	m.FinalToFinishMS = turn.FinalToFinishMS
+	m.ReusedPreflight = turn.ReusedPreflight
 	m.record(turn.start, outcome)
 }

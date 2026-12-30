@@ -49,12 +49,16 @@ type session struct {
 	out      chan contract.LiveServerEvent
 	cancel   context.CancelFunc
 
-	audioStart  time.Time // input loop only, carried through the final transcript
+	audioStart  time.Time // input loop only, for empty recording diagnostics
 	audioFrames int
 	checked     <-chan speechDecision
+	cancelCheck context.CancelFunc
+	warm        <-chan contract.DesktopFrame
+	warmExpiry  <-chan time.Time
+	warmStart   time.Time
+	warmEpoch   int64
 
 	mu             sync.Mutex
-	cancelCheck    context.CancelFunc
 	memory         workingMemory
 	pending        question
 	calls          []time.Time
@@ -122,23 +126,25 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 			return
 		case <-mic.retry:
 			mic.connect(ctx)
+		case <-s.warmExpiry:
+			s.warm, s.warmExpiry = nil, nil
 		case decision := <-s.checked:
-			s.mu.Lock()
 			s.cancelSpeechCheck()
-			s.mu.Unlock()
-			if decision.accepted {
+			if decision.turn != nil {
 				stop = s.beginTurn(ctx, stop, decision.event, &decision)
 			} else {
 				// End the partial transcript without changing the current goal.
 				s.emit(s.epoch.Load(), contract.LiveServerEvent{Type: "transcript", UtteranceID: decision.event.UtteranceID, Final: true, Empty: true})
 			}
 		case <-mic.finalWait:
+			s.warm = nil
 			log.Print("live asr reset reason=final_timeout")
 			mic.empty()
 			mic.reset()
 			mic.state("off", nil)
 		case ev, ok := <-mic.results:
 			if !ok {
+				s.warm = nil
 				mic.disconnected()
 				continue
 			}
@@ -158,6 +164,9 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 				continue
 			}
 			if !ev.Final && !ev.Empty {
+				if strings.TrimSpace(ev.Text) != "" {
+					s.preCapture(ctx)
+				}
 				if mic.finalWait == nil {
 					mic.state("speech", nil)
 				}
@@ -167,6 +176,7 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 			mic.finalWait = nil
 			ev.Text = strings.TrimSpace(ev.Text)
 			if ev.Empty || ev.Text == "" {
+				s.warm = nil
 				mic.empty()
 			} else {
 				stop = s.begin(ctx, stop, contract.LiveClientEvent{Type: "transcript", Text: ev.Text, UtteranceID: ev.UtteranceID})
@@ -197,6 +207,7 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 					mic.connect(ctx)
 				}
 			case ev.Type == "audio_start":
+				s.warm = nil
 				mic.start(ctx, ev)
 			case ev.Type == "audio_commit" || ev.Type == "audio_stop":
 				if ev.UtteranceID != "" && ev.UtteranceID != mic.stream.UtteranceID {
@@ -205,6 +216,7 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 				if ev.Type == "audio_commit" {
 					mic.commit()
 				} else {
+					s.warm = nil
 					mic.reset()
 					mic.state("off", nil)
 				}
@@ -278,16 +290,6 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 }
 
 func (s *session) emit(epoch int64, ev contract.LiveServerEvent) {
-	if ev.VisionEngine != "" {
-		// A concurrent speech check also calls visionTurn.next. Its provider
-		// announcements must not overwrite the foreground action or question.
-		s.mu.Lock()
-		checking := s.cancelCheck != nil
-		s.mu.Unlock()
-		if checking {
-			return
-		}
-	}
 	// vision emits questions and replies while holding mu. Keep the
 	// legacy untyped question compatible with explicit confirmations.
 	if ev.Type == "ask" {
@@ -357,15 +359,41 @@ type execution struct {
 	askKind, cancelSource string
 }
 
-type speechDecision struct {
-	event    contract.LiveClientEvent
-	metrics  *turnRecorder
-	frames   int
-	accepted bool
+const warmTTL = 750 * time.Millisecond
+
+// Only the input loop owns the cache. Dropping its channel also invalidates
+// a capture still in flight. Never wait for a speculative RPC on final.
+func (s *session) preCapture(parent context.Context) {
+	if time.Since(s.warmStart) < 500*time.Millisecond || s.checked != nil {
+		return
+	}
+	s.mu.Lock()
+	idle := s.active == nil && !s.pending.valid()
+	s.mu.Unlock()
+	if !idle {
+		return
+	}
+	result := make(chan contract.DesktopFrame, 1)
+	s.warm, s.warmEpoch, s.warmStart = result, s.epoch.Load(), time.Now()
+	s.warmExpiry = time.After(warmTTL)
+	ctx, cancel := context.WithTimeout(parent, warmTTL)
+	s.workers.Go(func() {
+		defer cancel()
+		if frame, err := s.desktop.CaptureDesktop(ctx, captureWidth()); err == nil && len(frame.ImageJPEG) != 0 {
+			result <- frame
+		}
+	})
 }
 
-// The input loop holds mu. Dropping the result channel also invalidates a
-// decision that was already queued when a newer command arrived.
+type speechDecision struct {
+	event  contract.LiveClientEvent
+	frames int
+	turn   *visionTurn // nil for ignored or failed checks
+	frame  contract.DesktopFrame
+	plan   step
+}
+
+// Only the input loop can accept or supersede a speech check.
 func (s *session) cancelSpeechCheck() {
 	if s.cancelCheck != nil {
 		s.cancelCheck()
@@ -373,48 +401,47 @@ func (s *session) cancelSpeechCheck() {
 	}
 }
 
-// Only ambiguous speech overlapping an execution needs a read-only decision.
-// Never apply a plan from this capture: the desktop can move during the check.
+// The old turn retains control until the model accepts the utterance.
+// An unbuffered handoff transfers lease ownership only to a live consumer.
 func (s *session) checkSpeech(parent context.Context, ev contract.LiveClientEvent, start time.Time, u UtteranceMetrics) {
-	ctx, cancel := context.WithTimeout(parent, turnTimeout)
-	result := make(chan speechDecision, 1)
+	handoff, cancel := context.WithCancel(parent)
+	result := make(chan speechDecision)
 	s.cancelCheck, s.checked = cancel, result
-	epoch := s.epoch.Load()
+	metrics := newTurnRecorder(start, false)
+	turn := s.newVisionTurn(s.epoch.Load(), metrics)
+	turn.checking = true
 	s.workers.Go(func() {
 		defer cancel()
-		metrics := newTurnRecorder(start, false)
-		err := s.speechIntent(ctx, epoch, ev.Text, metrics)
-		if err != nil {
-			metrics.finish(ctx, err)
-			u.TraceID = metrics.TraceID
-			u.finish(metrics, &execution{}, parent.Err(), ctx.Err())
+		ctx, stop := context.WithDeadline(handoff, start.Add(turnTimeout))
+		defer stop()
+		d := speechDecision{event: ev, frames: u.AudioFrames, turn: turn}
+		err := turn.prepare(ctx, ev.Text)
+		if err == nil {
+			d.frame, err = turn.capture(ctx)
 		}
-		result <- speechDecision{event: ev, metrics: metrics, frames: u.AudioFrames, accepted: err == nil}
+		if err == nil {
+			d.plan, err = turn.next(ctx, turn.prompt(ev.Text), d.frame.ImageJPEG, frameSize(d.frame))
+			if err == nil && d.plan.Actions[0].Action == "ignore" {
+				err = errIgnored
+			}
+		}
+		if err == nil {
+			select {
+			case result <- d:
+				return
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		turn.revoke()
+		metrics.finish(ctx, err)
+		u.TraceID = metrics.TraceID
+		u.finish(metrics, &execution{}, parent.Err(), ctx.Err())
+		select {
+		case result <- speechDecision{event: ev}:
+		case <-handoff.Done():
+		}
 	})
-}
-
-func (s *session) speechIntent(ctx context.Context, epoch int64, text string, metrics *turnRecorder) error {
-	if s.user.Gateway == nil || s.cfg.ProxyURL == "" || utf8.RuneCountInString(text) > 2048 {
-		return errVision
-	}
-	turn := visionTurn{session: s, controlEpoch: epoch, tokens: make(map[provider]string), metrics: metrics}
-	if s.user.PrepareLease != nil {
-		q, err := s.user.PrepareLease(ctx, s.user.ID)
-		if err != nil {
-			return err
-		}
-		turn.revision = q.Revision
-	}
-	defer turn.revoke()
-	frame, err := turn.capture(ctx)
-	if err != nil {
-		return err
-	}
-	v, err := turn.next(ctx, s.prompt(text), frame.ImageJPEG, frameSize(frame))
-	if err == nil && v.Actions[0].Action == "ignore" {
-		return errIgnored
-	}
-	return err
 }
 
 // Only the input loop advances the epoch. No model request, desktop RPC or
@@ -432,9 +459,7 @@ func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev 
 	case "transcript":
 		u.Source, u.AudioFrames = "asr", s.audioFrames
 		if checked != nil {
-			start, u.AudioFrames = checked.metrics.start, checked.frames
-		} else if !s.audioStart.IsZero() {
-			start = s.audioStart
+			start, u.AudioFrames = checked.turn.metrics.start, checked.frames
 		}
 	case "confirm":
 		u.Source, text = "confirm", ""
@@ -488,11 +513,13 @@ func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev 
 	var action contract.DesktopAction
 	var label, hud string
 	var local bool
-	if ev.Type != "confirm" && !(valid && q.kind == "clarify") {
+	if checked == nil && ev.Type != "confirm" && !(valid && q.kind == "clarify") {
 		action, label, hud, local = ParseCommand(text)
 	}
 	paused := text == "" || local && action.Kind == ""
-	if ev.Type == "transcript" && !local && checked == nil && s.active != nil && !valid {
+	// Explicit confirmations were consumed above. An unrelated utterance
+	// must not dismiss an ask that the active worker has just delivered.
+	if ev.Type == "transcript" && !local && checked == nil && s.active != nil {
 		s.checkSpeech(parent, ev, start, u)
 		s.mu.Unlock()
 		return stop
@@ -503,9 +530,17 @@ func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev 
 			s.active.cancelSource = ev.Type
 		}
 	}
+	var frame contract.DesktopFrame
+	if ev.Type == "transcript" && checked == nil && !local && s.warmEpoch == s.epoch.Load() && time.Since(s.warmStart) < warmTTL {
+		select {
+		case frame = <-s.warm:
+		default:
+		}
+	}
+	s.warm, s.warmExpiry = nil, nil
 	epoch := s.epoch.Add(1)
 	stop()
-	ctx, cancel := context.WithTimeout(parent, turnTimeout)
+	ctx, cancel := context.WithDeadline(parent, start.Add(turnTimeout))
 	s.pending = question{}
 	turn := &execution{epoch: epoch, replace: !paused && ev.Type != "confirm"}
 	s.active = turn
@@ -551,21 +586,26 @@ func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev 
 			return
 		}
 		var metrics *turnRecorder
+		var vision *visionTurn
+		var plan step
 		if checked != nil {
-			metrics = checked.metrics
+			vision, frame, plan = checked.turn, checked.frame, checked.plan
+			vision.controlEpoch, vision.checking = epoch, false
+			metrics = vision.metrics
 		} else {
 			metrics = newTurnRecorder(start, local)
+			if !local {
+				vision = s.newVisionTurn(epoch, metrics)
+			}
 		}
 		u.TraceID, u.SwitchedEpoch = metrics.TraceID, true
 		err := ctx.Err()
-		if !paused && err == nil {
-			if local {
-				_, err = s.perform(ctx, epoch, action, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label}, metrics)
-				if err == nil && ctx.Err() == nil && s.epoch.Load() == epoch {
-					s.notice(epoch, label, 1, 1, true)
-				}
-			} else {
-				err = s.vision(ctx, epoch, text, metrics)
+		if vision != nil {
+			err = vision.run(ctx, text, frame, plan)
+		} else if !paused && err == nil {
+			_, err = s.perform(ctx, epoch, action, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label}, metrics)
+			if err == nil && ctx.Err() == nil && s.epoch.Load() == epoch {
+				s.notice(epoch, label, 1, 1, true)
 			}
 		}
 		s.endTurn(parent, ctx, turn, metrics, u, err, paused)

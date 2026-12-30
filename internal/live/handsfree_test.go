@@ -2,6 +2,7 @@ package live
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -221,31 +222,143 @@ func TestHandsFreeIgnoredFinalKeepsActiveVision(t *testing.T) {
 	readUntil(t, c, "idle")
 }
 
+func TestHandsFreeReusesSteeringDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, plan, event string
+		captures          int64
+	}{
+		{"desktop", `{"action":"click","x":7,"y":8,"done":true}`, "click", 4},
+		{"presentation", `{"action":"reply","text":"杭州"}`, "reply", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := serveSpeech(t)
+			entered, canceled := make(chan struct{}), make(chan struct{})
+			var steering atomic.Int64
+			model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				prompt, _ := modelInput(t, r)
+				if strings.HasSuffix(prompt, "搜索上海天气") {
+					close(entered)
+					<-r.Context().Done()
+					close(canceled)
+					return
+				}
+				if !strings.HasSuffix(prompt, "换成杭州") || steering.Add(1) != 1 {
+					t.Error("unexpected steering request")
+					tool(w, `{"action":"done"}`)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+				tool(w, tc.plan)
+			})
+			f := newFixture(t, Config{ASRURL: a.addr, ProxyURL: model}, "")
+			var clicked atomic.Bool
+			f.frame = func(int64) contract.DesktopFrame {
+				if clicked.Load() {
+					return contract.DesktopFrame{ScreenEpoch: 8, FrameHash: "result", ImageJPEG: []byte{2}}
+				}
+				return contract.DesktopFrame{ScreenEpoch: 7, FrameHash: "stable", ImageJPEG: []byte{1}}
+			}
+			f.apply = func(_ context.Context, act contract.DesktopAction) (contract.DesktopActionResult, error) {
+				clicked.Store(true)
+				return contract.DesktopActionResult{Applied: true, ScreenEpoch: 8}, nil
+			}
+			c := f.dial(t)
+			readUntil(t, c, "idle")
+			peer := a.start(t, c, "continuous", "steer")
+			send(t, c, "utterance", "搜索上海天气")
+			receive(t, entered)
+			epoch := receive(t, f.resets)
+			peer.result(t, "换成杭州", true)
+			receive(t, canceled)
+			if ev := readUntil(t, c, tc.event); ev.ControlEpoch != epoch+1 {
+				t.Fatal(ev)
+			}
+			readUntil(t, c, "idle")
+			if tc.event == "click" {
+				if act := receive(t, f.actions); act.ScreenEpoch != 7 || act.ControlEpoch != epoch+1 || act.X != 7 || act.Y != 8 {
+					t.Fatal(act)
+				}
+			}
+			if steering.Load() != 1 || f.captures.Load() != tc.captures || len(f.actions) != 0 || len(f.issued) != 2 {
+				t.Fatalf("steering=%d captures=%d extra actions=%d leases=%d", steering.Load(), f.captures.Load(), len(f.actions), len(f.issued))
+			}
+			m, u := lastSpeechMetrics(t)
+			if m.VisionCalls != 1 || !m.ReusedPreflight || !u.ReusedPreflight || m.FinalToFirstActionMS < 10 || u.FinalToFirstActionMS != m.FinalToFirstActionMS {
+				t.Fatal(m, u)
+			}
+		})
+	}
+}
+
+// An interrupted worker may publish its own metrics after its replacement.
+func lastSpeechMetrics(t *testing.T) (TurnMetrics, UtteranceMetrics) {
+	t.Helper()
+	history := recentUtterances.snapshot()
+	for i := len(history) - 1; i >= 0; i-- {
+		u := history[i]
+		if u.Source == "asr" {
+			for _, m := range recentTurns.snapshot() {
+				if m.TraceID == u.TraceID {
+					return m, u
+				}
+			}
+			break
+		}
+	}
+	t.Fatal("missing speech turn")
+	return TurnMetrics{}, UtteranceMetrics{}
+}
+
 func TestHandsFreeSteeringRechecksDesktopAfterBargeIn(t *testing.T) {
 	a := serveSpeech(t)
-	entered, canceled := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int64
+	entered, deciding, mutated := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var steering, scene atomic.Int64
 	model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
-		prompt, _ := modelInput(t, r)
-		switch calls.Add(1) {
-		case 1:
+		prompt, image := modelInput(t, r)
+		if strings.HasSuffix(prompt, "搜索上海天气") {
 			close(entered)
-			<-r.Context().Done()
-			close(canceled)
+			select {
+			case <-deciding:
+				tool(w, `{"action":"click","x":1,"y":2,"done":true}`)
+			case <-r.Context().Done():
+				t.Error("canceled before decision")
+			}
+			return
+		}
+		switch steering.Add(1) {
+		case 1:
+			if image != "AQ==" {
+				t.Error("expected original screen")
+			}
+			close(deciding)
+			select {
+			case <-mutated:
+				tool(w, `{"action":"click","x":7,"y":8,"done":true}`)
+			case <-r.Context().Done():
+				t.Error("no concurrent mutation")
+			}
 		case 2:
-			// A plan captured while the first turn still owns the desktop
-			// must never be executed after it is interrupted.
-			tool(w, `{"action":"click","x":7,"y":8,"done":true}`)
-		case 3:
-			if !strings.Contains(prompt, `"steeringHistory":["换成杭州"]`) {
-				t.Error("missing or duplicated steering")
+			if image != "Ag==" || !strings.Contains(prompt, `"steeringHistory":["换成杭州"]`) {
+				t.Error("missing fresh observation or duplicated steering")
 			}
 			tool(w, `{"action":"scroll","delta_y":4,"done":true}`)
 		default:
 			t.Error("unexpected decision")
+			tool(w, `{"action":"done"}`)
 		}
 	})
 	f := newFixture(t, Config{ASRURL: a.addr, ProxyURL: model}, "")
+	f.frame = func(int64) contract.DesktopFrame {
+		n := scene.Load() + 1
+		return contract.DesktopFrame{ScreenEpoch: n, FrameHash: string(rune('A' + n)), ImageJPEG: []byte{byte(n)}}
+	}
+	f.apply = func(_ context.Context, act contract.DesktopAction) (contract.DesktopActionResult, error) {
+		n := scene.Add(1)
+		if n == 1 {
+			close(mutated)
+		}
+		return contract.DesktopActionResult{Applied: true, ScreenEpoch: n + 1}, nil
+	}
 	c := f.dial(t)
 	readUntil(t, c, "idle")
 	peer := a.start(t, c, "continuous", "active")
@@ -253,14 +366,20 @@ func TestHandsFreeSteeringRechecksDesktopAfterBargeIn(t *testing.T) {
 	receive(t, entered)
 	epoch := receive(t, f.resets)
 	peer.result(t, "换成杭州", true)
-	receive(t, canceled)
 	if ev := readUntil(t, c, "transcript"); !ev.Final || ev.Text != "换成杭州" || ev.ControlEpoch != epoch+1 {
 		t.Fatal(ev)
 	}
-	if act := receive(t, f.actions); act.DeltaY != 4 || act.ControlEpoch != epoch+1 {
+	if act := receive(t, f.actions); act.X != 1 || act.ControlEpoch != epoch {
+		t.Fatal(act)
+	}
+	if act := receive(t, f.actions); act.DeltaY != 4 || act.ControlEpoch != epoch+1 || act.ScreenEpoch != 2 {
 		t.Fatal(act)
 	}
 	readUntil(t, c, "idle")
+	m, u := lastSpeechMetrics(t)
+	if m.ReusedPreflight || u.ReusedPreflight || m.VisionCalls != 2 || steering.Load() != 2 || len(f.actions) != 0 || len(f.issued) != 2 {
+		t.Fatal(m, u)
+	}
 }
 
 func TestHandsFreeMultipleFinalsAndBargeIn(t *testing.T) {
@@ -552,6 +671,37 @@ func TestHandsFreeIgnoreRestoresMemoryAndPresentation(t *testing.T) {
 	}
 }
 
+func TestHandsFreeIgnoredSpeechDuringAsk(t *testing.T) {
+	model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		prompt, _ := modelInput(t, r)
+		if strings.Contains(prompt, "approvedQuestion") {
+			t.Error("carried approval into speech check")
+		}
+		tool(w, `{"action":"ignore"}`)
+	})
+	q := question{id: "ask", text: "继续吗？", kind: "confirm", epoch: 42}
+	s := pendingSession(t, q, model)
+	active := &execution{epoch: 42}
+	s.active, s.hasCanvas, s.replyID = active, true, "card"
+	s.memory.ApprovedQuestion = "old approval"
+	before := s.memory
+	s.begin(t.Context(), func() { t.Fatal("interrupted active worker") }, contract.LiveClientEvent{Type: "transcript", Text: "背景音"})
+	if decision := receive(t, s.checked); decision.turn != nil {
+		t.Fatal("accepted chatter")
+	}
+	s.cancelSpeechCheck()
+	s.workers.Wait()
+	d := s.desktop.(*desktopStub)
+	if s.epoch.Load() != 42 || s.active != active || active.cancelSource != "" || !reflect.DeepEqual(s.memory, before) || s.pending != q ||
+		!s.hasCanvas || s.replyID != "card" || len(s.out) != 0 || len(d.resets) != 0 || len(d.actions) != 0 {
+		t.Fatal("speech check disturbed pending question or desktop")
+	}
+	m, u := lastSpeechMetrics(t)
+	if m.VisionCalls != 1 || m.DoneReason != "ignored" || u.SwitchedEpoch || u.ReusedPreflight {
+		t.Fatal(m, u)
+	}
+}
+
 func TestHandsFreeIgnoreKeepsConfirmationUsable(t *testing.T) {
 	a := serveSpeech(t)
 	var calls atomic.Int64
@@ -578,13 +728,19 @@ func TestHandsFreeIgnoreKeepsConfirmationUsable(t *testing.T) {
 	send(t, c, "utterance", "发送草稿")
 	q := readUntil(t, c, "ask")
 	peer.result(t, "天气预报背景音", true)
-	readUntil(t, c, "transcript")
-	readUntil(t, c, "waiting")
-	restored := readUntil(t, c, "ask")
-	if restored.ActionID != q.ActionID || restored.AskKind != "confirm" || restored.Text != q.Text {
-		t.Fatal(restored)
+	if final := readUntil(t, c, "transcript"); final.Empty {
+		// The question worker was still active when the check started.
+		if final.ControlEpoch != q.ControlEpoch {
+			t.Fatal(final)
+		}
+	} else {
+		readUntil(t, c, "waiting")
+		restored := readUntil(t, c, "ask")
+		if restored.ActionID != q.ActionID || restored.AskKind != "confirm" || restored.Text != q.Text {
+			t.Fatal(restored)
+		}
 	}
-	writeEvent(t, c, contract.LiveClientEvent{Type: "confirm", ActionID: restored.ActionID, Approved: new(true)})
+	writeEvent(t, c, contract.LiveClientEvent{Type: "confirm", ActionID: q.ActionID, Approved: new(true)})
 	if act := receive(t, f.actions); act.Kind != contract.DesktopClick {
 		t.Fatal(act)
 	}
@@ -620,6 +776,16 @@ func TestHandsFreeDiagnosticsPrivacy(t *testing.T) {
 	}
 	if bytes.Count(data, []byte("\n")) != 2 || !strings.Contains(logs.String(), u.TraceID) {
 		t.Fatal("missing diagnostics")
+	}
+	for _, field := range []string{"final_to_first_action_ms", "final_to_finish_ms", "reused_preflight"} {
+		if bytes.Count(data, []byte(`"`+field+`":`)) != 2 {
+			t.Fatalf("missing %s on turn or utterance", field)
+		}
+	}
+	for _, field := range []string{"f2fa_ms=", "f2fin_ms=", "reused_preflight="} {
+		if !strings.Contains(logs.String(), field) {
+			t.Fatalf("missing %s summary", field)
+		}
 	}
 	raw, err := json.Marshal([]any{turns, utterances})
 	if err != nil || bytes.Contains(raw, []byte(secret)) || bytes.Contains(data, []byte(secret)) || strings.Contains(logs.String(), secret) {
@@ -678,5 +844,96 @@ func TestHandsFreePythonStream(t *testing.T) {
 	}
 	if calls.Load() != 2 || len(f.resets) != 2 {
 		t.Fatal("expected two independent executions")
+	}
+}
+
+func TestHandsFreePartialWarmsOnlyIdleVision(t *testing.T) {
+	a := serveSpeech(t)
+	model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		_, image := modelInput(t, r)
+		if image != "AQ==" {
+			t.Error("did not use speculative frame")
+		}
+		tool(w, `{"action":"reply","text":"ready","done":true}`)
+	})
+	f := newFixture(t, Config{ASRURL: a.addr, ProxyURL: model}, "")
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	peer := a.start(t, c, "continuous", "warm")
+	peer.result(t, "  ", false)
+	readUntil(t, c, "transcript")
+	if f.captures.Load() != 0 {
+		t.Fatal("captured for whitespace")
+	}
+	peer.result(t, "描述", false)
+	readUntil(t, c, "transcript")
+	for deadline := time.Now().Add(300 * time.Millisecond); f.captures.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if f.captures.Load() != 1 || len(f.resets) != 0 || len(f.issued) != 0 {
+		t.Fatal("expected only a speculative capture")
+	}
+	peer.result(t, "描述屏幕", false)
+	readUntil(t, c, "transcript")
+	peer.result(t, "描述屏幕", true)
+	readUntil(t, c, "reply")
+	readUntil(t, c, "idle")
+	if f.captures.Load() != 1 || len(f.issued) != 1 || lastTurn(t).ReusedPreflight {
+		t.Fatal("partial was not debounced, or final captured again")
+	}
+}
+
+func TestHandsFreeDiscardsStaleWarmFrame(t *testing.T) {
+	for _, change := range []string{"expired", "epoch"} {
+		t.Run(change, func(t *testing.T) {
+			model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				_, image := modelInput(t, r)
+				if image != "Ag==" {
+					t.Error("used stale capture")
+				}
+				tool(w, `{"action":"done"}`)
+			})
+			s := pendingSession(t, question{}, model)
+			s.preCapture(t.Context())
+			s.workers.Wait()
+			if change == "expired" {
+				s.warmStart = time.Now().Add(-750 * time.Millisecond)
+			} else {
+				s.epoch.Add(1)
+			}
+			s.begin(t.Context(), func() {}, contract.LiveClientEvent{Type: "transcript", Text: "描述桌面"})
+			s.workers.Wait()
+			if s.desktop.(*desktopStub).captures.Load() != 2 || lastTurn(t).DoneReason != "done" {
+				t.Fatal("expected fresh capture")
+			}
+		})
+	}
+}
+
+func TestHandsFreePostFinalTiming(t *testing.T) {
+	for _, tc := range []struct{ name, plan string }{
+		{"click", `{"action":"click","x":2,"y":3,"done":true}`},
+		{"reply", `{"action":"reply","text":"answer","done":true}`},
+		{"annotate", `{"action":"annotate","items":[{"kind":"box","box":[1,2,3,4]}],"done":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(10 * time.Millisecond)
+				tool(w, tc.plan)
+			})
+			s := pendingSession(t, question{}, model)
+			s.audioStart = time.Now().Add(-2 * time.Second)
+			s.begin(t.Context(), func() {}, contract.LiveClientEvent{Type: "transcript", Text: "查看屏幕"})
+			s.workers.Wait()
+			m, u := lastSpeechMetrics(t)
+			if m.FinalToFirstActionMS < 10 || m.FinalToFirstActionMS != m.TTFA_MS || m.FinalToFinishMS < m.FinalToFirstActionMS ||
+				m.FinalToFinishMS != m.FinishedMS || m.FinalToFinishMS >= 2000 || u.DurationMS >= 2000 ||
+				u.FinalToFirstActionMS != m.FinalToFirstActionMS || u.FinalToFinishMS != m.FinalToFinishMS || m.ReusedPreflight || u.ReusedPreflight {
+				t.Fatal(m, u)
+			}
+			if (tc.name == "click") != (m.AppliedActions == 1) || (tc.name == "reply") != (m.ReplyCount == 1) || (tc.name == "annotate") != (m.AnnotationCount == 1) {
+				t.Fatal(m)
+			}
+		})
 	}
 }
