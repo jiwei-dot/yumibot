@@ -32,6 +32,7 @@ type fakeDesktop struct {
 	onCommand         func(context.Context, []string) error
 	onSearch          func(string) ([]string, error)
 	onFocus           func() string
+	onClass           func() string
 	launches          [][]string
 	launchErr         error
 }
@@ -69,6 +70,13 @@ func (f *fakeDesktop) visibleWindows(_ context.Context, class string) ([]string,
 
 func (f *fakeDesktop) focusedWindow(context.Context) string {
 	return f.onFocus()
+}
+
+func (f *fakeDesktop) activeWindowClass(context.Context) string {
+	if f.onClass == nil {
+		return ""
+	}
+	return f.onClass()
 }
 
 func (f *fakeDesktop) launch(_ context.Context, name string, args ...string) error {
@@ -160,6 +168,34 @@ func TestDesktopActions(t *testing.T) {
 			}
 			if f.text != strings.ReplaceAll(tc.action.Text, "\x00", "") {
 				t.Fatalf("clipboard %q", f.text)
+			}
+		})
+	}
+}
+
+func TestDesktopTypeTextPasteShortcut(t *testing.T) {
+	const text = "yumi-ok-中文"
+	for _, tc := range []struct{ class, chord string }{
+		{"xfce4-terminal", "ctrl+shift+v"},
+		{"Xfce4-terminal", "ctrl+shift+v"},
+		{"XTerm", "ctrl+shift+v"},
+		{"Google-chrome", "ctrl+v"},
+		{"", "ctrl+v"},
+	} {
+		t.Run(tc.class, func(t *testing.T) {
+			f := &fakeDesktop{}
+			f.onClass = func() string {
+				if f.text != text || len(f.commands) != 0 {
+					t.Fatalf("expected clipboard write before class lookup and paste, got %q, %v", f.text, f.commands)
+				}
+				return tc.class
+			}
+			d := desktop{ops: f}
+			if err := d.execute(t.Context(), contract.DesktopAction{Kind: contract.DesktopTypeText, Text: text}); err != nil {
+				t.Fatal(err)
+			}
+			if f.text != text || len(f.commands) != 1 || !slices.Equal(f.commands[0], []string{"key", "--clearmodifiers", tc.chord}) {
+				t.Fatalf("clipboard %q, commands %v, want %s", f.text, f.commands, tc.chord)
 			}
 		})
 	}
@@ -526,6 +562,19 @@ esac
 	}
 	if ops.focusedWindow(t.Context()) != "" {
 		t.Fatal("active window and keyboard focus disagree")
+	}
+	if got := ops.activeWindowClass(t.Context()); got != "" {
+		t.Fatalf("missing xprop returned %q", got)
+	}
+	const xprop = `#!/bin/sh
+[ "$*" = "-id 42 WM_CLASS" ] || exit 2
+echo 'WM_CLASS(STRING) = "instance", "Xfce4-terminal"'
+`
+	if err := os.WriteFile(filepath.Join(dir, "xprop"), []byte(xprop), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := ops.activeWindowClass(t.Context()); got != "Xfce4-terminal" {
+		t.Fatalf("window class %q", got)
 	}
 }
 

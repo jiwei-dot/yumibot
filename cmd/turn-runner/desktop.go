@@ -31,6 +31,7 @@ type desktopOps interface {
 	clipboard(context.Context, string) error
 	visibleWindows(context.Context, string) ([]string, error)
 	focusedWindow(context.Context) string
+	activeWindowClass(context.Context) string
 	launch(context.Context, string, ...string) error
 }
 
@@ -332,6 +333,13 @@ func (d *desktop) execute(ctx context.Context, a contract.DesktopAction) error {
 		}
 		if err := d.ops.clipboard(ctx, text); err != nil {
 			return err
+		}
+		// In a shell Ctrl+V quotes the next key, including Return.
+		switch strings.ToLower(d.ops.activeWindowClass(ctx)) {
+		case "xfce4-terminal", "gnome-terminal", "gnome-terminal-server", "xterm", "urxvt",
+			"konsole", "kitty", "alacritty", "terminator", "tilix", "foot", "wezterm",
+			"org.wezfurlong.wezterm", "lxterminal":
+			return d.pressKeys(ctx, "ctrl+shift+v")
 		}
 		return d.pressKeys(ctx, "ctrl+v")
 	case contract.DesktopPressKey:
@@ -663,16 +671,46 @@ func (x11Ops) visibleWindows(ctx context.Context, class string) ([]string, error
 	return windows, nil
 }
 
-func (x11Ops) focusedWindow(ctx context.Context) string {
+func activeWindowID(ctx context.Context) string {
 	active, err := desktopCommand(ctx, "xdotool", "getactivewindow").Output()
 	if err != nil {
 		return ""
 	}
-	focus, err := desktopCommand(ctx, "xdotool", "getwindowfocus").Output()
-	if err != nil || !bytes.Equal(bytes.TrimSpace(active), bytes.TrimSpace(focus)) {
+	return string(bytes.TrimSpace(active))
+}
+
+func (x11Ops) focusedWindow(ctx context.Context) string {
+	active := activeWindowID(ctx)
+	if active == "" {
 		return ""
 	}
-	return string(bytes.TrimSpace(active))
+	focus, err := desktopCommand(ctx, "xdotool", "getwindowfocus").Output()
+	if err != nil || active != strings.TrimSpace(string(focus)) {
+		return ""
+	}
+	return active
+}
+
+// The sandbox's xdotool lacks getwindowclassname. WM_CLASS contains the
+// instance name first and the application class second.
+var windowClass = regexp.MustCompile(`^WM_CLASS\(STRING\) = ".*", "([^"]+)"$`)
+
+func (x11Ops) activeWindowClass(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	id := activeWindowID(ctx)
+	if id == "" {
+		return ""
+	}
+	out, err := desktopCommand(ctx, "xprop", "-id", id, "WM_CLASS").Output()
+	if err != nil {
+		return ""
+	}
+	match := windowClass.FindSubmatch(bytes.TrimSpace(out))
+	if match == nil {
+		return ""
+	}
+	return string(match[1])
 }
 
 func (x11Ops) launch(ctx context.Context, name string, args ...string) error {

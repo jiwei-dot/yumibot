@@ -62,6 +62,7 @@ var cases = []scenario{
 	{"B15", "/brief", "用不同颜色分别框出重点一和重点二，再画一个箭头指过去，不要点击", ""},
 	{"B16", "/", "", ""},
 	{"B17", "/", "", ""},
+	{"B18", "", "", ""},
 }
 
 type event struct {
@@ -746,6 +747,53 @@ print(json.dumps([i for i in range(256) if keys[i // 8] & (1 << (i % 8))]))
 	return nil
 }
 
+func (d *desktop) checkTerminalPaste(ctx context.Context) (err error) {
+	epoch := time.Now().UnixMicro()
+	apply := func(a contract.DesktopAction) error {
+		a.ControlEpoch = epoch
+		res, err := d.client.PerformDesktopAction(ctx, a)
+		if err != nil {
+			return fmt.Errorf("%s: %w", a.Kind, err)
+		}
+		if !res.Applied || res.Stale {
+			return fmt.Errorf("%s was not applied", a.Kind)
+		}
+		return nil
+	}
+	if err := apply(contract.DesktopAction{Kind: contract.DesktopOpenApp, App: "terminal"}); err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, closeErr := docker(cleanup, "", nil, "exec", d.name, "sh", "-ec", `
+			rm -f /tmp/b18.txt
+			xdotool search --onlyvisible --class '^xfce4-terminal$' windowactivate --sync %1
+			xdotool key --clearmodifiers alt+F4
+			while xdotool search --onlyvisible --class '^xfce4-terminal$' >/dev/null; do sleep 0.05; done`)
+		if closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("terminal cleanup: %w", closeErr))
+		}
+	}()
+
+	marker := "yumi-ok-中文-" + uuid.NewString()
+	command := `echo "` + marker + `" > /tmp/b18.txt`
+	if err := apply(contract.DesktopAction{Kind: contract.DesktopTypeText, Text: command}); err != nil {
+		return err
+	}
+	if err := apply(contract.DesktopAction{Kind: contract.DesktopPressKey, Keys: []string{"Return"}}); err != nil {
+		return err
+	}
+	// Wait for the shell, then compare bytes inside the container. docker()
+	// trims output and would otherwise hide a trailing carriage return.
+	_, err = docker(ctx, "", nil, "exec", d.name, "sh", "-ec", `
+		timeout 3 sh -c 'until [ -s /tmp/b18.txt ]; do sleep 0.05; done' ||
+			{ echo "no terminal output after Return (possible ^M)" >&2; exit 1; }
+		printf '%s\n' "$1" | cmp -s - /tmp/b18.txt ||
+			{ echo "terminal UTF-8 marker mismatch" >&2; exit 1; }`, "sh", marker)
+	return err
+}
+
 func (s *session) execute(ctx context.Context, d *desktop, c scenario, pcm []byte, expect string) (float64, error) {
 	switch c.id {
 	case "B09":
@@ -890,14 +938,21 @@ func (b *bench) run(parent context.Context, c scenario) (r result) {
 	}
 	ctx, cancel := context.WithTimeout(parent, b.timeout)
 	defer cancel()
-	if c.id == "B17" {
+	if c.id == "B17" || c.id == "B18" {
 		start := time.Now()
-		if err := d.checkKeys(ctx, &r); err != nil {
+		if c.id == "B17" {
+			err = d.checkKeys(ctx, &r)
+			r.Oracle = "ctrl+l → reset, 0 pressed keys"
+		} else {
+			err = d.checkTerminalPaste(ctx)
+			r.Oracle = "terminal → exact UTF-8 marker, no ^M"
+		}
+		if err != nil {
 			r.Oracle = err.Error()
 			return
 		}
 		r.Finished = elapsed(start)
-		r.Pass, r.SFP, r.Oracle = true, true, "ctrl+l → reset, 0 pressed keys"
+		r.Pass, r.SFP = true, true
 		return
 	}
 	s, closeSession, err := b.connect(ctx, d, &r, c)
@@ -1108,6 +1163,8 @@ func (r *report) evaluate(minSFP float64) {
 				row.Silence != nil && row.Hallucinations == 0 && row.Vision == 0 && row.EpochSwitches == 0)
 		case "B17":
 			add("B17 stuck keys", display(row.StuckKeys, ""), "= 0", row.StuckKeys != nil && *row.StuckKeys == 0)
+		case "B18":
+			add("B18 terminal UTF-8 paste", fmt.Sprint(row.Pass), "= true (exact marker, no ^M)", row.Pass)
 		}
 	}
 	if len(missing) > 0 {
