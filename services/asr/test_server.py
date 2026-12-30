@@ -177,7 +177,7 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             config = server.Config.from_env()
             self.assertEqual((config.min_speech_duration, config.min_silence_duration,
-                              config.max_speech_seconds), (0.096, 0.45, 12.0))
+                              config.max_speech_seconds), (0.096, 0.60, 12.0))
             os.environ.update(ASR_VAD_MIN_SPEECH_DURATION="0.13",
                               ASR_VAD_MIN_SILENCE_DURATION="0.42",
                               ASR_MAX_SPEECH_SECONDS="8")
@@ -188,6 +188,23 @@ class ConfigTests(unittest.TestCase):
                          "ASR_MAX_SPEECH_SECONDS"):
                 with patch.dict(os.environ, {name: "0"}), self.assertRaises(ValueError):
                     server.Config.from_env()
+
+    def test_final_gate_and_streaming_settings(self):
+        with patch.dict(os.environ, {}, clear=True):
+            config = server.Config.from_env()
+            self.assertEqual((config.min_rms_dbfs, config.min_peak), (-55.0, 0.002))
+            self.assertTrue(config.streaming_partials)
+            os.environ.update(ASR_MIN_RMS_DBFS="-45", ASR_MIN_PEAK="0.01",
+                              ASR_STREAMING_PARTIALS="False")
+            config = server.Config.from_env()
+            self.assertEqual((config.min_rms_dbfs, config.min_peak), (-45.0, 0.01))
+            self.assertFalse(config.streaming_partials)
+            for name, values in (("ASR_MIN_RMS_DBFS", ("nan", "-inf", "1")),
+                                 ("ASR_MIN_PEAK", ("nan", "-1", "1.1")),
+                                 ("ASR_STREAMING_PARTIALS", ("maybe",))):
+                for value in values:
+                    with patch.dict(os.environ, {name: value}), self.assertRaises(ValueError):
+                        server.Config.from_env()
 
     def test_model_discovery_per_component(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -236,6 +253,11 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
             "type": "transcript", "text": text, "final": final, **fields,
         })
 
+    async def speech_onset(self, reader, uid):
+        opcode, data = await receive(reader)
+        self.assertEqual(opcode, 1)
+        self.assertEqual(json.loads(data), {"type": "vad", "speech": True, "utterance_id": uid})
+
 
 class ServerTests(ListenerTests):
     async def asyncSetUp(self):
@@ -246,7 +268,7 @@ class ServerTests(ListenerTests):
     async def test_health_and_invalid_handshakes(self):
         self.assertEqual(await self.health(), {
             "status": "ok", "model_dir": "/mock", "active_sessions": 0, "max_sessions": 8,
-            "sense_voice_enabled": False,
+            "sense_voice_enabled": False, "streaming_partials": True, "min_rms_dbfs": -55.0,
         })
         await self.connect(UPGRADE.replace(b"/ws/asr", b"/unknown"), 404)
         await self.connect(UPGRADE.replace(b"13\r\n", b"12\r\n"), 426)
@@ -571,7 +593,8 @@ class FakeSenseVoice:
 
     def decode_stream(self, stream):
         self.inputs.append(stream.pending.pop())
-        stream.result = SimpleNamespace(text=next(self.texts))
+        result = next(self.texts)
+        stream.result = SimpleNamespace(text=result) if isinstance(result, str) else result
 
 
 class TwoPassTests(ListenerTests):
@@ -588,6 +611,110 @@ class TwoPassTests(ListenerTests):
                                            lambda _: self.offline))
         self.assertTrue((await self.health())["sense_voice_enabled"])
         return await self.connect()
+
+    async def test_near_silence_skips_sense_voice_even_when_vad_opens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reader, writer = await self.start_two_pass("Okay.", ASR_DEBUG_DIR=tmp)
+            # One 3-LSB sample per 192 samples gives -103.6 dBFS RMS.
+            tiny = np.zeros(16000, dtype="<i2")
+            tiny[::192] = 3
+            faint = np.zeros_like(tiny)
+            faint[::440] = 1  # -116.7 dBFS RMS.
+            click = np.zeros_like(tiny)
+            click[0] = 327  # Peak passes, RMS fails.
+            low_peak = np.full_like(tiny, 60)  # RMS passes, peak fails.
+            cases = (tiny, faint, click, low_peak, np.zeros_like(tiny))
+            with (patch.object(FakeVad, "is_speech_detected", return_value=True),
+                  patch.object(self.online, "get_result", lambda stream: "hello" if stream.finished else ""),
+                  patch.object(self.offline, "create_stream") as create,
+                  self.assertLogs(level="INFO") as logs):
+                for pcm in cases:
+                    writer.write(frame(2, pcm.tobytes()) + command("commit"))
+                    await self.transcript(reader, "", True, empty=True)
+                create.assert_not_called()
+            self.assertFalse(self.offline.inputs)
+            data = " ".join(logs.output)
+            self.assertEqual(data.count("reason=silence_rejected"), len(cases))
+            self.assertEqual(data.count("final_ms=0 "), len(cases))
+            self.assertNotIn("Okay.", data)
+            self.assertNotIn("hello", data)
+            files = list(Path(tmp).glob("*.json"))
+            self.assertEqual(len(files), len(cases))
+            for path in files:
+                metadata = json.loads(path.read_text())
+                self.assertEqual(metadata["reason"], "silence_rejected")
+                self.assertEqual(metadata["final_ms"], 0)
+                self.assertTrue(metadata["empty"])
+
+    async def test_quiet_speech_preserves_okay(self):
+        reader, writer = await self.start_two_pass("<|en|><|Speech|>Okay.")
+        # A deterministic -30 dBFS RMS waveform, independent of VAD and ASR models.
+        samples = np.sin(2 * np.pi * 200 * np.arange(16000) / 16000)
+        pcm = (samples * np.sqrt(2) * 10 ** (-30 / 20) * 32768).astype("<i2")
+        with patch.object(FakeVad, "is_speech_detected", return_value=True):
+            writer.write(frame(2, pcm.tobytes()) + command("commit"))
+            await self.transcript(reader, "Okay.", True)
+        self.assertEqual(len(self.offline.inputs), 1)
+
+    async def test_nonspeech_tags_and_native_metadata_override_zipformer(self):
+        rejected = ["<|BGM|>Okay.", "<|NOSPEECH|>にもほ。", "<|Noise|>noise",
+                    "<|Applause|>yes", "<|Laughter|>ha",
+                    SimpleNamespace(text="Okay.", event="<|BGM|>", lang="<|en|>"),
+                    SimpleNamespace(text="Okay.", lang="<|nospeech|>")]
+        reader, writer = await self.start_two_pass(
+            *rejected, SimpleNamespace(text="<|BGM|>Okay.", event="<|Speech|>"))
+        with self.assertLogs(level="INFO") as logs:
+            for _ in rejected:
+                writer.write(frame(2, self.noise + self.speech + self.stop))
+                await self.transcript(reader, "hello", False)
+                await self.transcript(reader, "", True, empty=True)
+            writer.write(frame(2, self.speech + self.stop))
+            await self.transcript(reader, "Okay.", True)
+        self.assertEqual(" ".join(logs.output).count("reason=nonspeech_event"), len(rejected))
+        self.assertNotIn("Okay.", " ".join(logs.output))
+
+    async def test_sense_voice_only_continuous_silence_limit_and_commit(self):
+        reader, writer = await self.start_two_pass(
+            "第一句", "第二句", "第三句", ASR_STREAMING_PARTIALS="false", ASR_MAX_SPEECH_SECONDS="0.128")
+        self.assertFalse((await self.health())["streaming_partials"])
+        self.assertIsNone(self.service.recognizer)
+        phrases = [self.noise + self.speech + self.stop, self.speech * 4, self.speech[:400]]
+        with patch.object(self.online, "create_stream") as create, self.assertLogs(level="INFO") as logs:
+            writer.write(command("start", mode="continuous", utterance_id="mic")
+                         + frame(2, b"".join(phrases)) + command("commit") + frame(9))
+            for text in ("第一句", "第二句", "第三句"):
+                await self.speech_onset(reader, "mic")
+                await self.transcript(reader, text, True, utterance_id="mic")
+            self.assertEqual(await receive(reader), (10, b""))
+            create.assert_not_called()
+        self.assertFalse(self.online.decoded)
+        for phrase, (_, samples) in zip(phrases, self.offline.inputs, strict=True):
+            np.testing.assert_array_equal(samples, np.frombuffer(phrase, "<i2") / 32768)
+        data = " ".join(logs.output)
+        for reason in ("silence", "max_len", "commit"):
+            self.assertIn("reason=" + reason, data)
+        self.assertEqual(data.count("decode_ms=0"), 3)
+
+    async def test_no_vad_uses_configured_energy_thresholds(self):
+        reader, writer = await self.start_two_pass(
+            "Okay.", ASR_STREAMING_PARTIALS="false", ASR_MIN_RMS_DBFS="-20", ASR_MIN_PEAK="0.2")
+        self.assertEqual((await self.health())["min_rms_dbfs"], -20)
+        writer.write(command("start", sample_rate=8000))
+        for pcm in (np.full(8000, 4096, dtype="<i2"), np.array([8192] + [0] * 7999, dtype="<i2")):
+            writer.write(frame(2, pcm.tobytes()) + command("commit"))
+            await self.transcript(reader, "", True, empty=True)
+        writer.write(frame(2, self.speech) + command("commit"))
+        await self.transcript(reader, "Okay.", True)
+        self.assertEqual(len(self.offline.inputs), 1)
+
+    async def test_partials_remain_available_without_sense_voice(self):
+        config = server.Config(Path("/mock"), port=0, streaming_partials=False, sense_voice_dir=Path("off"))
+        await self.launch(server.ASRServer(config, lambda _: FakeRecognizer()))
+        self.assertTrue((await self.health())["streaming_partials"])
+        reader, writer = await self.connect()
+        writer.write(frame(2, self.noise) + command("commit"))
+        await self.transcript(reader, "hello", False)
+        await self.transcript(reader, "hello!", True)
 
     async def test_fast_silence_final_replaces_partial_and_preserves_raw_preroll(self):
         reader, writer = await self.start_two_pass(
@@ -723,10 +850,39 @@ SMOKE_DIR = os.getenv("ASR_SMOKE_MODEL_DIR") or os.getenv("ASR_MODEL_DIR")
 @unittest.skipUnless(SMOKE_DIR and (Path(SMOKE_DIR) / "test_wavs/1.wav").is_file(),
                      "set ASR_MODEL_DIR with bilingual test WAVs for real Zipformer")
 class ZipformerSmokeTest(ListenerTests):
+    async def test_real_sense_voice_only_continuous_wav(self):
+        root = Path(SMOKE_DIR)
+        with patch.dict(os.environ, {"ASR_MODEL_DIR": str(root), "ASR_LISTEN_PORT": "0",
+                                     "ASR_STREAMING_PARTIALS": "false", "ASR_FINAL_NUM_THREADS": "4",
+                                     "ASR_DEBUG_DIR": ""}):
+            config = server.Config.from_env()
+        if config.sense_voice_dir is None or config.vad_model is None:
+            self.skipTest("optional SenseVoice or Silero model unavailable")
+        online = Mock(side_effect=AssertionError("Zipformer should not load"))
+        await self.launch(await asyncio.to_thread(server.ASRServer, config, online))
+        online.assert_not_called()
+        reader, writer = await self.connect()
+        with wave.open(str(root / "test_wavs/1.wav")) as wav:
+            audio = wav.readframes(wav.getnframes())
+        samples = np.frombuffer(audio, "<i2").astype(np.float64)
+        gain = 32768 * 10 ** (-30 / 20) / np.sqrt(np.mean(samples ** 2))
+        quiet = (samples * gain).clip(-32768, 32767).astype("<i2").tobytes()
+        writer.write(command("start", mode="continuous", utterance_id="mic")
+                     + frame(2, audio + bytes(32000) + quiet + bytes(32000)) + frame(9))
+        for _ in range(2):
+            await self.speech_onset(reader, "mic")
+            opcode, data = await receive(reader)
+            self.assertEqual(opcode, 1)
+            event = json.loads(data)
+            self.assertEqual(event["utterance_id"], "mic")
+            self.assertTrue(event["final"])
+            self.assertIn("意思", event["text"])
+        self.assertEqual(await receive(reader), (10, b""))
+
     async def test_real_two_pass_wav(self):
         root = Path(SMOKE_DIR)
         with patch.dict(os.environ, {"ASR_MODEL_DIR": str(root), "ASR_LISTEN_PORT": "0",
-                                     "ASR_DEBUG_DIR": ""}):
+                                     "ASR_STREAMING_PARTIALS": "true", "ASR_DEBUG_DIR": ""}):
             config = server.Config.from_env()
         if config.sense_voice_dir is None:
             self.skipTest("optional SenseVoice model unavailable")

@@ -9,8 +9,12 @@ Environment=PYTHONPATH=%h/.local/share/yumibot/asr-site
 Environment=ASR_MODEL_DIR=%h/.local/share/yumibot/asr
 # Optional sibling directory with model.int8.onnx and tokens.txt, or set to off.
 # Environment=ASR_SENSE_VOICE_DIR=%h/.local/share/yumibot/sense-voice
-# Environment=ASR_FINAL_NUM_THREADS=2
-# Environment=ASR_SILENCE_ENDPOINT_SECONDS=0.45
+# On a four-core host, uncomment both lines for SenseVoice finals without Zipformer partials.
+# Environment=ASR_STREAMING_PARTIALS=false
+# Environment=ASR_FINAL_NUM_THREADS=4
+# Environment=ASR_SILENCE_ENDPOINT_SECONDS=0.60
+# Environment=ASR_MIN_RMS_DBFS=-55.0
+# Environment=ASR_MIN_PEAK=0.002
 # Local development only. Enabling this stores raw audio and both transcripts.
 # Environment=ASR_DEBUG_DIR=%h/.local/state/yumibot/asr-debug
 # Environment=ASR_DEBUG_MAX_FILES=30
