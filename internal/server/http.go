@@ -206,6 +206,8 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) DelegateHandler() http.Handler {
 	m := http.NewServeMux()
 	m.Handle("/internal/mcp", s.turns.MCPHandler())
+	m.HandleFunc("GET /internal/live/realtime/{ticket}", s.drive.HandleCodexRealtime)
+	m.HandleFunc("POST /internal/live/mcp", s.drive.HandleDesktopMCP)
 	return m
 }
 

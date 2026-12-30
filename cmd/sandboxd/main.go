@@ -110,8 +110,8 @@ func run(ctx context.Context) error {
 	srv := server.New(server.Config{
 		Store: db, Sandbox: sandbox.Runtime{Manager: manager}, Static: static,
 		Live: live.Config{
-			Voiceprints: db,
-			ASRURL:      env("LIVE_ASR_ADDR", "http://127.0.0.1:8095"), ProxyURL: localProxy,
+			Voiceprints: db, DelegateURL: delegateURL, GatewayURL: gatewayURL,
+			ASRURL: env("LIVE_ASR_ADDR", "http://127.0.0.1:8095"), ProxyURL: localProxy,
 		},
 		SecureCookies:   os.Getenv("SECURE_COOKIES") == "true",
 		GatewayEndpoint: endpoint, GatewaySecret: secret,

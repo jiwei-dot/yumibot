@@ -3,9 +3,12 @@ package live
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -28,13 +31,16 @@ type VoiceprintStore interface {
 
 type Config struct {
 	Voiceprints VoiceprintStore
-	ProxyURL    string
+	ProxyURL    string // sandboxd to gatewayd
+	GatewayURL  string // sandbox to gatewayd
+	DelegateURL string
 	ASRURL      string
 }
 
 type User struct {
 	ID, Role        string
 	RealtimeEnabled bool
+	CodexModel      string
 	BackgroundJobs  BackgroundJobs
 	Gateway         contract.GatewayControlClient
 	PrepareLease    func(context.Context, string) (contract.UserQuota, error)
@@ -42,19 +48,23 @@ type User struct {
 }
 
 type Hub struct {
-	cfg    Config
-	active sync.Map // user ID -> occupied until cleanup finishes
+	cfg          Config
+	tickets      sync.Map // ticket -> *codexWake
+	capabilities sync.Map // digest of desktop bearer -> *codexWake
+	active       sync.Map // user ID -> occupied until cleanup finishes
 }
 
 func NewHub(cfg Config) *Hub { return &Hub{cfg: cfg} }
 
 type session struct {
+	hub      *Hub
 	cfg      Config
 	user     User
 	threadID string
 	desktop  contract.DesktopClient
 	epoch    atomic.Int64
 	playback atomic.Uint64
+	ducked   atomic.Bool
 	source   atomic.Pointer[screenshotSize]
 	finished chan desktopCompletion
 	muted    atomic.Bool
@@ -101,7 +111,7 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 	defer h.active.Delete(user.ID)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	s := &session{cfg: h.cfg, user: user, threadID: uuid.NewString(), desktop: desktop, cancel: cancel, out: make(chan contract.LiveServerEvent, 64)}
+	s := &session{hub: h, cfg: h.cfg, user: user, threadID: uuid.NewString(), desktop: desktop, cancel: cancel, out: make(chan contract.LiveServerEvent, 64)}
 	// Microseconds fit exactly in a JS number and keep a reconnect ahead of
 	// earlier epochs on a still-running desktop.
 	s.epoch.Store(time.Now().UnixMicro())
@@ -135,7 +145,7 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 		s.reset(context.Background(), s.epoch.Add(1))
 		s.workers.Wait()
 	}()
-	if user.RealtimeEnabled && s.serveRealtime(ctx, in) {
+	if user.RealtimeEnabled && (s.serveCodexRealtime(ctx, in) || s.serveRealtime(ctx, in)) {
 		return
 	}
 	mic := listener{session: s}
@@ -292,7 +302,7 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 			if independent {
 				ev.ControlEpoch = s.epoch.Load()
 			}
-			if ev.Type == "audio" && ev.Generation < s.playback.Load() {
+			if (ev.Type == "audio" || ev.Generation != 0) && ev.Generation < s.playback.Load() {
 				continue
 			}
 			// Transcripts are queued in input order. A final transcript may
@@ -783,4 +793,47 @@ func (s *session) perform(ctx context.Context, epoch int64, action contract.Desk
 	s.remember(epoch, action, hud)
 	s.emit(epoch, hud)
 	return result, nil
+}
+
+func liveBearer(r *http.Request, token string) bool {
+	return token != "" && len(r.Header.Values("Authorization")) == 1 &&
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) == 1
+}
+
+// HandleCodexRealtime transfers the upgraded socket to the wake's sole
+// relay writer. A bad bearer cannot burn someone else's ticket.
+func (h *Hub) HandleCodexRealtime(w http.ResponseWriter, r *http.Request) {
+	ticket := r.PathValue("ticket")
+	v, _ := h.tickets.Load(ticket)
+	c, ok := v.(*codexWake)
+	if !ok || c.ctx.Err() != nil || !time.Now().Before(c.expires) || !liveBearer(r, c.spec.ProxyLease) ||
+		!websocket.IsWebSocketUpgrade(r) || !h.tickets.CompareAndDelete(ticket, c) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	up := websocket.Upgrader{}
+	conn, err := up.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	select {
+	case c.attached <- conn:
+	case <-c.ctx.Done():
+		conn.Close()
+	}
+}
+
+func (h *Hub) HandleDesktopMCP(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	v, _ := h.capabilities.Load(sha256.Sum256([]byte(token)))
+	c, ok := v.(*codexWake)
+	if !ok || c.ctx.Err() != nil || !liveBearer(r, c.spec.MCPToken) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	c.serveDesktopMCP(w, r.WithContext(ctx))
 }

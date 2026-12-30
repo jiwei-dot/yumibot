@@ -160,13 +160,10 @@ func (r *realtime) revoke(id string) {
 	})
 }
 
-func (r *realtime) dial() *realtimeLink {
-	if r.user.Gateway == nil {
-		return nil
-	}
-	endpoint, err := url.Parse(strings.TrimRight(r.cfg.ProxyURL, "/") + "/realtime/session")
+func realtimeEndpoint(base, path string) (string, bool) {
+	endpoint, err := url.Parse(strings.TrimRight(base, "/") + path)
 	if err != nil || endpoint.Host == "" || endpoint.User != nil {
-		return nil
+		return "", false
 	}
 	switch endpoint.Scheme {
 	case "http", "ws":
@@ -174,8 +171,20 @@ func (r *realtime) dial() *realtimeLink {
 	case "https", "wss":
 		endpoint.Scheme = "wss"
 	default:
+		return "", false
+	}
+	return endpoint.String(), true
+}
+
+func (r *realtime) dial() *realtimeLink {
+	if r.user.Gateway == nil {
 		return nil
 	}
+	endpoint, ok := realtimeEndpoint(r.cfg.ProxyURL, "/realtime/session")
+	if !ok {
+		return nil
+	}
+	var err error
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
 	var quota contract.UserQuota
@@ -200,14 +209,14 @@ func (r *realtime) dial() *realtimeLink {
 	}
 	// No ambient HTTP proxies, redirects, provider diagnostics or credentials on C5.
 	dialer := websocket.Dialer{}
-	conn, _, err := dialer.DialContext(ctx, endpoint.String(), http.Header{"Authorization": {"Bearer " + lease.Token}})
+	conn, _, err := dialer.DialContext(ctx, endpoint, http.Header{"Authorization": {"Bearer " + lease.Token}})
 	if err != nil {
 		return nil
 	}
 	conn.SetReadLimit(4 << 20)
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	var ready contract.RealtimeServerFrame
-	ok := conn.WriteJSON(realtimeSetup()) == nil && conn.ReadJSON(&ready) == nil && ready.Type == "ready"
+	ok = conn.WriteJSON(realtimeSetup()) == nil && conn.ReadJSON(&ready) == nil && ready.Type == "ready"
 	if !stop() || !ok {
 		conn.Close()
 		return nil
@@ -385,6 +394,8 @@ func (r *realtime) input(msg input) {
 			active := r.active != nil
 			r.mu.Unlock()
 			if !active {
+				epoch := r.epoch.Add(1)
+				r.workers.Go(func() { r.reset(r.ctx, epoch) })
 				return
 			}
 		}
