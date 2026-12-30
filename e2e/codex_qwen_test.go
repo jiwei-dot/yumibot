@@ -279,9 +279,8 @@ func TestCodexQwenRealtimeRealCLI(t *testing.T) {
 	if os.Getenv("W36_REAL_CODEX") != "1" {
 		t.Skip("set W36_REAL_CODEX=1 for installed Codex 0.180.0")
 	}
-	// Enable the strict execution gate with W36_REAL_MCP=1 once the
-	// runner grants per-tool approval and open_app supports direct calls.
-	strict := os.Getenv("W36_REAL_MCP") == "1"
+	// Run the strict Astra MCP execution gate by default whenever W36_REAL_CODEX=1.
+	strict := os.Getenv("W36_REAL_MCP") != "0"
 	model := "gpt-5.4"
 	if strict {
 		model = "gpt-6.3-astra"

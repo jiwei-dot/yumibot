@@ -51,7 +51,7 @@ jobs:
 
       - name: Yumi Live Bench build and fixture syntax
         run: |
-          python3 -m py_compile scripts/live-bench/bench_site.py
+          python3 -m py_compile scripts/live-bench/bench_site.py docker/a11y-tree.py
           CGO_ENABLED=0 go build ./scripts/live-bench
 
       - name: Build and test web UI
@@ -67,6 +67,12 @@ jobs:
           go test -v ./internal/live/... ./internal/control/... ./internal/store/...
           ./internal/gateway/... ./internal/server/... ./internal/archcheck/...
           ./cmd/turn-runner/... ./...
+
+      - name: Real Codex 0.180.0 Live MCP & Realtime regression gate
+        run: |
+          npm install --global --no-audit --no-fund @openai/codex@0.180.0
+          codex --version
+          W36_REAL_CODEX=1 go test -count=1 -v -timeout=120s ./e2e -run '^TestCodexQwenRealtimeRealCLI$'
 
       - name: Go race tests
         run: CGO_ENABLED=1 go test -race ./...
