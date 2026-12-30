@@ -276,7 +276,7 @@ function openLoopback(context: AudioContext, route: (destination: AudioNode) => 
   const peers: RTCPeerConnection[] = []
   let output: MediaStreamAudioDestinationNode | undefined
   let audio: HTMLAudioElement | undefined
-  let closed = false
+  let closed = false, failed = false
   const timeout = window.setTimeout(fallback, 1500)
 
   function close() {
@@ -295,6 +295,14 @@ function openLoopback(context: AudioContext, route: (destination: AudioNode) => 
     if (closed) return
     close()
     route(context.destination)
+  }
+  // An externally closed peer need not fire connectionstatechange.
+  function checkFailed() {
+    if (!closed && peers.some(peer => ["failed", "disconnected", "closed"].includes(peer.connectionState))) {
+      failed = true
+      fallback()
+    }
+    return failed
   }
   async function negotiate() {
     const destination = output = context.createMediaStreamDestination()
@@ -320,8 +328,7 @@ function openLoopback(context: AudioContext, route: (destination: AudioNode) => 
         if (candidate && !closed) void other.addIceCandidate(candidate).catch(fallback)
       }
       peer.onconnectionstatechange = () => {
-        if (peer.connectionState === "failed" || peer.connectionState === "disconnected") fallback()
-        else ready()
+        if (!checkFailed()) ready()
       }
     }
     receiver.ontrack = ({ streams }) => {
@@ -340,7 +347,7 @@ function openLoopback(context: AudioContext, route: (destination: AudioNode) => 
     await Promise.all([receiver.setLocalDescription(answer), sender.setRemoteDescription(answer)])
   }
   void negotiate().catch(fallback)
-  return close
+  return { close, checkFailed }
 }
 
 function decodePCM16(b64: string) {
@@ -357,7 +364,8 @@ function decodePCM16(b64: string) {
 
 export function createAudioPlayer(callbacks: { onPlaying?: (playing: boolean) => void } = {}) {
   let context: AudioContext | undefined, destination: AudioNode | undefined
-  let closeLoopback: (() => void) | undefined
+  let loopback: ReturnType<typeof openLoopback> | undefined
+  let gain: GainNode | undefined, ducked = false
   const pending: AudioBuffer[] = []
   const sources = new Set<AudioBufferSourceNode>()
   let nextStart = 0, minGeneration = 0, currentGeneration = 0
@@ -371,14 +379,21 @@ export function createAudioPlayer(callbacks: { onPlaying?: (playing: boolean) =>
   function drained() {
     if (finished && !sources.size && !pending.length) setPlaying(false)
   }
+  function setDucked(value: boolean) {
+    ducked = value
+    if (!gain || !context) return
+    const now = context.currentTime
+    gain.gain.cancelScheduledValues(now)
+    gain.gain.setTargetAtTime(ducked ? 0.18 : 1, now, 0.01)
+  }
   function schedule(buffer: AudioBuffer) {
-    if (!context || !destination) {
+    if (!context || !gain || !destination) {
       pending.push(buffer)
       return
     }
     const source = context.createBufferSource()
     source.buffer = buffer
-    source.connect(destination)
+    source.connect(gain)
     sources.add(source)
     source.onended = () => {
       source.disconnect()
@@ -390,12 +405,10 @@ export function createAudioPlayer(callbacks: { onPlaying?: (playing: boolean) =>
     nextStart += buffer.duration
   }
   function route(output: AudioNode) {
+    // A running loopback can fall back without touching the sources or gain envelope.
+    gain?.disconnect()
+    gain?.connect(output)
     destination = output
-    // If a running loopback fails, switch the existing timeline to direct output.
-    for (const source of sources) {
-      source.disconnect()
-      source.connect(output)
-    }
     for (const buffer of pending.splice(0)) schedule(buffer)
   }
   function enqueue(b64: string, rate = 24000, generation = 0) {
@@ -405,14 +418,23 @@ export function createAudioPlayer(callbacks: { onPlaying?: (playing: boolean) =>
     let buffer: AudioBuffer
     try {
       context ??= new window.AudioContext()
+      if (!gain) {
+        gain = context.createGain()
+        gain.gain.value = ducked ? 0.18 : 1
+      }
       if (context.state === "suspended") void context.resume().catch(() => flush())
       buffer = context.createBuffer(1, samples.length, rate)
       buffer.getChannelData(0).set(samples)
     } catch { return }
-    if (!destination && !closeLoopback) {
+    // Finish a failed call's current utterance on direct output. Retry between turns.
+    if (loopback?.checkFailed() && !playing) {
+      loopback = undefined
+      destination = undefined
+    }
+    if (!destination && !loopback) {
       if (typeof window.RTCPeerConnection === "function" && typeof context.createMediaStreamDestination === "function") {
-        closeLoopback = openLoopback(context, route)
-      } else destination = context.destination
+        loopback = openLoopback(context, route)
+      } else route(context.destination)
     }
     currentGeneration = generation
     finished = false
@@ -437,17 +459,20 @@ export function createAudioPlayer(callbacks: { onPlaying?: (playing: boolean) =>
     sources.clear()
     nextStart = 0
     finished = false
-    // Discard any audio already buffered by the remote jitter buffer, too.
-    closeLoopback?.()
-    closeLoopback = undefined
-    if (destination !== context?.destination) destination = undefined
+    ducked = false
+    if (gain && context) {
+      gain.gain.cancelScheduledValues(context.currentTime)
+      gain.gain.setValueAtTime(1, context.currentTime)
+    }
     setPlaying(false)
   }
   function stop() {
     if (stopped) return
     stopped = true
     flush()
+    loopback?.close()
+    gain?.disconnect()
     void context?.close()
   }
-  return { enqueue, finish, flush, stop }
+  return { enqueue, finish, setDucked, flush, clear: flush, stop, close: stop }
 }

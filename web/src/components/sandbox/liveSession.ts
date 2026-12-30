@@ -1,7 +1,8 @@
 import { socketURL } from "@/api/events"
-import type { LiveClientEvent, LiveInterruptReason, LiveServerEvent } from "@/api/liveTypes"
+import type { LiveClientEvent, LiveInterruptReason } from "@/api/liveTypes"
 import { browserRecognition, cancelSpeech, createAudioPlayer, microphone, speak } from "@/lib/liveAudio"
-import { audioInput, command, handsFree, initial, interruptedView, liveEvent, working, type Snapshot } from "./liveEvents"
+import { audioInput, capabilities, command, handsFree, initial, interruptedView, liveEvent, playAudio,
+  requiresLocalASR, working, type SessionEvent, type Snapshot } from "./liveEvents"
 
 // Socket, keyboard and audio callbacks must see interrupts before React renders the next frame.
 export function connect(render: (value: Snapshot) => void, disconnected: () => void) {
@@ -106,11 +107,13 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     }
     mic?.setEnabled(local, commit)
     if (!enabled) update({ listenState: commit ? "decoding" : "off", browserASR: false, level: 0 })
-    if (enabled && asr === false && !view.speaking) {
+    const offline = enabled && asr === false
+    if (offline) {
+      update({ transcript: "", browserASR: false, listenState: "unavailable", level: 0 })
       // Reassert the mode without opening a recording or changing the control epoch.
       retry = window.setInterval(() => { if (!busy() && !view.ask && !browser.speaking) setMode() }, 5000)
     }
-    browser.setEnabled(enabled && asr === false && !view.speaking, commit)
+    browser.setEnabled(offline && !requiresLocalASR(view) && !view.speaking, commit)
   }
   function push(value: boolean) {
     if (closed || suspended || !view.muted || value === view.pushing) return
@@ -132,9 +135,10 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     setMode()
   }
   function enrollVoiceprint() {
-    if (view.muted) toggleMute()
-    send({ type: "voiceprint_enroll" })
     update({ notice: null, error: "", voiceprint: { ...view.voiceprint, enrolling: true } })
+    if (view.muted) toggleMute()
+    else if (asr === false) listen()
+    send({ type: "voiceprint_enroll" })
   }
   function toggleVoiceprint() {
     const { enrolled, enabled, enrolling } = view.voiceprint
@@ -159,43 +163,33 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     send({ type: "confirm", action_id, approved })
     update({ ask: null, state: "idle", notice: null, error: "" })
   }
-  function receive(event: LiveServerEvent) {
-    if (event.type === "voiceprint") return update(liveEvent(view, event))
-    if (event.type === "audio_clear") return player.flush(event.generation ?? 0)
-    const realtime = event.realtime_active ?? view.realtimeActive
-    const available = realtime ? true : event.asr_available ?? (asr === undefined && event.type === "state" ? true : undefined)
-    if (available !== undefined && available !== asr) {
-      asr = available
-      if (!asr) update({ transcript: "", listenState: "unavailable" })
-      else if (view.error === "Speech recognition unavailable") update({ error: "" })
-      // Finish the current browser phrase before handing the microphone back to local ASR.
-      if (!browser.speaking) listen()
-      if (asr && !view.muted) event = { ...event, listen_state: undefined }
-    }
-    if (suspended) return
-    // Ignore delayed frames from an interrupted action, even if the next turn hasn't started.
-    if (event.control_epoch) {
-      if (event.control_epoch <= interrupted || event.control_epoch < epoch) return
-      epoch = event.control_epoch
-    }
-    if (event.type === "audio") {
-      if (view.realtimeActive && view.voiceOut && event.audio_pcm16_b64) {
-        player.enqueue(event.audio_pcm16_b64, event.sample_rate, event.generation)
-      }
-      if (event.done) player.finish(event.generation)
+  function receive(event: SessionEvent) {
+    if (event.type === "audio_clear") return player.clear(event.generation ?? 0)
+    // ASR and voiceprint capabilities outlive the action that reported them.
+    const stale = event.control_epoch && (event.control_epoch <= interrupted || event.control_epoch < epoch)
+    if (!stale && !suspended && event.control_epoch && event.type !== "voiceprint") epoch = event.control_epoch
+    if (event.type === "audio" || event.type === "audio_duck" || event.type === "audio_resume") {
+      if (!suspended && !stale) playAudio(view, event, player)
       return
     }
-    if (event.type === "transcript" && (asr === false || browser.speaking || !input.accepts(view, event))) return
-    const change = liveEvent(view, event, voiceChoice)
+    const change = stale && event.type !== "voiceprint" ? {} : capabilities(view, event, voiceChoice)
+    const wasLocal = requiresLocalASR(view)
     if (change.realtimeActive !== undefined) {
       if (view.realtimeActive) player.flush(0)
       else if (view.speaking) cancelSpeech()
     }
-    update(change)
-    if (change.voiceOut !== undefined) {
-      if (asr === false) listen()
-      setMode()
-    }
+    if (change.voiceprint || change.realtimeActive !== undefined) update(change)
+    const available = event.asr_available ?? asr ?? (event.type === "state" ? true : undefined)
+    const changed = available !== asr
+    asr = available
+    if (changed && asr && view.error === "Speech recognition unavailable") update({ error: "" })
+    // A lock must abort even an unfinished browser phrase.
+    if ((asr !== undefined && wasLocal !== requiresLocalASR(view)) || (changed && !browser.speaking)) listen()
+    if (change.realtimeActive !== undefined) setMode()
+    if (suspended || stale || event.type === "voiceprint") return
+    if (event.type === "transcript" && (asr === false || browser.speaking || !input.accepts(view, event))) return
+    if (asr === false || (changed && !view.muted)) event = { ...event, listen_state: undefined }
+    update(liveEvent(view, event))
     if (event.type === "hud") {
       window.clearTimeout(fade)
       if (view.hud) fade = window.setTimeout(() => update({ hud: null }), 1800)
@@ -214,7 +208,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   function close(reason: "disconnect" | "reset") {
     if (closed) return
     interrupt(reason)
-    player.stop()
+    player.close()
     closed = true
     window.clearInterval(retry)
     socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null
@@ -233,7 +227,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     update({ error: "" })
   }
   socket.onmessage = ({ data }) => {
-    let event: LiveServerEvent
+    let event: SessionEvent
     try { event = JSON.parse(data) } catch { return }
     if (event?.type) receive(event)
   }

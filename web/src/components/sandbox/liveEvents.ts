@@ -1,4 +1,8 @@
 import type { LiveAnnotation, LiveClientEvent, LiveInterruptReason, LiveListenState, LiveServerEvent, LiveState } from "@/api/liveTypes"
+import type { createAudioPlayer } from "@/lib/liveAudio"
+
+type VolumeEvent = { type: "audio_duck" } | { type: "audio_resume" }
+export type SessionEvent = LiveServerEvent | (VolumeEvent & { control_epoch?: number })
 
 const preference = "yumibot.live.handsFree"
 export function handsFree(value?: boolean) {
@@ -20,6 +24,14 @@ export const initial = {
 }
 export type Snapshot = typeof initial
 export const working = (state: LiveState) => state === "thinking" || state === "acting"
+export const requiresLocalASR = (view: Snapshot) => view.realtimeActive || view.voiceprint.enabled || view.voiceprint.enrolling
+
+export function playAudio(view: Snapshot, event: SessionEvent, player: ReturnType<typeof createAudioPlayer>) {
+  if (!view.realtimeActive || !view.voiceOut) return
+  if (event.type === "audio_duck" || event.type === "audio_resume") return player.setDucked(event.type === "audio_duck")
+  if (event.audio_pcm16_b64) player.enqueue(event.audio_pcm16_b64, event.sample_rate, event.generation)
+  if (event.done) player.finish(event.generation)
+}
 
 // Continuous streams can reuse an ID. Push-to-talk accepts only the current utterance's final.
 export function audioInput(send: (event: LiveClientEvent) => void) {
@@ -60,24 +72,28 @@ export function interruptedView(view: Snapshot, reason: LiveInterruptReason): Pa
     annotations: clear || reason === "snip" || reason === "human_input" ? [] : view.annotations }
 }
 
+// Apply session capabilities together before choosing a microphone or browser recognizer.
+export function capabilities(view: Snapshot, event: LiveServerEvent, voiceChoice?: boolean): Partial<Snapshot> {
+  if (event.type === "voiceprint") {
+    return { voiceprint: {
+      available: event.voiceprint_available ?? view.voiceprint.available,
+      enrolled: event.voiceprint_enrolled ?? view.voiceprint.enrolled,
+      enabled: event.voiceprint_enabled ?? view.voiceprint.enabled,
+      enrolling: event.voiceprint_enrolling ?? view.voiceprint.enrolling,
+    } }
+  }
+  if (event.realtime_active !== undefined && event.realtime_active !== view.realtimeActive) {
+    return { realtimeActive: event.realtime_active, voiceOut: voiceChoice ?? event.realtime_active, speaking: false }
+  }
+  return {}
+}
+
 // A delivery is provisional until idle. Never infer a new success from a still-visible overlay.
-export function liveEvent(view: Snapshot, event: LiveServerEvent, voiceChoice?: boolean): Partial<Snapshot> {
+export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snapshot> {
   const { state, text = "", listen_state } = event
   switch (event.type) {
-    case "voiceprint":
-      return { voiceprint: {
-        available: event.voiceprint_available ?? view.voiceprint.available,
-        enrolled: event.voiceprint_enrolled ?? view.voiceprint.enrolled,
-        enabled: event.voiceprint_enabled ?? view.voiceprint.enabled,
-        enrolling: event.voiceprint_enrolling ?? view.voiceprint.enrolling,
-      } }
     case "state": {
       const listening: Partial<Snapshot> = listen_state && !view.browserASR ? { listenState: listen_state } : {}
-      if (event.realtime_active !== undefined && event.realtime_active !== view.realtimeActive) {
-        listening.realtimeActive = event.realtime_active
-        listening.voiceOut = voiceChoice ?? event.realtime_active
-        listening.speaking = false
-      }
       if (!state) return listening
       if (state === "idle" && (view.delivery === "canvas" || view.delivery === "reply") && !view.error) {
         return { ...listening, state, ask: null, delivery: "complete", completion: view.completion + 1 }
