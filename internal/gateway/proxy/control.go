@@ -212,6 +212,9 @@ func (s *Server) admin(mux *http.ServeMux) {
 		}
 		reply(w, result, err)
 	})
+	mux.HandleFunc("GET /control/realtime", s.realtimeSettings)
+	mux.HandleFunc("PUT /control/realtime", s.realtimeSettings)
+	mux.HandleFunc("POST /control/realtime/test", s.testRealtime)
 	mux.HandleFunc("GET /control/network", s.network)
 	mux.HandleFunc("PUT /control/network", s.network)
 	mux.HandleFunc("POST /control/accounts/{id}/test", s.testAccount)

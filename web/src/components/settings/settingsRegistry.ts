@@ -1,4 +1,4 @@
-import { ChartNoAxesColumn, Cpu, Gauge, Network, PanelsTopLeft, Settings, ShieldCheck, Users } from "lucide-react"
+import { AudioLines, ChartNoAxesColumn, Cpu, Gauge, Network, PanelsTopLeft, Settings, ShieldCheck, Users } from "lucide-react"
 import { providers } from "@/components/providers/providers"
 
 export const tabs = [
@@ -36,6 +36,17 @@ export const tabs = [
     ["input", "Input tokens", "workspace usage"],
     ["output", "Output tokens", "workspace usage"],
     ["attempts", "Recent attempts", "requests status"],
+  ] },
+  { adminOnly: true, label: "Live voice", icon: AudioLines, group: "Workspace", rows: [
+    ["enabled", "Enable realtime multimodal Live", "voice video audio"],
+    ["provider", "Voice provider", "Qwen Omni Realtime DashScope"],
+    ["model", "Realtime model", "qwen3.8-omni-flash-realtime"],
+    ["endpoint", "WebSocket endpoint", "Beijing Singapore workspace URL"],
+    ["key", "Live API key", "credentials DashScope"],
+    ["voice", "Voice", "Cherry Tina Serena Ethan"],
+    ["invited", "Allow invited users", "live voice access"],
+    ["test", "Test connection", "realtime latency"],
+    ["guardrails", "Cost & silence guardrails", "daily budget cap idle sleep screenshot interval server VAD threshold"],
   ] },
   { adminOnly: true, label: "Runtime", icon: Cpu, group: "Infrastructure", rows: [
     ["memory", "Memory", "cloud computers GB"],

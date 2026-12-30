@@ -172,7 +172,9 @@ func (s *Server) Handler() http.Handler {
 		admin(method+" /api/admin/providers/{engine}/models", s.providerModels)
 		admin(method+" /api/admin/quotas/default", s.manageDefaultQuota)
 		admin(method+" /api/admin/network", s.network)
+		admin(method+" /api/admin/realtime", s.realtime)
 	}
+	admin("POST /api/admin/realtime/test", s.realtimeTest)
 	admin("POST /api/admin/oauth/start", s.startOAuth)
 	admin("POST /api/admin/oauth/complete", s.completeOAuth)
 	admin("POST /api/admin/accounts/{id}/test", s.testAccount)

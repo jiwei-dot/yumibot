@@ -371,6 +371,7 @@ func TestAuthAndAdminAccess(t *testing.T) {
 	contains(t, me, false, "password", "hash", a.cookie.Value)
 	for _, s := range []string{"GET policy", "PUT policy", "GET users", "PUT quotas/" + b.ID, "GET usage", "GET pools", "POST accounts", "DELETE accounts/x", "PUT pools/x",
 		"GET runtime", "PUT runtime", "GET quotas/default", "PUT quotas/default", "GET network", "PUT network",
+		"GET realtime", "PUT realtime", "POST realtime/test",
 		"POST oauth/start", "POST oauth/complete", "POST accounts/x/test"} {
 		method, name, _ := strings.Cut(s, " ")
 		f.call(t, b, method, "/api/admin/"+name, "{}", 403)
@@ -1069,6 +1070,48 @@ func TestGatewayAdminRoutes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRealtimeAdmin(t *testing.T) {
+	f := setup(t)
+	a := f.register(t, "admin")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer control-key" || r.Header.Get("Cookie") != "" {
+			t.Error("control auth")
+		}
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET /control/realtime":
+		case "PUT /control/realtime":
+			var in contract.RealtimeUpdateRequest
+			if json.NewDecoder(r.Body).Decode(&in) != nil || in.APIKey == nil || *in.APIKey != "private" || in.Voice != "Tina" {
+				t.Error("write-only credential not forwarded")
+			}
+		case "POST /control/realtime/test":
+			if r.ContentLength != 0 {
+				t.Error("unexpected probe override")
+			}
+			io.WriteString(w, `{"ok":true,"latency_ms":142,"api_key":"private"}`)
+			return
+		default:
+			t.Error("wrong path")
+		}
+		io.WriteString(w, `{"voice":"Tina","api_key_configured":true,"api_key":"private"}`)
+	}))
+	defer upstream.Close()
+	f.admin = newAdminClient(upstream.URL, "control-key")
+	for _, method := range []string{"GET", "PUT"} {
+		body := ""
+		if method == "PUT" {
+			body = `{"voice":"Tina","api_key":"private"}`
+		}
+		resp := f.call(t, a, method, "/api/admin/realtime", body, 200)
+		contains(t, resp, true, `"voice":"Tina"`, `"api_key_configured":true`)
+		contains(t, resp, false, "private", `"api_key"`)
+	}
+	resp := f.call(t, a, "POST", "/api/admin/realtime/test", `{"endpoint":"private"}`, 200)
+	contains(t, resp, true, `"latency_ms":142`)
+	contains(t, resp, false, "private")
+	f.call(t, a, "PUT", "/api/admin/realtime", "null", 400)
 }
 
 func TestGatewayAdminErrors(t *testing.T) {

@@ -110,6 +110,10 @@ func leaseToken(r *http.Request) string {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/realtime/session" {
+		s.realtimeSession(w, r)
+		return
+	}
 	token := leaseToken(r)
 	ctx, cancel, c, err := s.ledger.Authorize(r.Context(), token)
 	if err != nil {

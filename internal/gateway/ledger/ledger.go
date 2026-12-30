@@ -46,7 +46,7 @@ func (l *Ledger) IssueLease(r contract.LeaseRequest) (contract.Lease, error) {
 		return empty, ErrLease
 	}
 	for _, scope := range r.Scopes {
-		if scope != contract.ScopeGatewayProxy && scope != contract.ScopeDelegateTask && scope != contract.ScopeHumanHandoff {
+		if scope != contract.ScopeGatewayProxy && scope != contract.ScopeGatewayRealtime && scope != contract.ScopeDelegateTask && scope != contract.ScopeHumanHandoff {
 			return empty, ErrLease
 		}
 	}
@@ -140,9 +140,13 @@ func (l *Ledger) VerifyLease(token string, scope contract.LeaseScope) (contract.
 // Authorize ties an in-flight stream (including retries) to both the
 // requesting client and the lifetime of the turn and token.
 func (l *Ledger) Authorize(ctx context.Context, token string) (context.Context, context.CancelFunc, contract.LeaseClaims, error) {
+	return l.AuthorizeScope(ctx, token, contract.ScopeGatewayProxy)
+}
+
+func (l *Ledger) AuthorizeScope(ctx context.Context, token string, scope contract.LeaseScope) (context.Context, context.CancelFunc, contract.LeaseClaims, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	c, err := l.verify(token, contract.ScopeGatewayProxy)
+	c, err := l.verify(token, scope)
 	if err != nil {
 		return nil, nil, c, err
 	}
