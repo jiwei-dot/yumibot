@@ -225,7 +225,7 @@ func TestRealtimeBridge(t *testing.T) {
 		}
 		return f
 	}
-	if f := read("ready"); f.Model != cfg.Model || f.IdleTimeoutSeconds != 60 || f.ImageMinIntervalMS != 3000 {
+	if f := read("ready"); f.Model != cfg.Model || f.IdleTimeoutSeconds != 60 || f.ImageMinIntervalMS != 500 {
 		t.Fatal("ready settings")
 	}
 	mock := <-sessions

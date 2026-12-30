@@ -591,7 +591,7 @@ test("mounted settings", async t => {
     const config = {
       enabled: false, provider: "qwen-omni-realtime", model: "qwen3.8-omni-flash-realtime",
       endpoint_url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime", voice: "Tina", allow_invited: true,
-      idle_timeout_seconds: 60, image_min_interval_ms: 3000, daily_budget_micros: 5e6,
+      idle_timeout_seconds: 60, image_min_interval_ms: 500, daily_budget_micros: 5e6,
       vad_threshold: 0.5, silence_duration_ms: 600,
     }
     const initial = { ...config, api_key_configured: true, api_key_hint: "••••abcd" }
