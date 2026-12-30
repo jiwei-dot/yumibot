@@ -12,11 +12,11 @@ export ASR_MODEL_DIR=/tmp/p0-asr/sherpa-onnx-streaming-zipformer-bilingual-zh-en
 python3 -B services/asr/server.py
 ```
 
-在另一个终端执行 `curl -fsS http://127.0.0.1:8095/health`。模型加载成功后返回 HTTP 200 和包含 `status`、`model_dir`、`active_sessions`、`max_sessions`、`sense_voice_enabled`、`streaming_partials`、`min_rms_dbfs` 的 JSON。`streaming_partials` 表示实际是否启用了 Zipformer 临时字幕。按 Ctrl+C 或发送 SIGTERM 可关闭连接并退出。
+在另一个终端执行 `curl -fsS http://127.0.0.1:8095/health`。模型加载成功后返回 HTTP 200 和包含 `status`、`model_dir`、`active_sessions`、`max_sessions`、`sense_voice_enabled`、`speaker_enabled`、`streaming_partials`、`min_rms_dbfs` 的 JSON。`streaming_partials` 表示实际是否启用了 Zipformer 临时字幕。按 Ctrl+C 或发送 SIGTERM 可关闭连接并退出。
 
 ## 协议
 
-连接 `ws://127.0.0.1:8095/ws/asr`。达到并发上限时，升级请求返回 HTTP 503。
+连接 `ws://127.0.0.1:8095/ws/asr`。达到并发上限时，升级请求返回 HTTP 503。网关在升级请求中带上 `X-ASR-Capabilities: 1`，连接成功后服务先发送 `{"type":"capabilities","speaker_available":true}`，其中布尔值表示声纹模型是否可用。旧客户端省略该请求头时，服务不会主动发送此消息。
 
 - 发送二进制消息，内容为单声道、有符号、小端 PCM16，默认 16000 Hz，无 WAV 文件头。建议每次发送 20–100 ms，每条完整消息最多 1 MiB。
 - **免提常开**使用 `{"type":"audio_start","mode":"continuous","utterance_id":"mic1","sample_rate":16000}`。只需启动一次，随后持续发送 PCM。省略 ID 或使用空 ID 时默认连续识别，也可以直接发送 PCM。输入采样率须为 8000–48000 Hz 的整数，省略时为 16000。`start` 与 `audio_start` 等价。
@@ -25,6 +25,18 @@ python3 -B services/asr/server.py
 - 明确提交空语句、检测到语音但解码为空或过滤掉语气词时，返回 `{"type":"transcript","utterance_id":"mic1","text":"","final":true,"empty":true}`。连续模式下空闲噪声不会周期性产生空结果。
 - 单句录音使用 `{"type":"start","mode":"single","utterance_id":"u1"}`。有非空 ID 且省略模式时兼容单句录音。
 - 网关收到浏览器的 `audio_stop` 后停止转发 PCM，并向识别服务发送 `{"type":"reset","utterance_id":"mic1"}`，丢弃缓存并清除 ID，不产生最终结果。打断和提交都保留输入采样率。
+
+### 账号声纹锁
+
+将 3D-Speaker ERes2Net 的 `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` 放在 `$ASR_MODEL_DIR/../speaker/`，也可用 `ASR_SPEAKER_MODEL` 指定文件。重启后检查 `/health` 的 `speaker_enabled`。模型缺失或设为 `off` 时该值为 `false`，未启用声纹锁的账号仍可正常识别。模型使用本机 CPU 的两个线程，无需 API Key。
+
+以下消息只在网关与 ASR 的回环连接上传输。
+
+- 发送 `{"type":"enroll_speaker"}` 后自然说一句约 3 秒的话。下一段语音仅用于注册，不输出字幕或桌面指令。通过能量门限的语音至少需要 1.2 秒。过短时返回 `{"type":"speaker_enrolled","ok":false,"reason":"too_short"}`，可重新发起注册。为避免误执行注册语句的尾音，服务丢弃注册结束后的在途音频，网关在成功或失败后都用 `set_speaker` 同步当前设置以恢复监听。
+- 成功时 `speaker_enrolled` 消息包含 `ok:true`、`speech_ms` 和 `embedding`（512 维、L2 归一化的 float32 数组）。网关按账号在 SQLite 保存向量、开关及更新时间，重连时在发送音频前恢复设置。清除声纹会删除记录。浏览器只接收状态和提示，不接收向量。注册和锁定期间即使启用了调试录音也不保存音频或转写文本。
+- `set_speaker` 携带 `enabled:true`、`embedding` 及可选的 `threshold`。省略阈值使用服务配置。发送 `{"type":"set_speaker","enabled":false}` 或空数组清除当前连接的参考向量。更换录音流或重置音频不会解除声纹锁。
+- 锁定期间不发送临时字幕。断句后先检查能量，再提取声纹。语音达到 1500 ms 时，余弦相似度须达到 `ASR_SPEAKER_THRESHOLD`（默认 0.32）。更短的语音使用 `max(0.20, threshold - 0.08)`（默认 0.24）。低于阈值时跳过 SenseVoice，返回空的最终结果，连续模式继续监听。日志仅增加 `reason=speaker_rejected` 和保留三位小数的 `speaker_cos`，不记录向量或文本。提取失败时记录 `reason=speaker_error` 并拦截该段语音。
+- 声纹相似度可能误判，不能防止录音回放。此过滤仅覆盖本机 ASR 的音频输入，不影响文字输入。
 
 ### 两阶段识别
 
@@ -93,6 +105,8 @@ systemctl --user enable --now yumibot-asr.service
 | --- | --- | --- |
 | `ASR_MODEL_DIR` | `~/.local/share/yumibot/asr` | 模型目录，在 systemd 环境文件中填写绝对路径 |
 | `ASR_SENSE_VOICE_DIR` | `$ASR_MODEL_DIR/../sense-voice` | 离线模型目录，填 `off` 关闭 |
+| `ASR_SPEAKER_MODEL` | `$ASR_MODEL_DIR/../speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` | 可指定本地声纹模型，填 `off` 关闭 |
+| `ASR_SPEAKER_THRESHOLD` | `0.32` | 余弦相似度阈值，范围为 0–1 |
 | `ASR_STREAMING_PARTIALS` | `true` | 设为 `false` 且已加载 SenseVoice 时关闭 Zipformer |
 | `ASR_MIN_RMS_DBFS` | `-55.0` | SenseVoice 解码前的最低均方根电平，须为不大于 0 的有限数 |
 | `ASR_MIN_PEAK` | `0.002` | SenseVoice 解码前的最低归一化峰值，范围为 0–1 |
@@ -114,7 +128,7 @@ systemctl --user enable --now yumibot-asr.service
 
 ## 验证
 
-普通测试通过注入识别器和检测器运行，无需模型文件。设置 `ASR_MODEL_DIR`（或优先使用 `ASR_SMOKE_MODEL_DIR`）并提供测试录音后，真实模型测试通过 WebSocket 发送双语 Zipformer 包中的 `test_wavs/1.wav` 和静音，检查语句 ID、主动提交、自动断句、重复提交去重和空结果。若测试目录含 `silero_vad.onnx`，还会验证 1.5 秒高斯噪声（标准差 0.04）只返回一次空结果，并检查连续 30 秒噪声不产生转写、同一连接内两次正常音量的录音各自断句，以及测试包内 16 kHz 单声道 PCM16 录音衰减 12 dB 后仍能识别。较弱的录音可能在句中停顿处断句，Zipformer 测试会合并检查“ALWAYS”和“意思”。发现 SenseVoice 后，另用 `1.wav` 检查实时字幕、离线最终结果和实际使用的引擎。若同时有 Silero 和 SenseVoice，还会关闭 Zipformer，在同一连接中依次发送原录音与调整至 −30 dBFS 的录音，检查每句的语音起点和最终结果。
+普通测试通过注入识别器和检测器运行，无需模型文件。发现声纹模型后会使用双语测试包 `1.wav` 的前后两段分别注册和验证同一说话人，再用 `0.wav` 验证其他说话人被拦截。设置 `ASR_MODEL_DIR`（或优先使用 `ASR_SMOKE_MODEL_DIR`）并提供测试录音后，真实模型测试通过 WebSocket 发送双语 Zipformer 包中的 `test_wavs/1.wav` 和静音，检查语句 ID、主动提交、自动断句、重复提交去重和空结果。若测试目录含 `silero_vad.onnx`，还会验证 1.5 秒高斯噪声（标准差 0.04）只返回一次空结果，并检查连续 30 秒噪声不产生转写、同一连接内两次正常音量的录音各自断句，以及测试包内 16 kHz 单声道 PCM16 录音衰减 12 dB 后仍能识别。较弱的录音可能在句中停顿处断句，Zipformer 测试会合并检查“ALWAYS”和“意思”。发现 SenseVoice 后，另用 `1.wav` 检查实时字幕、离线最终结果和实际使用的引擎。若同时有 Silero 和 SenseVoice，还会关闭 Zipformer，在同一连接中依次发送原录音与调整至 −30 dBFS 的录音，检查每句的语音起点和最终结果。
 
 ```bash
 python3 -B -m unittest discover -s services/asr -p 'test_*.py' -v

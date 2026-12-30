@@ -3,6 +3,7 @@ package live
 import (
 	"context"
 	"log"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -11,12 +12,28 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
+// Embeddings exist only on the loopback link and in the account store.
+// Only explicitly reconstructed transcripts cross the browser boundary.
+type asrResult struct {
+	contract.LiveServerEvent
+	SpeakerAvailable bool      `json:"speaker_available"`
+	OK               bool      `json:"ok"`
+	Embedding        []float32 `json:"embedding"`
+}
+
+type speakerCommand struct {
+	Type      string    `json:"type"`
+	Enabled   *bool     `json:"enabled,omitempty"`
+	Embedding []float32 `json:"embedding,omitempty"`
+}
+
 type asrClient struct {
-	audio       chan input
-	transcripts chan contract.LiveServerEvent
-	cancel      context.CancelFunc
+	audio   chan input
+	results chan asrResult
+	cancel  context.CancelFunc
 }
 
 const asrPingInterval = 5 * time.Second
@@ -45,12 +62,12 @@ func connectASR(parent context.Context, addr string, workers *sync.WaitGroup) *a
 		u.Path = "/ws/asr"
 	}
 	ctx, cancel := context.WithCancel(parent)
-	a := &asrClient{audio: make(chan input, 256), transcripts: make(chan contract.LiveServerEvent), cancel: cancel}
+	a := &asrClient{audio: make(chan input, 256), results: make(chan asrResult), cancel: cancel}
 	workers.Go(func() {
-		defer close(a.transcripts)
+		defer close(a.results)
 		defer cancel()
 		dialer := websocket.Dialer{HandshakeTimeout: 1500 * time.Millisecond}
-		conn, _, err := dialer.DialContext(ctx, u.String(), nil)
+		conn, _, err := dialer.DialContext(ctx, u.String(), http.Header{"X-Asr-Capabilities": {"1"}})
 		if err != nil {
 			if ctx.Err() == nil {
 				log.Print("live asr disconnect reason=dial_failed")
@@ -58,7 +75,7 @@ func connectASR(parent context.Context, addr string, workers *sync.WaitGroup) *a
 			return
 		}
 		defer conn.Close()
-		conn.SetReadLimit(16 << 10)
+		conn.SetReadLimit(32 << 10)
 		// A pong after start associates legacy untagged transcripts with
 		// their stream. A commit pong does not guarantee a final result.
 		starts := make(chan string, cap(a.audio))
@@ -88,6 +105,12 @@ func (a *asrClient) write(ctx context.Context, conn *websocket.Conn, starts chan
 				}
 				continue
 			}
+			if msg.speaker != nil {
+				if conn.WriteJSON(msg.speaker) != nil {
+					return
+				}
+				continue
+			}
 			if conn.WriteJSON(msg.event) != nil {
 				return
 			}
@@ -108,9 +131,9 @@ func (a *asrClient) write(ctx context.Context, conn *websocket.Conn, starts chan
 }
 
 func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-chan string) {
-	deliver := func(ev contract.LiveServerEvent) error {
+	deliver := func(ev asrResult) error {
 		select {
-		case a.transcripts <- ev:
+		case a.results <- ev:
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
@@ -131,16 +154,22 @@ func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-cha
 		return renew()
 	})
 	available := true
-	if deliver(contract.LiveServerEvent{Type: "state", ASRAvailable: &available}) != nil {
+	if deliver(asrResult{LiveServerEvent: contract.LiveServerEvent{Type: "state", ASRAvailable: &available}}) != nil {
 		return
 	}
 	for {
-		var ev contract.LiveServerEvent
+		var ev asrResult
 		if conn.ReadJSON(&ev) != nil {
 			if ctx.Err() == nil {
 				log.Print("live asr disconnect reason=read_closed")
 			}
 			return
+		}
+		if ev.Type == "capabilities" || ev.Type == "speaker_enrolled" {
+			if deliver(ev) != nil {
+				return
+			}
+			continue
 		}
 		if ev.Type != "transcript" {
 			continue
@@ -148,7 +177,10 @@ func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-cha
 		if ev.UtteranceID == "" {
 			ev.UtteranceID = current
 		}
-		if deliver(contract.LiveServerEvent{Type: "transcript", UtteranceID: ev.UtteranceID, Text: ev.Text, Final: ev.Final, Empty: ev.Empty}) != nil {
+		transcript := contract.LiveServerEvent{
+			Type: "transcript", UtteranceID: ev.UtteranceID, Text: ev.Text, Final: ev.Final, Empty: ev.Empty,
+		}
+		if deliver(asrResult{LiveServerEvent: transcript}) != nil {
 			return
 		}
 	}
@@ -169,7 +201,12 @@ func (a *asrClient) send(msg input) {
 type listener struct {
 	*session
 	client           *asrClient
-	results          <-chan contract.LiveServerEvent
+	results          <-chan asrResult
+	voiceprint       store.Voiceprint
+	speakerAvailable bool
+	capabilityWait   <-chan time.Time
+	enrolling        bool
+	loadFailed       bool
 	retry, finalWait <-chan time.Time
 	backoff          time.Duration
 	modeProbe        bool
@@ -188,28 +225,50 @@ func (l *listener) state(name string, available *bool) {
 
 func (l *listener) connect(ctx context.Context) {
 	l.retry = nil
+	if db := l.cfg.Voiceprints; db != nil {
+		loadCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		v, enrolled, err := db.GetVoiceprint(loadCtx, l.user.ID)
+		cancel()
+		if !enrolled || err != nil {
+			v = store.Voiceprint{}
+		}
+		l.voiceprint, l.loadFailed = v, err != nil
+	}
 	l.client = connectASR(ctx, l.cfg.ASRURL, &l.workers)
 	if l.client == nil {
 		l.recording = false
 		l.state("unavailable", new(false))
+		l.voiceprintState()
 		return
 	}
-	l.results = l.client.transcripts
+	l.results = l.client.results
+	// Restore the saved lock before even the first queued start/PCM.
+	if l.voiceprint.Enabled {
+		l.setSpeaker()
+	}
 	if l.recording {
 		l.client.send(input{event: l.stream})
 	}
 }
 
 func (l *listener) reset() {
-	if l.client != nil && l.stream.UtteranceID != "" {
+	if l.client != nil && (l.stream.UtteranceID != "" || l.enrolling) {
 		l.client.send(input{event: contract.LiveClientEvent{Type: "reset", UtteranceID: l.stream.UtteranceID}})
+	}
+	if l.enrolling {
+		l.enrolling = false
+		l.voiceprintState()
 	}
 	l.stream = contract.LiveClientEvent{}
 	l.recording, l.finalWait = false, nil
 }
 
 func (l *listener) start(ctx context.Context, ev contract.LiveClientEvent) {
-	l.reset()
+	// Enrollment may be armed before the browser opens its microphone.
+	// A start already discards the old audio and preserves that request.
+	if !l.enrolling {
+		l.reset()
+	}
 	mode := "single"
 	if ev.Mode == "continuous" || ev.UtteranceID == "" {
 		mode = "continuous"
@@ -221,7 +280,7 @@ func (l *listener) start(ctx context.Context, ev contract.LiveClientEvent) {
 		ev.SampleRate = 16000
 	}
 	l.stream = contract.LiveClientEvent{Type: "start", Mode: mode, SampleRate: ev.SampleRate, UtteranceID: ev.UtteranceID}
-	l.recording, l.audioStart, l.audioFrames = true, time.Now(), 0
+	l.recording, l.audioStart, l.audioFrames, l.finalWait = true, time.Now(), 0, nil
 	if l.client == nil {
 		l.connect(ctx)
 	} else {
@@ -250,6 +309,8 @@ func (l *listener) empty() {
 
 func (l *listener) disconnected() {
 	l.client, l.results, l.finalWait = nil, nil, nil
+	l.speakerAvailable, l.enrolling, l.capabilityWait = false, false, nil
+	l.voiceprintState()
 	if l.recording && l.stream.Mode == "single" {
 		l.empty()
 		l.reset()
@@ -259,4 +320,107 @@ func (l *listener) disconnected() {
 	l.backoff = min(10*time.Second, max(time.Second, 2*l.backoff))
 	l.retry = time.After(l.backoff)
 	l.state("unavailable", new(false))
+}
+
+func (l *listener) voiceprintState() {
+	if l.cfg.Voiceprints == nil {
+		return
+	}
+	l.emit(l.epoch.Load(), contract.LiveServerEvent{
+		Type: "voiceprint", VoiceprintAvailable: new(l.speakerAvailable && !l.loadFailed),
+		VoiceprintEnrolled: new(len(l.voiceprint.Embedding) != 0),
+		VoiceprintEnabled:  new(l.voiceprint.Enabled), VoiceprintEnrolling: new(l.enrolling),
+	})
+}
+
+func (l *listener) setSpeaker() {
+	if l.client == nil {
+		return
+	}
+	// Omit threshold so the ASR service owns calibration.
+	cmd := &speakerCommand{Type: "set_speaker", Enabled: new(l.voiceprint.Enabled)}
+	if l.voiceprint.Enabled {
+		cmd.Embedding = l.voiceprint.Embedding
+	}
+	l.client.send(input{speaker: cmd})
+}
+
+func (l *listener) voiceprintControl(ctx context.Context, ev contract.LiveClientEvent) {
+	db := l.cfg.Voiceprints
+	if db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	var err error
+	switch ev.Type {
+	case "voiceprint_enroll":
+		if !l.speakerAvailable || l.enrolling || l.loadFailed || l.finalWait != nil {
+			return
+		}
+		l.enrolling = true
+		l.client.send(input{speaker: &speakerCommand{Type: "enroll_speaker"}})
+		l.voiceprintState()
+		return
+	case "voiceprint_toggle":
+		if ev.Enabled == nil || len(l.voiceprint.Embedding) == 0 || *ev.Enabled && !l.speakerAvailable {
+			return
+		}
+		err = db.SetVoiceprintEnabled(ctx, l.user.ID, *ev.Enabled)
+		if err == nil {
+			l.voiceprint.Enabled = *ev.Enabled
+		}
+	case "voiceprint_clear":
+		err = db.DeleteVoiceprint(ctx, l.user.ID)
+		if err == nil {
+			l.voiceprint, l.loadFailed = store.Voiceprint{}, false
+		}
+	}
+	if err == nil {
+		l.enrolling = false
+		l.setSpeaker()
+	} else {
+		l.notice(l.epoch.Load(), "声纹设置未保存，请重试", 0, 0, false)
+	}
+	l.voiceprintState()
+}
+
+func (l *listener) speakerResult(ctx context.Context, result asrResult) {
+	if l.cfg.Voiceprints == nil {
+		return
+	}
+	if result.Type == "capabilities" {
+		l.speakerAvailable, l.capabilityWait = result.SpeakerAvailable, nil
+		l.voiceprintState()
+		return
+	}
+	if !l.enrolling {
+		return // unsolicited or canceled enrollment
+	}
+	l.enrolling = false
+	message := "说话太短，请自然说一句 3 秒左右的话"
+	if result.OK {
+		ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		if err := l.cfg.Voiceprints.SaveVoiceprint(ctx, l.user.ID, result.Embedding, true); err != nil {
+			message = "声纹未保存，请重试"
+		} else {
+			l.voiceprint = store.Voiceprint{Embedding: result.Embedding, Enabled: true}
+			message = "已锁定你的声纹"
+		}
+	}
+	// Resume continuous audio with the previous setting on failure.
+	l.setSpeaker()
+	l.voiceprintState()
+	l.notice(l.epoch.Load(), message, 0, 0, false)
+	l.finalWait = nil
+	if l.recording {
+		if l.stream.Mode == "single" {
+			l.recording = false
+			l.state("off", nil)
+		} else {
+			l.audioStart, l.audioFrames = time.Now(), 0
+			l.state("listening", nil)
+		}
+	}
 }

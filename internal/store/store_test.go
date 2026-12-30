@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -878,5 +879,68 @@ func TestThreadMetadataUpgrade(t *testing.T) {
 			t.Fatal(old)
 		}
 		must(t, s.Close())
+	}
+}
+
+func TestVoiceprintAccountLifecycle(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "voiceprint.db")
+	s, err := Open(path)
+	must(t, err)
+	id := user(t, s, "alice").ID
+	other := user(t, s, "bob").ID
+	check := func(uid string, embedding []float32, enabled bool) {
+		t.Helper()
+		v, ok, err := s.GetVoiceprint(ctx, uid)
+		must(t, err)
+		if ok != (embedding != nil) || !reflect.DeepEqual(v.Embedding, embedding) || v.Enabled != enabled {
+			t.Fatalf("unexpected voiceprint, enrolled=%t enabled=%t dimensions=%d", ok, v.Enabled, len(v.Embedding))
+		}
+	}
+	check(id, nil, false)
+	vector := make([]float32, 512)
+	vector[7], vector[25] = 0.6, -0.8
+	must(t, s.SaveVoiceprint(ctx, id, vector, true))
+	check(id, vector, true)
+	check(other, nil, false)
+	must(t, s.SetVoiceprintEnabled(ctx, id, false))
+	must(t, s.Close())
+	s, err = Open(path)
+	must(t, err)
+	defer s.Close()
+	check(id, vector, false)
+	must(t, s.SetVoiceprintEnabled(ctx, id, true))
+	check(id, vector, true)
+	vector[7] = -0.6
+	must(t, s.SaveVoiceprint(ctx, id, vector, true))
+	check(id, vector, true)
+	must(t, s.DeleteVoiceprint(ctx, id))
+	check(id, nil, false)
+	must(t, s.SaveVoiceprint(ctx, other, vector, true))
+	must(t, s.DeleteUser(ctx, other))
+	check(other, nil, false)
+}
+
+func TestVoiceprintInvalidEmbedding(t *testing.T) {
+	s := database(t)
+	ctx := t.Context()
+	id := user(t, s, "alice").ID
+	for _, size := range []int{128, 1024} {
+		v := make([]float32, size)
+		v[0] = 1
+		must(t, s.SaveVoiceprint(ctx, id, v, true))
+	}
+	for _, v := range [][]float32{nil, make([]float32, 127), make([]float32, 1025),
+		append(make([]float32, 127), float32(math.Inf(1))), append(make([]float32, 127), float32(math.NaN()))} {
+		if s.SaveVoiceprint(ctx, id, v, true) == nil {
+			t.Error("invalid embedding saved")
+		}
+	}
+	for _, raw := range []string{"[]", "invalid", "[" + strings.Repeat("0,", 127) + "null]", "[" + strings.Repeat("0,", 127) + "1e100]"} {
+		_, err := s.db.ExecContext(ctx, "UPDATE user_voiceprints SET embedding_json=? WHERE user_id=?", raw, id)
+		must(t, err)
+		if _, ok, err := s.GetVoiceprint(ctx, id); err == nil || ok {
+			t.Error("corrupt embedding accepted")
+		}
 	}
 }

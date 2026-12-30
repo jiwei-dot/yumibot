@@ -26,6 +26,7 @@ import numpy as np
 
 
 SAMPLE_RATE = 16000
+SPEAKER_MODEL = "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 VAD_WINDOW = 512  # 32 ms at 16 kHz
 FILLERS = {"嗯", "呃", "啊", "哦", "唉", "um", "uh"}
 MAX_MESSAGE = 1024 * 1024
@@ -55,6 +56,8 @@ class Config:
     min_rms_dbfs: float = -55.0
     min_peak: float = 0.002
     streaming_partials: bool = True
+    speaker_model: Path | None = None
+    speaker_threshold: float = 0.32
 
     def __post_init__(self):
         if not ipaddress.ip_address(self.host).is_loopback:
@@ -82,6 +85,12 @@ class Config:
                 or not any((directory / name).is_file() for name in ("model.int8.onnx", "model.onnx"))):
             directory = None
         object.__setattr__(self, "sense_voice_dir", directory)
+        speaker = self.speaker_model or self.model_dir.parent / "speaker" / SPEAKER_MODEL
+        if speaker == Path("off") or not speaker.is_file():
+            speaker = None
+        object.__setattr__(self, "speaker_model", speaker)
+        if not 0 <= self.speaker_threshold <= 1:
+            raise ValueError("ASR_SPEAKER_THRESHOLD must be between 0 and 1")
         if self.final_num_threads is None:
             object.__setattr__(self, "final_num_threads", max(2, self.num_threads))
         if self.final_num_threads < 1 or self.debug_max_files < 1:
@@ -92,6 +101,7 @@ class Config:
         env = os.environ.get
         vad_model = env("ASR_VAD_MODEL", "").strip()
         sense_voice = env("ASR_SENSE_VOICE_DIR", "").strip()
+        speaker = env("ASR_SPEAKER_MODEL", "").strip()
         debug = env("ASR_DEBUG_DIR", "").strip()
         threads = int(env("ASR_NUM_THREADS", cls.num_threads))
         partials = env("ASR_STREAMING_PARTIALS", "true").strip().lower()
@@ -119,6 +129,8 @@ class Config:
             min_rms_dbfs=float(env("ASR_MIN_RMS_DBFS", cls.min_rms_dbfs)),
             min_peak=float(env("ASR_MIN_PEAK", cls.min_peak)),
             streaming_partials=partials in ("true", "1"),
+            speaker_model=Path(speaker).expanduser() if speaker else None,
+            speaker_threshold=float(env("ASR_SPEAKER_THRESHOLD", cls.speaker_threshold)),
         )
 
 
@@ -165,6 +177,32 @@ def load_sense_voice(config):
         model=str(model), tokens=str(directory / "tokens.txt"), language="auto",
         use_itn=True, num_threads=config.final_num_threads, provider="cpu",
     )
+
+
+def load_speaker(config):
+    if config.speaker_model is None:
+        return None
+    import sherpa_onnx
+
+    return sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+        model=str(config.speaker_model), num_threads=2, provider="cpu"))
+
+
+def normalized_embedding(values):
+    vector = np.asarray(values, dtype=np.float64)
+    norm = np.linalg.norm(vector)
+    if vector.ndim != 1 or not np.isfinite(norm) or norm == 0:
+        raise ValueError("invalid speaker embedding")
+    return (vector / norm).astype(np.float32)
+
+
+def extract_speaker(extractor, audio, rate):
+    stream = extractor.create_stream()
+    stream.accept_waveform(rate, audio)
+    stream.input_finished()
+    if not extractor.is_ready(stream):
+        raise ValueError("insufficient speech")
+    return normalized_embedding(extractor.compute(stream))
 
 
 def load_vad(config):
@@ -283,46 +321,85 @@ class Final:
     decode_ms: int
     zipformer_used: bool
     notify: bool
+    enrolling: bool
+    speaker_embedding: np.ndarray | None
+    speaker_threshold: float
+
+    def enroll(self, speaker, min_rms_dbfs, min_peak):
+        # Silero includes its trailing silence in the active duration. Count
+        # voiced 10 ms frames so padding a short command cannot enroll it.
+        width = self.rate // 100
+        frames = self.audio[:self.audio.size // width * width].reshape(-1, width)
+        power = np.mean(np.square(frames), axis=1, dtype=np.float64)
+        speech_ms = min(self.speech_ms, 10 * int(np.count_nonzero(power >= 10 ** (min_rms_dbfs / 10))))
+        if speech_ms < 1200 or near_silence(self.audio, min_rms_dbfs, min_peak):
+            return {"type": "speaker_enrolled", "ok": False, "reason": "too_short"}
+        try:
+            vector = extract_speaker(speaker, self.audio, self.rate)
+        except Exception:
+            return {"type": "speaker_enrolled", "ok": False, "reason": "extraction_failed"}
+        return {"type": "speaker_enrolled", "ok": True, "embedding": vector.tolist(),
+                "speech_ms": speech_ms}
 
     def resolve(self, recognizer=None, debug=None, min_rms_dbfs=Config.min_rms_dbfs,
-                min_peak=Config.min_peak):
+                min_peak=Config.min_peak, speaker=None):
+        if self.enrolling:
+            return self.enroll(speaker, min_rms_dbfs, min_peak)
         text = zipformer_text = self.event["text"]
         engine = "zipformer" if self.zipformer_used else "none"
         final_ms = 0
-        if recognizer is not None and self.audio.size:
+        locked = self.speaker_embedding is not None
+        score_log = ""
+        reject = ""
+        if (recognizer is not None or locked) and self.audio.size:
             if near_silence(self.audio, min_rms_dbfs, min_peak):
-                text, self.reason, engine = "", "silence_rejected", "none"
-            else:
-                started = time.perf_counter_ns()
+                reject = "silence_rejected"
+            elif locked:
+                threshold = self.speaker_threshold
+                if self.speech_ms < 1500:
+                    threshold = max(0.20, threshold - 0.08)
                 try:
-                    stream = recognizer.create_stream()
-                    stream.accept_waveform(self.rate, self.audio)
-                    recognizer.decode_stream(stream)
-                    result = stream.result
-                    if nonspeech_event(result):
-                        text, self.reason = "", "nonspeech_event"
-                    else:
-                        text = normalize_sense_voice(result.text)
-                    engine = "sense_voice"
+                    vector = extract_speaker(speaker, self.audio, self.rate)
+                    cosine = np.dot(vector, self.speaker_embedding)
+                    if cosine < np.float32(threshold):
+                        reject = "speaker_rejected"
+                        score_log = f" speaker_cos={cosine:.3f}"
                 except Exception:
-                    logging.warning("SenseVoice decode failed")
-                final_ms = (time.perf_counter_ns() - started) // 1_000_000
+                    # Never fall back to an unverified Zipformer result.
+                    reject = "speaker_error"
+        if reject:
+            text, self.reason, engine = "", reject, "none"
+        elif recognizer is not None and self.audio.size:
+            started = time.perf_counter_ns()
+            try:
+                stream = recognizer.create_stream()
+                stream.accept_waveform(self.rate, self.audio)
+                recognizer.decode_stream(stream)
+                result = stream.result
+                if nonspeech_event(result):
+                    text, self.reason = "", "nonspeech_event"
+                else:
+                    text = normalize_sense_voice(result.text)
+                engine = "sense_voice"
+            except Exception:
+                logging.warning("SenseVoice decode failed")
+            final_ms = (time.perf_counter_ns() - started) // 1_000_000
         if text:
             token = "".join(c for c in text if not unicodedata.category(c).startswith("P")).strip()
             if not token or (self.speech_ms < 800 and token.casefold() in FILLERS):
                 text, self.reason = "", "filler_filtered"
         logging.info("session_id=%s mode=%s audio_ms=%d speech_ms=%d vad_windows=%d "
-                     "chars=%d empty=%s reason=%s engine=%s final_ms=%d decode_ms=%d",
+                     "chars=%d empty=%s reason=%s%s engine=%s final_ms=%d decode_ms=%d",
                      self.session_id, self.mode, self.audio_ms, self.speech_ms, self.vad_windows,
-                     len(text), not text, self.reason, engine, final_ms, self.decode_ms)
-        if debug is not None and self.audio.size and (
+                     len(text), not text, self.reason, score_log, engine, final_ms, self.decode_ms)
+        if not locked and debug is not None and self.audio.size and (
                 text or self.vad_windows or self.reason in ("silence_rejected", "nonspeech_event")):
             debug.save(self.audio, self.rate, dict(
                 mode=self.mode, reason=self.reason, audio_ms=self.audio_ms, speech_ms=self.speech_ms,
                 decode_ms=self.decode_ms, final_ms=final_ms, zipformer_text=zipformer_text,
                 final_text=text, empty=not text,
             ))
-        if not text and not self.notify:
+        if not text and not self.notify and not reject:
             return None
         self.event["text"] = text
         if not text:
@@ -333,7 +410,12 @@ class Final:
 class Session:
     """One connection's live state, owned by the streaming worker."""
 
-    def __init__(self, recognizer, vad=None, max_speech_seconds=12.0, capture=False):
+    def __init__(self, recognizer, vad=None, max_speech_seconds=12.0, capture=False,
+                 speaker_dim=None, speaker_threshold=Config.speaker_threshold):
+        self.speaker_dim = speaker_dim
+        self.default_threshold = self.speaker_threshold = speaker_threshold
+        self.speaker_embedding = None
+        self.enrolling = False
         self.capture = capture
         self.recognizer = recognizer
         self.vad = vad
@@ -345,6 +427,7 @@ class Session:
         self.restart()
 
     def restart(self, utterance_id="", mode=""):
+        self.awaiting_speaker = False
         self.utterance_id = utterance_id
         self.mode = "continuous" if not utterance_id or mode == "continuous" else "single"
         self.gated = self.vad is not None and self.rate == SAMPLE_RATE
@@ -366,7 +449,7 @@ class Session:
 
     def process(self, opcode, data):
         if opcode == 2:
-            if self.utterance_id is None:
+            if self.utterance_id is None or self.awaiting_speaker:
                 return []  # PCM already in flight when a single utterance ended.
             samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
             base = cursor = self.received
@@ -374,7 +457,7 @@ class Session:
             if self.gated:
                 return self.gate(samples)
             events = []
-            while cursor < self.received and self.utterance_id is not None:
+            while cursor < self.received and self.utterance_id is not None and not self.awaiting_speaker:
                 end = min(self.received, self.start_sample + self.limit)
                 self.speech_samples += end - cursor
                 chunk = samples[cursor - base:end - base]
@@ -395,6 +478,35 @@ class Session:
         if (not isinstance(utterance_id, str) or len(utterance_id) > 128
                 or any("\ud800" <= c <= "\udfff" for c in utterance_id)):
             raise WebSocketError(1008)
+        if kind == "set_speaker":
+            enabled = command.get("enabled", True)
+            values = command.get("embedding", [])
+            threshold = command.get("threshold", self.default_threshold)
+            if (type(enabled) is not bool or type(threshold) not in (int, float)
+                    or not 0 <= threshold <= 1 or not isinstance(values, list)):
+                raise WebSocketError(1008)
+            vector = None
+            if enabled and values:
+                if (not 1 <= len(values) <= 1024
+                        or self.speaker_dim is not None and len(values) != self.speaker_dim
+                        or any(type(x) not in (int, float) for x in values)):
+                    raise WebSocketError(1008)
+                try:
+                    vector = normalized_embedding(values)
+                except (ValueError, OverflowError):
+                    raise WebSocketError(1008) from None
+            # Discard a canceled calibration or a partially decoded utterance
+            # from the old policy. A missing extractor fails closed on resolve.
+            self.restart(self.utterance_id, self.mode)
+            self.speaker_embedding, self.speaker_threshold = vector, threshold
+            self.enrolling = False
+            return []
+        if kind == "enroll_speaker":
+            if self.speaker_dim is None:
+                return [{"type": "speaker_enrolled", "ok": False, "reason": "unavailable"}]
+            self.enrolling = True
+            self.restart(self.utterance_id, self.mode)
+            return []
         if kind in ("start", "audio_start"):
             rate = command.get("sample_rate", SAMPLE_RATE)
             if type(rate) is not int or not 8000 <= rate <= 48000:
@@ -410,9 +522,10 @@ class Session:
         if utterance_id and utterance_id != self.utterance_id:
             return []  # A stale command must never flush or discard newer audio.
         if kind == "reset":
+            self.enrolling = False
             self.restart()
             return []
-        if self.utterance_id is None:
+        if self.utterance_id is None or self.awaiting_speaker:
             return []
         return self.commit()
 
@@ -439,7 +552,7 @@ class Session:
         for offset in range(0, end, VAD_WINDOW):
             cursor = self.received - samples.size + offset + VAD_WINDOW
             events.extend(self.window(samples[offset:offset + VAD_WINDOW], cursor, VAD_WINDOW))
-            if self.utterance_id is None:
+            if self.utterance_id is None or self.awaiting_speaker:
                 break
         return events
 
@@ -491,12 +604,18 @@ class Session:
             speech_ms=self.speech_samples * 1000 // self.rate,
             vad_windows=self.vad_windows, decode_ms=self.decode_ns // 1_000_000,
             zipformer_used=self.stream is not None,
+            enrolling=self.enrolling and reason != "vad_rejected",
+            speaker_embedding=self.speaker_embedding, speaker_threshold=self.speaker_threshold,
             # With no VAD, Zipformer may endpoint repeatedly on pure silence.
             notify=bool(self.gated or self.mode == "single" or reason == "commit" or text or self.partial),
         )
 
     def finish(self, text, reason, cursor):
         event = self.snapshot(text, reason, cursor)
+        # The final worker and gateway are asynchronous. Never decode trailing
+        # calibration audio under the old policy while the reference is saved.
+        self.awaiting_speaker = self.enrolling
+        self.enrolling = False
         if self.mode == "single":
             self.utterance_id = None
         self.new_segment(cursor)
@@ -504,7 +623,7 @@ class Session:
 
     def decode(self, samples, cursor, reason=""):
         start = self.active_start if self.gated else self.start_sample
-        if self.capture and samples is not None:
+        if samples is not None and (self.capture or self.enrolling or self.speaker_embedding is not None):
             self.utterance_audio.frombytes(samples.view(np.uint8))
             # Age out pre-roll first as speech reaches the duration limit.
             if len(self.utterance_audio) > self.limit:
@@ -534,7 +653,7 @@ class Session:
                 reason = "endpoint"
                 break
             text = rec.get_result(stream).strip()
-            if text and text != self.partial:
+            if text and text != self.partial and not self.enrolling and self.speaker_embedding is None:
                 events.append(self.transcript(text, False))
             self.partial = text
         self.decode_ns += time.perf_counter_ns() - started
@@ -663,10 +782,11 @@ def accept_key(headers):
 
 class ASRServer:
     def __init__(self, config, recognizer_factory=load_recognizer, vad_factory=load_vad,
-                 sense_voice_factory=load_sense_voice):
+                 sense_voice_factory=load_sense_voice, speaker_factory=load_speaker):
         self.config = config
         self.vad_factory = vad_factory
         self.sense_voice = sense_voice_factory(config)
+        self.speaker = speaker_factory(config)
         streaming = config.streaming_partials or self.sense_voice is None
         self.recognizer = recognizer_factory(config) if streaming else None
         self.debug = DebugRing(config.debug_dir, config.debug_max_files) if config.debug_dir else None
@@ -726,6 +846,7 @@ class ASRServer:
                 "active_sessions": self.active,
                 "max_sessions": self.config.max_sessions,
                 "sense_voice_enabled": self.sense_voice is not None,
+                "speaker_enabled": self.speaker is not None,
                 "streaming_partials": self.recognizer is not None,
                 "min_rms_dbfs": self.config.min_rms_dbfs,
             })
@@ -745,7 +866,7 @@ class ASRServer:
             writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                          b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + key + b"\r\n\r\n")
             await writer.drain()
-            await self.websocket(reader, writer)
+            await self.websocket(reader, writer, headers.get("x-asr-capabilities") == "1")
         except WebSocketError as exc:
             await send_frame(writer, 8, struct.pack("!H", exc.code))
         except asyncio.CancelledError:
@@ -757,7 +878,9 @@ class ASRServer:
 
     def new_session(self):
         return Session(self.recognizer, self.vad_factory(self.config), self.config.max_speech_seconds,
-                       capture=self.sense_voice is not None or self.debug is not None)
+                       capture=self.sense_voice is not None or self.debug is not None,
+                       speaker_dim=self.speaker.dim if self.speaker is not None else None,
+                       speaker_threshold=self.config.speaker_threshold)
 
     async def send_results(self, writer, outbox):
         run = asyncio.get_running_loop().run_in_executor
@@ -770,16 +893,19 @@ class ASRServer:
                 continue
             if isinstance(payload, Final):
                 payload = await run(self.final_executor, payload.resolve, self.sense_voice, self.debug,
-                                    self.config.min_rms_dbfs, self.config.min_peak)
+                                    self.config.min_rms_dbfs, self.config.min_peak, self.speaker)
             if payload is not None:
                 await send_frame(writer, 1, json.dumps(payload, ensure_ascii=False).encode())
 
-    async def websocket(self, reader, writer):
+    async def websocket(self, reader, writer, capabilities):
         run = asyncio.get_running_loop().run_in_executor
         session = await run(self.worker, self.new_session)
         # Order finals and subsequent partials without waiting on offline
         # inference in the PCM reader. Bound backpressure per connection.
         outbox = asyncio.Queue(maxsize=16)
+        # Legacy loopback clients expect the first data frame to be a transcript.
+        if capabilities:
+            await outbox.put((1, {"type": "capabilities", "speaker_available": self.speaker is not None}))
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self.send_results(writer, outbox))

@@ -23,6 +23,7 @@ import server
 UPGRADE = (
     b"GET /ws/asr HTTP/1.1\r\nHost: localhost\r\n"
     b"Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n"
+    b"X-ASR-Capabilities: 1\r\n"
     b"Sec-WebSocket-Version: 13\r\n"
     b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
 )
@@ -105,6 +106,30 @@ class FakeRecognizer:
 
 
 class ConfigTests(unittest.TestCase):
+    def test_speaker_discovery_and_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            os.environ["ASR_MODEL_DIR"] = str(root / "model")
+            self.assertIsNone(server.load_speaker(server.Config.from_env()))
+            model = root / "speaker" / server.SPEAKER_MODEL
+            model.parent.mkdir()
+            model.touch()
+            config = server.Config.from_env()
+            self.assertEqual((config.speaker_model, config.speaker_threshold), (model, 0.32))
+            fake = Mock()
+            with patch.dict("sys.modules", sherpa_onnx=fake):
+                server.load_speaker(config)
+                fake.SpeakerEmbeddingExtractorConfig.assert_called_once_with(
+                    model=str(model), num_threads=2, provider="cpu")
+            os.environ.update(ASR_SPEAKER_MODEL="off", ASR_SPEAKER_THRESHOLD="0.4")
+            config = server.Config.from_env()
+            self.assertIsNone(server.load_speaker(config))
+            self.assertEqual(config.speaker_threshold, 0.4)
+            for value in ("nan", "-1", "1.1"):
+                os.environ["ASR_SPEAKER_THRESHOLD"] = value
+                with self.assertRaises(ValueError):
+                    server.Config.from_env()
+
     def test_sense_voice_discovery_threads_and_opt_out(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             root = Path(directory)
@@ -239,6 +264,10 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b"Upgrade: websocket\r\n", headers)
             self.assertIn(b"Connection: Upgrade\r\n", headers)
             self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", headers)
+            opcode, payload = await receive(reader)
+            self.assertEqual(opcode, 1)
+            self.assertEqual(json.loads(payload), {"type": "capabilities",
+                                                   "speaker_available": self.service.speaker is not None})
         return reader, writer
 
     async def health(self):
@@ -268,7 +297,7 @@ class ServerTests(ListenerTests):
     async def test_health_and_invalid_handshakes(self):
         self.assertEqual(await self.health(), {
             "status": "ok", "model_dir": "/mock", "active_sessions": 0, "max_sessions": 8,
-            "sense_voice_enabled": False, "streaming_partials": True, "min_rms_dbfs": -55.0,
+            "sense_voice_enabled": False, "speaker_enabled": False, "streaming_partials": True, "min_rms_dbfs": -55.0,
         })
         await self.connect(UPGRADE.replace(b"/ws/asr", b"/unknown"), 404)
         await self.connect(UPGRADE.replace(b"13\r\n", b"12\r\n"), 426)
@@ -844,12 +873,143 @@ class TwoPassTests(ListenerTests):
                     self.assertEqual(wav.readframes(wav.getnframes()), audio)
 
 
+class FakeSpeaker:
+    dim = 2
+
+    def __init__(self, *scores):
+        self.scores = iter(scores)
+        self.calls = 0
+
+    def create_stream(self):
+        return FakeStream()
+
+    def is_ready(self, stream):
+        return stream.finished and bool(stream.pending)
+
+    def compute(self, stream):
+        self.calls += 1
+        score = next(self.scores)
+        return [score * 3, np.sqrt(1 - score ** 2) * 3]
+
+
+class SpeakerTests(ListenerTests):
+    async def start_speaker(self, scores, *texts, vad=False):
+        self.speaker = FakeSpeaker(*scores)
+        self.offline = FakeSenseVoice(*texts)
+        config = server.Config(Path("/mock"), port=0)
+        await self.launch(server.ASRServer(config, lambda _: FakeRecognizer(),
+                                           lambda _: FakeVad() if vad else None,
+                                           lambda _: self.offline, lambda _: self.speaker))
+        self.assertTrue((await self.health())["speaker_enabled"])
+        return await self.connect()
+
+    async def test_enroll_only_voiced_frames_silero_and_continuous_gate(self):
+        reader, writer = await self.start_speaker([1, 0.219, 0.405], "verified", vad=True)
+        self.service.debug = Mock()
+        audio = TwoPassTests.noise + TwoPassTests.speech * 50 + TwoPassTests.stop
+        with self.assertLogs(level="INFO") as logs:
+            writer.write(command("start", mode="continuous", utterance_id="mic")
+                         + command("enroll_speaker") + frame(2, bytes(65536) + audio + audio) + frame(9))
+            enrolled = json.loads((await receive(reader))[1])
+            self.assertEqual(enrolled, {"type": "speaker_enrolled", "ok": True,
+                                        "embedding": [1.0, 0.0], "speech_ms": 1600})
+            self.assertEqual(await receive(reader), (10, b""))  # In-flight PCM was discarded.
+            self.assertFalse(self.offline.inputs)
+            writer.write(command("set_speaker", embedding=[2, 0], enabled=True)
+                         + frame(2, audio + audio))
+            await self.transcript(reader, "", True, empty=True, utterance_id="mic")
+            await self.transcript(reader, "verified", True, utterance_id="mic")
+        self.assertEqual(len(self.offline.inputs), 1)
+        self.service.debug.save.assert_not_called()
+        data = " ".join(logs.output)
+        self.assertIn("reason=speaker_rejected speaker_cos=0.219 engine=none final_ms=0", data)
+        for private in ("hello", "verified", "embedding", "[1.0"):
+            self.assertNotIn(private, data)
+
+    async def test_enrollment_short_silent_and_exact_minimum(self):
+        reader, writer = await self.start_speaker([1])
+        speech = b"\x00\x40" * 19200
+        for audio in (b"", bytes(64000), speech[:-320] + bytes(32000), b"\x01\x00" * 32000):
+            writer.write(command("enroll_speaker") + frame(2, audio) + command("commit"))
+            self.assertEqual(json.loads((await receive(reader))[1]),
+                             {"type": "speaker_enrolled", "ok": False, "reason": "too_short"})
+        self.assertEqual(self.speaker.calls, 0)
+        writer.write(command("enroll_speaker") + command("start", utterance_id="single")
+                     + frame(2, speech) + command("commit"))
+        enrolled = json.loads((await receive(reader))[1])
+        self.assertEqual(enrolled["speech_ms"], 1200)
+        self.assertTrue(enrolled["ok"])
+        self.assertFalse(self.offline.inputs)
+
+    async def test_threshold_boundaries_silence_and_fail_closed(self):
+        reader, writer = await self.start_speaker([0.237, 0.24, 0.31, 0.32, 0.19, 0.21],
+                                                  "short", "long", "floor", "disabled", "empty")
+        writer.write(command("set_speaker", enabled=True, embedding=[1, 0]))
+        writer.write(frame(2, bytes(64000)) + command("commit"))
+        await self.transcript(reader, "", True, empty=True)
+        self.assertEqual(self.speaker.calls, 0)
+        for duration, text in [(1100, ""), (1499, "short"), (1500, ""), (1500, "long")]:
+            writer.write(frame(2, b"\x00\x40" * (16 * duration)) + command("commit"))
+            await self.transcript(reader, text, True, **({} if text else {"empty": True}))
+        writer.write(command("set_speaker", embedding=[1, 0], threshold=0.25))
+        for text in ("", "floor", ""):  # Last extraction raises StopIteration.
+            writer.write(frame(2, b"\x00\x40" * 16000) + command("commit"))
+            await self.transcript(reader, text, True, **({} if text else {"empty": True}))
+        self.assertEqual(len(self.offline.inputs), 3)
+        for params, text in [({"enabled": False}, "disabled"), ({"embedding": []}, "empty")]:
+            writer.write(command("set_speaker", embedding=[1, 0]) + command("set_speaker", **params)
+                         + frame(2, b"\x00\x40" * 16000) + command("commit"))
+            await self.transcript(reader, "hello", False)
+            await self.transcript(reader, text, True)
+
+    async def test_bad_references_close_without_decoding(self):
+        await self.start_speaker([])
+        for values in ([0, 0], [1], [1, None], [1, float("nan")]):
+            reader, writer = await self.connect()
+            writer.write(command("set_speaker", enabled=True, embedding=values))
+            self.assertEqual(await receive(reader), (8, struct.pack("!H", 1008)))
+        self.assertFalse(self.offline.inputs)
+
+
 SMOKE_DIR = os.getenv("ASR_SMOKE_MODEL_DIR") or os.getenv("ASR_MODEL_DIR")
 
 
 @unittest.skipUnless(SMOKE_DIR and (Path(SMOKE_DIR) / "test_wavs/1.wav").is_file(),
                      "set ASR_MODEL_DIR with bilingual test WAVs for real Zipformer")
 class ZipformerSmokeTest(ListenerTests):
+    async def test_real_3dspeaker_same_and_different_speakers(self):
+        root = Path(SMOKE_DIR)
+        with patch.dict(os.environ, {"ASR_MODEL_DIR": str(root), "ASR_LISTEN_PORT": "0"}):
+            config = server.Config.from_env()
+        if config.speaker_model is None:
+            self.skipTest("optional 3D-Speaker model unavailable")
+
+        def recording(name):
+            path = root / "test_wavs" / name
+            if not path.is_file():
+                self.skipTest("bilingual speaker fixtures unavailable")
+            with wave.open(str(path)) as wav:
+                return wav.readframes(wav.getnframes())
+
+        # Two disjoint segments from the same recording, then another talker.
+        same, other = recording("1.wav"), recording("0.wav")
+        split = len(same) // 4 * 2
+        offline = FakeSenseVoice("accepted")
+        await self.launch(await asyncio.to_thread(server.ASRServer, config, lambda _: None,
+                                                  lambda _: None, lambda _: offline))
+        reader, writer = await self.connect()
+        writer.write(command("enroll_speaker") + frame(2, same[:split]) + command("commit"))
+        result = json.loads((await receive(reader))[1])
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["embedding"]), 512)
+        self.assertAlmostEqual(np.linalg.norm(result["embedding"]), 1, places=5)
+        writer.write(command("set_speaker", enabled=True, embedding=result["embedding"])
+                     + frame(2, same[split:]) + command("commit")
+                     + frame(2, other) + command("commit"))
+        await self.transcript(reader, "accepted", True)
+        await self.transcript(reader, "", True, empty=True)
+        self.assertEqual(len(offline.inputs), 1)
+
     async def test_real_sense_voice_only_continuous_wav(self):
         root = Path(SMOKE_DIR)
         with patch.dict(os.environ, {"ASR_MODEL_DIR": str(root), "ASR_LISTEN_PORT": "0",

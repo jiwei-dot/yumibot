@@ -9,6 +9,9 @@ Environment=PYTHONPATH=%h/.local/share/yumibot/asr-site
 Environment=ASR_MODEL_DIR=%h/.local/share/yumibot/asr
 # Optional sibling directory with model.int8.onnx and tokens.txt, or set to off.
 # Environment=ASR_SENSE_VOICE_DIR=%h/.local/share/yumibot/sense-voice
+# Optional 3D-Speaker model. Auto-detected beside ASR_MODEL_DIR, or set to off.
+# Environment=ASR_SPEAKER_MODEL=%h/.local/share/yumibot/speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx
+# Environment=ASR_SPEAKER_THRESHOLD=0.32
 # On a four-core host, uncomment both lines for SenseVoice finals without Zipformer partials.
 # Environment=ASR_STREAMING_PARTIALS=false
 # Environment=ASR_FINAL_NUM_THREADS=4

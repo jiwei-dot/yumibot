@@ -16,11 +16,20 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/store"
 )
 
+type VoiceprintStore interface {
+	GetVoiceprint(context.Context, string) (store.Voiceprint, bool, error)
+	SaveVoiceprint(context.Context, string, []float32, bool) error
+	SetVoiceprintEnabled(context.Context, string, bool) error
+	DeleteVoiceprint(context.Context, string) error
+}
+
 type Config struct {
-	ProxyURL string
-	ASRURL   string
+	Voiceprints VoiceprintStore
+	ProxyURL    string
+	ASRURL      string
 }
 
 type User struct {
@@ -69,8 +78,9 @@ type session struct {
 }
 
 type input struct {
-	event contract.LiveClientEvent
-	pcm   []byte
+	speaker *speakerCommand // loopback only, never decoded from browser input
+	event   contract.LiveClientEvent
+	pcm     []byte
 }
 
 // Serve owns the socket until all readers, actions and lease cleanups finish.
@@ -136,20 +146,32 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 				// End the partial transcript without changing the current goal.
 				s.emit(s.epoch.Load(), contract.LiveServerEvent{Type: "transcript", UtteranceID: decision.event.UtteranceID, Final: true, Empty: true})
 			}
+		case <-mic.capabilityWait:
+			// Older ASR servers do not announce speaker support.
+			mic.capabilityWait = nil
+			mic.voiceprintState()
 		case <-mic.finalWait:
 			s.warm = nil
 			log.Print("live asr reset reason=final_timeout")
 			mic.empty()
 			mic.reset()
 			mic.state("off", nil)
-		case ev, ok := <-mic.results:
+		case result, ok := <-mic.results:
 			if !ok {
 				s.warm = nil
 				mic.disconnected()
 				continue
 			}
+			if result.Type == "capabilities" || result.Type == "speaker_enrolled" {
+				mic.speakerResult(ctx, result)
+				continue
+			}
+			ev := result.LiveServerEvent
 			if ev.ASRAvailable != nil {
 				mic.backoff, mic.modeProbe = 0, false
+				if mic.cfg.Voiceprints != nil {
+					mic.capabilityWait = time.After(time.Second)
+				}
 				state := "off"
 				if mic.recording {
 					state = "listening"
@@ -161,6 +183,9 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 				continue
 			}
 			if !mic.recording || ev.UtteranceID != mic.stream.UtteranceID {
+				continue
+			}
+			if mic.enrolling || mic.loadFailed || mic.voiceprint.Enabled && !mic.speakerAvailable {
 				continue
 			}
 			if !ev.Final && !ev.Empty {
@@ -192,10 +217,12 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 			ev := msg.event
 			switch {
 			case msg.pcm != nil:
-				if mic.recording && mic.client != nil && mic.finalWait == nil && len(msg.pcm)%2 == 0 {
+				if mic.recording && mic.client != nil && !mic.loadFailed && mic.finalWait == nil && len(msg.pcm)%2 == 0 {
 					s.audioFrames++
 					mic.client.send(msg)
 				}
+			case ev.Type == "voiceprint_enroll" || ev.Type == "voiceprint_toggle" || ev.Type == "voiceprint_clear":
+				mic.voiceprintControl(ctx, ev)
 			case ev.Type == "set_mode":
 				if ev.VoiceOut != nil {
 					s.muted.Store(!*ev.VoiceOut)
@@ -248,8 +275,11 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 		case ev := <-s.out:
 			// Transcripts are queued in input order. A final transcript may
 			// advance the epoch before its partial transcript is written.
-			if ev.ControlEpoch != s.epoch.Load() && ev.Type != "transcript" && ev.ListenState == "" {
+			if ev.ControlEpoch != s.epoch.Load() && ev.Type != "transcript" && ev.Type != "voiceprint" && ev.ListenState == "" {
 				continue
+			}
+			if ev.Type == "voiceprint" {
+				ev.ControlEpoch = s.epoch.Load()
 			}
 			if ev.Type == "say" && s.muted.Load() {
 				continue
