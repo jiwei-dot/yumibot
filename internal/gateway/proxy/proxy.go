@@ -110,7 +110,7 @@ func leaseToken(r *http.Request) string {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && r.URL.Path == "/realtime/session" {
+	if r.Method == http.MethodGet && (r.URL.Path == "/realtime/session" || r.URL.Path == "/realtime/openai") {
 		s.realtimeSession(w, r)
 		return
 	}

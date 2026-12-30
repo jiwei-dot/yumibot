@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
@@ -9,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/jiwei-dot/yumibot/internal/contract"
+	"github.com/jiwei-dot/yumibot/internal/gateway/pricing"
 	"github.com/jiwei-dot/yumibot/internal/gateway/store"
 )
 
@@ -75,12 +79,18 @@ func (s *Server) realtimeSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 type qwenEvent struct {
-	Type                               string                      `json:"type"`
-	Session                            struct{ ID string }         `json:"session"`
-	Response                           struct{ ID, Status string } `json:"response"`
+	Type     string              `json:"type"`
+	Session  struct{ ID string } `json:"session"`
+	Response struct {
+		ID, Status string
+		Usage      json.RawMessage
+	} `json:"response"`
 	Error                              struct{ Type, Code, Message string } `json:"error"`
-	ResponseID                         string                      `json:"response_id"`
-	CallID                             string                      `json:"call_id"`
+	ResponseID                         string                               `json:"response_id"`
+	ItemID                             string                               `json:"item_id"`
+	AudioStartMS                       int                                  `json:"audio_start_ms"`
+	AudioEndMS                         int                                  `json:"audio_end_ms"`
+	CallID                             string                               `json:"call_id"`
 	Name, Arguments, Delta, Transcript string
 }
 
@@ -103,9 +113,7 @@ func sessionUpdate(v contract.RealtimeSettings, setup *contract.RealtimeClientFr
 	return qwenMessage{"type": "session.update", "session": session}
 }
 
-// Bound the entire handshake, including both provider acknowledgements. Never
-// forward an upstream error body, WebSocket close reason or dial error.
-func (s *Server) openRealtime(ctx context.Context, v contract.RealtimeSettings, setup *contract.RealtimeClientFrame) (*websocket.Conn, contract.RealtimeTestResult) {
+func (s *Server) dialRealtime(ctx context.Context, v contract.RealtimeSettings) (*websocket.Conn, contract.RealtimeTestResult) {
 	var result contract.RealtimeTestResult
 	g, ok := s.guard.(realtimePolicy)
 	if !ok || v.Provider != contract.QwenOmniRealtime || v.APIKey == "" {
@@ -120,17 +128,28 @@ func (s *Server) openRealtime(ctx context.Context, v contract.RealtimeSettings, 
 	if !u.Query().Has("model") {
 		u.RawQuery = url.Values{"model": {v.Model}}.Encode()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 	up, err := g.DialWSS(ctx, u.String(), http.Header{"Authorization": {"Bearer " + v.APIKey}})
 	if err != nil {
 		result.Error = "Connection failed. Check the endpoint, API key and gateway network."
 		return nil, result
 	}
+	up.SetReadLimit(4 << 20)
+	result.OK = true
+	return up, result
+}
+
+// Bound the entire legacy handshake, including both provider acknowledgements.
+func (s *Server) openRealtime(ctx context.Context, v contract.RealtimeSettings, setup *contract.RealtimeClientFrame) (*websocket.Conn, contract.RealtimeTestResult) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	up, result := s.dialRealtime(ctx, v)
+	if up == nil {
+		return nil, result
+	}
+	result.OK = false
 	stop := context.AfterFunc(ctx, func() { up.Close() })
 	defer stop()
 	deadline, _ := ctx.Deadline()
-	up.SetReadLimit(4 << 20)
 	up.SetReadDeadline(deadline)
 	up.SetWriteDeadline(deadline)
 	var created, updated qwenEvent
@@ -139,7 +158,7 @@ func (s *Server) openRealtime(ctx context.Context, v contract.RealtimeSettings, 
 		result.Error = "The provider could not start a realtime session."
 		return nil, result
 	}
-	err = up.ReadJSON(&updated)
+	err := up.ReadJSON(&updated)
 	if !(err == nil && updated.Type == "session.updated") && !(setup == nil && websocket.IsCloseError(err, websocket.CloseNormalClosure)) {
 		up.Close()
 		result.Error = "The provider did not confirm the session settings."
@@ -194,6 +213,19 @@ func (s *Server) realtimeSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "realtime unavailable", 403)
 		return
 	}
+	// The configured endpoint can pin a model. Bill the model actually dialed.
+	endpoint, err := url.Parse(v.EndpointURL)
+	if err != nil {
+		http.Error(w, "realtime unavailable", 403)
+		return
+	}
+	if model := endpoint.Query().Get("model"); model != "" {
+		v.Model = model
+	}
+	if !realtimeID.MatchString(v.Model) || strings.Contains(v.Model, v.APIKey) || strings.Contains(v.Voice, v.APIKey) {
+		http.Error(w, "realtime unavailable", 403)
+		return
+	}
 	u := websocket.Upgrader{}
 	client, err := u.Upgrade(w, r, nil)
 	if err != nil {
@@ -203,16 +235,50 @@ func (s *Server) realtimeSession(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(ctx, func() { client.Close() })
 	defer stop()
 	client.SetReadLimit(4 << 20)
+	b := realtimeBridge{
+		client: client, db: s.db, ctx: ctx, cfg: v, sessionID: uuid.NewString(), userID: claims.UserID,
+		openAI: r.URL.Path == "/realtime/openai", generation: 1, vad: true,
+		responses: make(map[string]*realtimeResponse), calls: make(map[string]bool),
+		imageInterval: time.Duration(v.ImageMinIntervalMS) * time.Millisecond,
+	}
+	if b.openAI {
+		dialCtx, stopDial := context.WithTimeout(ctx, 8*time.Second)
+		var result contract.RealtimeTestResult
+		b.up, result = s.dialRealtime(dialCtx, v)
+		stopDial()
+		if b.up == nil {
+			b.fail("connection_failed", result.Error)
+			return
+		}
+	} else {
+		b.up = s.legacyRealtime(ctx, client, v)
+		if b.up == nil {
+			return
+		}
+	}
+	b.rates = pricing.RealtimePricing(v.Model, strings.ToLower(endpoint.Hostname()))
+	defer func() {
+		if err := s.db.CloseRealtime(context.Background(), b.sessionID); err != nil {
+			log.Print("gateway realtime failed to reconcile session")
+		}
+	}()
+	defer closeRealtime(b.up)
+	stopUp := context.AfterFunc(ctx, func() { b.up.Close() })
+	defer stopUp()
+	b.run()
+}
+
+func (s *Server) legacyRealtime(ctx context.Context, client *websocket.Conn, v contract.RealtimeSettings) *websocket.Conn {
 	client.SetReadDeadline(time.Now().Add(8 * time.Second))
 	var setup contract.RealtimeClientFrame
 	if client.ReadJSON(&setup) != nil || setup.Type != "setup" {
 		realtimeError(client, "invalid_setup", "Send setup first.")
-		return
+		return nil
 	}
 	for i, tool := range setup.Tools {
 		if (tool.Type != "" && tool.Type != "function") || tool.Name == "" {
 			realtimeError(client, "invalid_setup", "Only function tools are supported.")
-			return
+			return nil
 		}
 		setup.Tools[i].Type = "function"
 	}
@@ -220,27 +286,39 @@ func (s *Server) realtimeSession(w http.ResponseWriter, r *http.Request) {
 	up, result := s.openRealtime(ctx, v, &setup)
 	if !result.OK {
 		realtimeError(client, "connection_failed", result.Error)
-		return
+		return nil
 	}
-	defer closeRealtime(up)
-	stopUp := context.AfterFunc(ctx, func() { up.Close() })
-	defer stopUp()
 	if realtimeWrite(client, contract.RealtimeServerFrame{Type: "ready", Provider: v.Provider, Model: v.Model, Voice: v.Voice,
 		IdleTimeoutSeconds: v.IdleTimeoutSeconds, ImageMinIntervalMS: v.ImageMinIntervalMS}) != nil {
-		return
+		closeRealtime(up)
+		return nil
 	}
-	b := realtimeBridge{client: client, up: up, generation: 1, imageInterval: time.Duration(v.ImageMinIntervalMS) * time.Millisecond}
-	b.run(ctx, time.Duration(v.IdleTimeoutSeconds)*time.Second, v.APIKey)
+	return up
+}
+
+type realtimeResponse struct {
+	id             string
+	canceled, done bool
 }
 
 type realtimeBridge struct {
-	client, up    *websocket.Conn
-	imageInterval time.Duration
-	lastImage     time.Time
-	audioSent     bool
-	generation    uint64
-	responseID    string
-	canceled      bool
+	client, up                         *websocket.Conn
+	ctx                                context.Context
+	cfg                                contract.RealtimeSettings
+	db                                 *store.Store
+	rates                              pricing.RealtimeRates
+	sessionID, userID, providerSession string
+	openAI, vad                        bool
+	imageInterval                      time.Duration
+	lastImage                          time.Time
+	audioSent                          bool
+	commitAcks                         int
+	generation                         uint64
+	responseID                         string
+	vadHold                            *realtimeResponse
+	pending                            []*realtimeResponse
+	responses                          map[string]*realtimeResponse
+	calls                              map[string]bool
 }
 
 func realtimeRead[T any](ctx context.Context, c *websocket.Conn) <-chan T {
@@ -262,12 +340,21 @@ func realtimeRead[T any](ctx context.Context, c *websocket.Conn) <-chan T {
 	return frames
 }
 
-// One owner serializes both writes and advances the cancellation barrier.
-func (b *realtimeBridge) run(ctx context.Context, timeout time.Duration, key string) {
-	ctx, cancel := context.WithCancel(ctx)
+func (b *realtimeBridge) fail(code, message string) {
+	if b.openAI {
+		realtimeWrite(b.client, qwenMessage{"type": "error", "event_id": "event_" + uuid.NewString(), "error": qwenMessage{"type": "invalid_request_error", "code": code, "message": message}})
+	} else {
+		realtimeError(b.client, code, message)
+	}
+}
+
+// One owner serializes writes, budget transitions and the cancellation barrier.
+func (b *realtimeBridge) run() {
+	ctx, cancel := context.WithCancel(b.ctx)
 	defer cancel()
-	input := realtimeRead[contract.RealtimeClientFrame](ctx, b.client)
+	input := realtimeRead[realtimeInput](ctx, b.client)
 	events := realtimeRead[qwenEvent](ctx, b.up)
+	timeout := time.Duration(b.cfg.IdleTimeoutSeconds) * time.Second
 	idle := time.NewTimer(timeout)
 	defer idle.Stop()
 	for {
@@ -275,72 +362,258 @@ func (b *realtimeBridge) run(ctx context.Context, timeout time.Duration, key str
 		case <-ctx.Done():
 			return
 		case <-idle.C:
-			realtimeError(b.client, "idle_timeout", "Realtime session went idle.")
+			b.fail("idle_timeout", "Realtime session went idle.")
 			return
 		case f, ok := <-input:
 			if !ok {
 				return
 			}
-			if f.Type == "audio" && f.PCM16B64 != "" || f.Type == "tool_result" || f.Type == "text" && f.Text != "" {
-				idle.Reset(timeout)
+			var err error
+			if b.openAI {
+				err = b.forwardOpenAI(f)
+			} else {
+				err = b.forward(f.RealtimeClientFrame)
 			}
-			if err := b.forward(f); err != nil {
-				realtimeError(b.client, "send_failed", "Could not send realtime input.")
+			switch {
+			case errors.Is(err, store.ErrQuota):
+				b.fail("budget_exceeded", "Daily realtime budget exhausted.")
+			case errors.Is(err, store.ErrInvalid):
+				b.fail("invalid_request", "Unsupported realtime input.")
+			case err != nil:
+				b.fail("send_failed", "Could not send realtime input.")
 				return
+			case f.Type == "audio" && f.PCM16B64 != "" || f.Type == "tool_result" || f.Type == "text" && f.Text != "" ||
+				f.Type == "input_audio_buffer.append" && f.Audio != "" || f.Type == "response.create" || f.Type == "conversation.item.create":
+				idle.Reset(timeout)
 			}
 		case e, ok := <-events:
 			if !ok {
-				realtimeError(b.client, "disconnected", "Realtime provider disconnected.")
+				b.fail("disconnected", "Realtime provider disconnected.")
 				return
 			}
 			if e.Type == "error" {
-				msg := strings.ReplaceAll(e.Error.Message, key, "[redacted]")
-				log.Printf("gateway realtime upstream_error type=%q code=%q message=%q", e.Error.Type, e.Error.Code, msg)
+				clean := func(val string) string { return strings.ReplaceAll(val, b.cfg.APIKey, "[redacted]") }
+				log.Printf("gateway realtime upstream_error type=%q code=%q message=%q", clean(e.Error.Type), clean(e.Error.Code), clean(e.Error.Message))
+				b.fail("provider_error", "The realtime provider rejected the request.")
+				return
 			}
-			out := b.translate(e)
-			if out.Type == "" {
+			if !e.safe(b.cfg.APIKey) {
+				b.fail("provider_error", "Unsafe realtime provider response.")
+				return
+			}
+			send, err := b.track(&e)
+			if err != nil {
+				if errors.Is(err, store.ErrQuota) {
+					realtimeWrite(b.up, qwenMessage{"type": "response.cancel"})
+					b.fail("budget_exceeded", "Daily realtime budget exhausted.")
+				} else {
+					b.fail("provider_error", "Could not account for realtime response.")
+				}
+				return
+			}
+			if !send {
 				continue
 			}
-			// A misconfigured upstream could echo credentials outside its error envelope.
-			if strings.Contains(out.Text, key) || strings.Contains(out.PCM16B64, key) ||
-				strings.Contains(out.Arguments, key) || strings.Contains(out.CallID, key) || strings.Contains(out.Name, key) {
-				realtimeError(b.client, "provider_error", "Unsafe realtime provider response.")
-				return
-			}
-			if out.Type == "audio_delta" || out.Type == "tool_call" {
+			if e.Type == "response.audio.delta" || e.Type == "response.function_call_arguments.done" {
 				idle.Reset(timeout)
 			}
-			if realtimeWrite(b.client, out) != nil || out.Type == "error" {
-				return
+			if b.openAI {
+				if out := b.openAIEvent(e); out != nil && realtimeWrite(b.client, out) != nil {
+					return
+				}
+			} else if out := b.translate(e); out.Type != "" {
+				if realtimeWrite(b.client, out) != nil || out.Type == "error" {
+					return
+				}
 			}
 		}
 	}
+}
+
+func (e qwenEvent) safe(key string) bool {
+	for _, value := range []string{e.Session.ID, e.Response.ID, e.Response.Status, e.ResponseID, e.ItemID, e.CallID, e.Name, e.Arguments, e.Delta, e.Transcript} {
+		if strings.Contains(value, key) {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *realtimeBridge) reserve() (*realtimeResponse, error) {
+	// A long-lived lease must not keep an old unlimited cap after an
+	// administrator enables a budget.
+	current, err := b.db.Realtime()
+	if err != nil {
+		return nil, err
+	}
+	if !current.Enabled || current.APIKey == "" {
+		return nil, store.ErrQuota
+	}
+	r := &realtimeResponse{id: uuid.NewString()}
+	err = b.db.ReserveRealtime(b.ctx, b.sessionID, r.id, b.userID, time.Now().UTC().Format(time.DateOnly), b.cfg.Model, current.DailyBudgetMicros, b.rates.HoldMicros())
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// The legacy protocol bundles one context or commit frame with a create.
+// OpenAI sends each separately. In either case acquire the hold before
+// forwarding any part of a generation request.
+func (b *realtimeBridge) create(legacyInput qwenMessage) error {
+	var r *realtimeResponse
+	// A client commit consumes that buffer without generating a reply.
+	// Reuse its VAD hold for the explicit create that follows.
+	committed := legacyInput["type"] == "input_audio_buffer.commit" || b.openAI && !b.audioSent
+	if committed && b.vadHold != nil {
+		r, b.vadHold = b.vadHold, nil
+	} else {
+		var err error
+		r, err = b.reserve()
+		if err != nil {
+			return err
+		}
+	}
+	if legacyInput != nil {
+		if err := realtimeWrite(b.up, legacyInput); err != nil {
+			return err
+		}
+	}
+	b.pending = append(b.pending, r)
+	return realtimeWrite(b.up, qwenMessage{"type": "response.create"})
+}
+
+func (b *realtimeBridge) audio(data string) error {
+	if data == "" {
+		return nil
+	}
+	// Server VAD can initiate a response without an explicit create. Gate
+	// the first audio packet before the provider can start such a turn.
+	if b.vad && b.vadHold == nil {
+		r, err := b.reserve()
+		if err != nil {
+			return err
+		}
+		b.vadHold = r
+	}
+	b.audioSent = true
+	return realtimeWrite(b.up, qwenMessage{"type": "input_audio_buffer.append", "audio": data})
+}
+
+func (b *realtimeBridge) image(data string) error {
+	if !b.audioSent || data == "" || time.Since(b.lastImage) < b.imageInterval {
+		return nil
+	}
+	b.lastImage = time.Now()
+	return realtimeWrite(b.up, qwenMessage{"type": "input_image_buffer.append", "image": data})
+}
+
+func (b *realtimeBridge) cancelResponse(id string) error {
+	b.generation++
+	if id == "" {
+		id = b.responseID
+	}
+	if r := b.responses[id]; r != nil && !r.done {
+		r.canceled = true
+	} else if len(b.pending) > 0 {
+		b.pending[0].canceled = true
+	} else if b.vadHold != nil {
+		b.vadHold.canceled = true
+	}
+	return realtimeWrite(b.up, qwenMessage{"type": "response.cancel"})
+}
+
+// Bind in send order. A response can finish after cancellation or after a
+// newer response starts, so settlement must precede any playback filtering.
+func (b *realtimeBridge) track(e *qwenEvent) (bool, error) {
+	switch e.Type {
+	case "input_audio_buffer.committed":
+		// The client may already have appended audio for the next turn.
+		if b.commitAcks > 0 {
+			b.commitAcks--
+			return false, nil
+		}
+		b.audioSent = false
+		if b.vadHold != nil {
+			b.pending = append(b.pending, b.vadHold)
+			b.vadHold = nil
+		}
+	case "response.created", "response.done":
+		id := e.Response.ID
+		if id == "" {
+			id = e.ResponseID
+		}
+		if id == "" {
+			id = b.responseID
+		}
+		if id == "" {
+			return false, store.ErrInvalid
+		}
+		r := b.responses[id]
+		if r == nil {
+			switch {
+			case len(b.pending) > 0:
+				r, b.pending = b.pending[0], b.pending[1:]
+			case b.vadHold != nil:
+				r, b.vadHold = b.vadHold, nil
+			default:
+				// Provider-initiated turn without a preceding commit.
+				var err error
+				r, err = b.reserve()
+				if err != nil {
+					return false, err
+				}
+			}
+			if err := b.db.BindRealtimeResponse(b.ctx, b.sessionID, r.id, id); err != nil {
+				return false, err
+			}
+			r.id = id
+			b.responses[id] = r
+			b.responseID = id
+		} else if r.done || e.Type == "response.created" {
+			return false, nil
+		}
+		e.Response.ID = id
+		if e.Type == "response.done" {
+			if err := b.db.SettleRealtime(b.ctx, b.sessionID, id, b.rates.CostMicros(e.Response.Usage), b.rates.Version); err != nil {
+				return false, err
+			}
+			r.done = true
+			if r.canceled {
+				e.Response.Status = "cancelled"
+				return b.openAI, nil
+			}
+		}
+	case "response.audio.delta", "response.audio_transcript.delta", "response.text.delta", "response.function_call_arguments.done":
+		if e.ResponseID == "" {
+			e.ResponseID = b.responseID
+		}
+		if r := b.responses[e.ResponseID]; r != nil && (r.done || r.canceled) {
+			return false, nil
+		}
+		if !b.openAI && b.responseID != "" && e.ResponseID != b.responseID {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (b *realtimeBridge) forward(f contract.RealtimeClientFrame) error {
 	var item qwenMessage
 	switch f.Type {
 	case "audio":
-		if f.PCM16B64 == "" {
-			return nil
-		}
-		b.audioSent = true
-		return realtimeWrite(b.up, qwenMessage{"type": "input_audio_buffer.append", "audio": f.PCM16B64})
+		return b.audio(f.PCM16B64)
 	case "image":
-		if !b.audioSent || f.JPEGB64 == "" || time.Since(b.lastImage) < b.imageInterval {
-			return nil
-		}
-		b.lastImage = time.Now()
-		return realtimeWrite(b.up, qwenMessage{"type": "input_image_buffer.append", "image": f.JPEGB64})
+		return b.image(f.JPEGB64)
 	case "cancel":
-		b.generation++
-		b.canceled = true
-		return realtimeWrite(b.up, qwenMessage{"type": "response.cancel"})
+		return b.cancelResponse("")
 	case "commit":
-		b.audioSent = false
-		if err := realtimeWrite(b.up, qwenMessage{"type": "input_audio_buffer.commit"}); err != nil {
+		if err := b.create(qwenMessage{"type": "input_audio_buffer.commit"}); err != nil {
 			return err
 		}
+		b.audioSent = false
+		b.commitAcks++
+		return nil
 	case "text":
 		item = qwenMessage{"type": "message", "role": "user", "content": []qwenMessage{{"type": "input_text", "text": f.Text}}}
 	case "tool_result":
@@ -348,55 +621,29 @@ func (b *realtimeBridge) forward(f contract.RealtimeClientFrame) error {
 	default:
 		return store.ErrInvalid
 	}
-	if item != nil {
-		if err := realtimeWrite(b.up, qwenMessage{"type": "conversation.item.create", "item": item}); err != nil {
-			return err
-		}
-	}
-	return realtimeWrite(b.up, qwenMessage{"type": "response.create"})
+	return b.create(qwenMessage{"type": "conversation.item.create", "item": item})
 }
 
 func (b *realtimeBridge) translate(e qwenEvent) contract.RealtimeServerFrame {
 	var out contract.RealtimeServerFrame
 	switch e.Type {
-	case "input_audio_buffer.committed":
-		b.audioSent = false
 	case "input_audio_buffer.speech_started":
 		out.Type = "speech_started"
 	case "input_audio_buffer.speech_stopped":
 		out.Type = "speech_stopped"
 	case "conversation.item.input_audio_transcription.completed":
 		out.Type, out.Text, out.Final = "user_transcript", e.Transcript, true
-	case "error":
-		out.Type, out.Code, out.Message = "error", "provider_error", "The realtime provider rejected the request."
-	case "response.created":
-		if !b.canceled || e.Response.ID == "" || e.Response.ID != b.responseID {
-			b.responseID, b.canceled = e.Response.ID, false
-		}
-	default:
-		id := e.ResponseID
-		if id == "" {
-			id = e.Response.ID
-		}
-		if b.canceled || (id != "" && b.responseID != "" && id != b.responseID) {
-			return out
-		}
-		if id != "" {
-			b.responseID = id
-		}
-		switch e.Type {
-		case "response.audio.delta":
-			out.Type, out.PCM16B64, out.SampleRate, out.Generation = "audio_delta", e.Delta, 24000, b.generation
-		case "response.audio_transcript.delta", "response.text.delta":
-			out.Type, out.Text, out.Generation = "text_delta", e.Delta, b.generation
-		case "response.function_call_arguments.done":
-			out.Type, out.CallID, out.Name, out.Arguments = "tool_call", e.CallID, e.Name, e.Arguments
-		case "response.done":
-			if e.Response.Status == "failed" {
-				out.Type, out.Code, out.Message = "error", "response_failed", "The realtime response failed."
-			} else {
-				out.Type, out.Generation = "response_done", b.generation
-			}
+	case "response.audio.delta":
+		out.Type, out.PCM16B64, out.SampleRate, out.Generation = "audio_delta", e.Delta, 24000, b.generation
+	case "response.audio_transcript.delta", "response.text.delta":
+		out.Type, out.Text, out.Generation = "text_delta", e.Delta, b.generation
+	case "response.function_call_arguments.done":
+		out.Type, out.CallID, out.Name, out.Arguments = "tool_call", e.CallID, e.Name, e.Arguments
+	case "response.done":
+		if e.Response.Status == "failed" {
+			out.Type, out.Code, out.Message = "error", "response_failed", "The realtime response failed."
+		} else {
+			out.Type, out.Generation = "response_done", b.generation
 		}
 	}
 	return out
