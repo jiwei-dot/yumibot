@@ -21,6 +21,13 @@ jobs:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Shell syntax
+        run: |
+          if [ -f scripts/deploy-live.sh ]; then bash -n scripts/deploy-live.sh; fi
+          sh -n docker/chrome-wrapper.sh
 
       - uses: actions/setup-go@v7
         with:
@@ -33,34 +40,33 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: ASR protocol, silence, non-speech and continuous streaming
+        run: |
+          python3 -m pip install --quiet --only-binary=:all: numpy==2.5.4
+          python3 -m unittest discover -s services/asr -v
+
+      - name: Yumi Live Bench build and fixture syntax
+        run: |
+          python3 -m py_compile scripts/live-bench/bench_site.py
+          CGO_ENABLED=0 go build ./scripts/live-bench
+
       - name: Build and test web UI
         working-directory: web
         run: |
-          npm ci
+          npm ci --no-audit --no-fund
           npm run build
-          node --test tests/*.test.mjs
+          npm test
 
-      - name: Architecture boundaries
-        run: go test -v ./internal/archcheck/...
-
-      - name: Harness completeness matrix
-        run: go test -v ./internal/server -run TestAllHarnessesEndToEndMatrix
-
-      - name: Live GUI Agent red-line & telemetry gates
-        run: go test -v ./internal/live/...
-
-      - name: Local ASR protocol & contract tests
-        run: |
-          python3 -m pip install --quiet numpy
-          python3 -m unittest discover -s services/asr -v
-
-      - name: Yumi Live Bench build & fixture check
-        run: |
-          python3 -m py_compile scripts/live-bench/bench_site.py
-          go build -o /tmp/live-bench ./scripts/live-bench
-
-      - name: Go test
-        run: go test ./...
+      # Go deduplicates overlapping package patterns in a single invocation.
+      - name: Go tests including Live, harness matrix and architecture boundaries
+        run: >-
+          go test -v ./internal/live/... ./internal/control/... ./internal/store/...
+          ./internal/gateway/... ./internal/server/... ./internal/archcheck/...
+          ./cmd/turn-runner/... ./...
 
       - name: Go race tests
         run: CGO_ENABLED=1 go test -race ./...

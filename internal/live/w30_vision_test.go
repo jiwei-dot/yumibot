@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,6 +185,56 @@ func TestVisionProxyTimeouts(t *testing.T) {
 	}
 	if transport.ResponseHeaderTimeout != 6*time.Second || proxyClient.Timeout != 12*time.Second {
 		t.Fatalf("vision timeouts: headers %v, total %v", transport.ResponseHeaderTimeout, proxyClient.Timeout)
+	}
+}
+
+func TestVisionSingleClickVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantCalls int
+	}{
+		{"changed", 1},
+		{"unchanged then changed", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				prompt, _ := modelInput(t, r)
+				switch calls.Add(1) {
+				case 1:
+					tool(w, `{"actions":[{"action":"click","x":110,"y":80}],"label":"设置","done":true}`)
+				case 2:
+					if !strings.Contains(prompt, `"screenChanged":false`) {
+						t.Errorf("retry missing unchanged observation: %s", prompt)
+					}
+					tool(w, `{"actions":[{"action":"click","x":120,"y":80}],"label":"设置","done":true}`)
+				default:
+					t.Error("unexpected verification call")
+					tool(w, `{"action":"done"}`)
+				}
+			})
+			f := newFixture(t, Config{ProxyURL: addr}, "")
+			f.hash = func(int64) string {
+				if len(f.actions) < tc.wantCalls {
+					return "home"
+				}
+				return "settings"
+			}
+			c := f.dial(t)
+			readUntil(t, c, "idle")
+			send(t, c, "utterance", "点击「设置」")
+			readUntil(t, c, "idle")
+			m := lastTurn(t)
+			if int(calls.Load()) != tc.wantCalls || m.VisionCalls != tc.wantCalls || m.DoneReason != "verified_final" ||
+				m.AppliedActions != tc.wantCalls || m.UnchangedBatches != tc.wantCalls-1 {
+				t.Fatalf("calls=%d, metrics=%+v", calls.Load(), m)
+			}
+			for range tc.wantCalls {
+				if a := receive(t, f.actions); a.Kind != contract.DesktopClick {
+					t.Fatalf("expected click, got %+v", a)
+				}
+			}
+		})
 	}
 }
 
