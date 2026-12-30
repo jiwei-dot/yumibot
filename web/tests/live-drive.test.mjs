@@ -333,45 +333,101 @@ test("Live Voice in Desktop Theater", async t => {
   const annotations = () => slot("desktop-annotations")
   const reply = () => byName("Desktop reply")
 
-  const lock = () => byName("Voiceprint lock")
+  const promptKey = "yumibot.live.voiceprintPromptDismissed"
+  const discovery = /屏蔽周围人声 · 读一句话永久生效/
+  const menu = () => key(byName("Computer actions"), "Enter")
+  async function chooseVoiceprint(label) {
+    await menu()
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find(node => node.textContent === label)
+    assert.ok(item, label)
+    await press(item)
+  }
+  function minimalistBar() {
+    assert.equal(byName("Voiceprint lock"), null)
+    assert.equal(bar().querySelector('[aria-haspopup="menu"]'), null)
+    assert.deepEqual([...byName("Live Voice").parentElement.querySelectorAll("button")].map(b => b.ariaLabel),
+      ["Live Voice", "Enable voice output", "Chat"])
+  }
   const available = { type: "voiceprint", voiceprint_available: true }
   const locked = { type: "voiceprint", voiceprint_enrolled: true, voiceprint_enabled: true, voiceprint_enrolling: false }
-  const guidance = /请自然说一句 3 秒左右的话，锁定你的声音…/
+  const guidance = /「你好小鱼，帮我打开今天的浏览器」/
+
+  await t.test("first-time setup requires an active microphone and dismissal survives remounting", async t => {
+    const first = await mount(t)
+    const socket = await first.start(true, false)
+    await socket.receive(available)
+    assert.doesNotMatch(bar().textContent, discovery)
+    minimalistBar()
+    await toggle()
+    assert.match(bar().textContent, discovery)
+    await press(byName("关闭声纹设置提示"))
+    assert.doesNotMatch(bar().textContent, discovery)
+    assert.equal(localStorage.getItem(promptKey), "true")
+    await first.unmount()
+    const second = await mount(t)
+    await (await second.start()).receive(available)
+    assert.doesNotMatch(bar().textContent, discovery)
+    localStorage.removeItem(promptKey)
+  })
+
+  await t.test("one-step setup clears stale notices and keeps the retry in the enrollment card", async t => {
+    const { start } = await mount(t)
+    const socket = await start()
+    await socket.receive(available)
+    await socket.receive({ type: "notice", text: "旧提示" })
+    await press(action("设置"))
+    assert.deepEqual(socket.sent.at(-1), { type: "voiceprint_enroll" })
+    assert.doesNotMatch(bar().textContent, /旧提示|屏蔽周围人声/)
+    assert.match(bar().textContent, /只需设置一次，请朗读：/)
+    assert.match(bar().textContent, guidance)
+    const status = () => bar().querySelector('[role="status"]').textContent
+    assert.equal(status(), "正在聆听，读完自动完成…")
+    const retry = "没听清，请完整朗读「你好小鱼，帮我打开今天的浏览器」"
+    await socket.receive({ type: "notice", text: retry, done: false })
+    assert.equal(status(), retry)
+    assert.equal(bar().querySelectorAll('[role="status"]').length, 1)
+    await press(byName("取消声纹录入"))
+    assert.deepEqual(socket.sent.at(-1), { type: "voiceprint_toggle", enabled: false })
+    assert.doesNotMatch(bar().textContent, guidance)
+    await press(action("设置"))
+    await socket.receive(locked)
+    assert.doesNotMatch(bar().textContent, /屏蔽周围人声|朗读/)
+    minimalistBar()
+    assert.equal(localStorage.getItem(promptKey), "true")
+    await socket.receive({ type: "voiceprint", voiceprint_enrolled: false, voiceprint_enabled: false })
+    assert.doesNotMatch(bar().textContent, discovery)
+  })
 
   await t.test("voiceprint is hidden without a model and one click starts capture and enrollment", async t => {
     const { start, requests, feed } = await mount(t)
     const socket = await start(true, false)
-    assert.equal(lock(), null)
+    minimalistBar()
     await socket.receive({ type: "voiceprint", voiceprint_available: false })
-    assert.equal(lock(), null)
+    assert.doesNotMatch(bar().textContent, discovery)
     await socket.receive(available)
-    assert.equal(byName("Live Voice").nextElementSibling, lock())
-    assert.equal(lock().title, "只听我说话（首次 3 秒锁定声纹）")
-    assert.equal(lock().dataset.variant, "ghost")
+    assert.doesNotMatch(bar().textContent, discovery)
     assert.equal(requests.length, 0)
     await socket.receive({ type: "state", state: "acting" })
     await socket.receive(drawing)
     await socket.receive(answer)
-    await press(lock())
+    await chooseVoiceprint("设置「只听我说话」")
     assert.deepEqual(requests, [{ audio: controls }])
     assert.equal(byName("Live Voice").getAttribute("aria-pressed"), "true")
     assert.deepEqual(socket.sent.slice(1), [
       { type: "set_mode", hands_free: true, voice_out: false }, { type: "voiceprint_enroll" }, continuous,
     ])
     assert.match(bar().textContent, guidance)
-    assert.ok(lock().disabled)
+    assert.ok(byName("取消声纹录入"))
     await feed(160, 0.25)
     assert.ok(parseFloat(slot("waveform").firstElementChild.style.height) > 3)
     await socket.receive(locked)
     assert.doesNotMatch(bar().textContent, guidance)
-    assert.equal(lock().getAttribute("aria-pressed"), "true")
-    assert.equal(lock().dataset.variant, "secondary")
-    assert.equal(lock().title, "声纹锁已开启 · 只听我说话（点击暂停）")
+    minimalistBar()
     assert.ok(byName("Stop action"))
     assert.match(annotations().textContent, /两个重点/)
     assert.equal(reply().textContent, answer.text)
     await socket.receive({ type: "voiceprint", voiceprint_available: false })
-    assert.equal(lock(), null)
+    minimalistBar()
   })
 
   await t.test("voiceprint menu pauses, resumes, recalibrates and clears without interrupting work", async t => {
@@ -380,25 +436,17 @@ test("Live Voice in Desktop Theater", async t => {
     await socket.receive({ type: "state", state: "acting" })
     await socket.receive({ ...locked, voiceprint_available: true })
     const before = socket.sent.length
-    async function choose(label) {
-      await key(lock(), "Enter")
-      const item = [...document.querySelectorAll('[role="menuitem"]')].find(node => node.textContent === label)
-      assert.ok(item, label)
-      await press(item)
-      assert.ok(byName("Stop action"))
-    }
-    await choose("暂停声纹锁")
+    await chooseVoiceprint("只听我说话：已开启")
     await socket.receive({ type: "voiceprint", voiceprint_enabled: false })
-    assert.equal(lock().title, "声纹锁已暂停（点击开启）")
-    assert.equal(lock().getAttribute("aria-pressed"), "false")
-    await choose("开启声纹锁")
+    await chooseVoiceprint("只听我说话：已关闭")
     await socket.receive(locked)
-    await choose("重新校准 3 秒")
+    await chooseVoiceprint("重新录制声纹")
     assert.match(bar().textContent, guidance)
     await socket.receive(locked)
-    await choose("清除声纹")
+    await chooseVoiceprint("清除声纹")
     await socket.receive({ type: "voiceprint", voiceprint_enrolled: false, voiceprint_enabled: false })
-    assert.equal(lock().title, "只听我说话（首次 3 秒锁定声纹）")
+    assert.ok(byName("Stop action"))
+    assert.doesNotMatch(bar().textContent, discovery)
     assert.equal(requests.length, 1)
     assert.deepEqual(socket.sent.slice(before), [
       { type: "voiceprint_toggle", enabled: false }, { type: "voiceprint_toggle", enabled: true },
@@ -407,12 +455,14 @@ test("Live Voice in Desktop Theater", async t => {
   })
 
   await t.test("canceling voiceprint enrollment leaves a pending desktop confirmation intact", async t => {
+    localStorage.removeItem(promptKey)
     const { start } = await mount(t)
     const socket = await start()
     await socket.receive({ type: "ask", ask_kind: "confirm", action_id: "send", text: "确认发送吗？" })
     await socket.receive(available)
+    assert.doesNotMatch(bar().textContent, discovery)
     const before = socket.sent.length
-    await press(lock())
+    await chooseVoiceprint("设置「只听我说话」")
     await socket.receive({ type: "voiceprint", voiceprint_enrolling: true })
     await press(byName("取消声纹录入"))
     assert.doesNotMatch(bar().textContent, guidance)
@@ -429,13 +479,13 @@ test("Live Voice in Desktop Theater", async t => {
     await socket.receive(available)
     const getUserMedia = media.getUserMedia
     media.getUserMedia = async () => { throw new DOMException("Denied", "NotAllowedError") }
-    await press(lock())
+    await chooseVoiceprint("设置「只听我说话」")
     assert.match(bar().textContent, /Microphone access denied/)
     assert.doesNotMatch(bar().textContent, guidance)
     assert.equal(byName("Live Voice").getAttribute("aria-pressed"), "false")
     assert.deepEqual(socket.sent.at(-2), { type: "voiceprint_toggle", enabled: false })
     media.getUserMedia = getUserMedia
-    await press(lock())
+    await chooseVoiceprint("设置「只听我说话」")
     assert.match(bar().textContent, guidance)
     assert.doesNotMatch(bar().textContent, /Microphone access denied/)
   })
@@ -446,7 +496,7 @@ test("Live Voice in Desktop Theater", async t => {
     await toggle()
     await socket.receive({ ...locked, voiceprint_available: true })
     const before = socket.sent.length
-    await key(lock(), "Enter")
+    await menu()
     await space(find('[role="menuitem"]'))
     await release()
     assert.deepEqual(socket.sent.slice(before), [{ type: "voiceprint_toggle", enabled: false }])

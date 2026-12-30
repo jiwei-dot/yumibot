@@ -156,6 +156,28 @@ test("mounted cloud computer", async t => {
     assert.equal(RFB.clients.length, 1)
   })
 
+  await t.test("Computer actions groups available voiceprint controls above reset and disables them during enrollment", async t => {
+    const { DesktopDock } = await server.ssrLoadModule("/src/components/sandbox/DesktopDock.tsx")
+    const app = createRoot(find("#root"))
+    t.after(() => act(async () => app.unmount()))
+    async function menu(state) {
+      const voiceprint = state && { state }
+      await act(async () => app.render(createElement(DesktopDock, { vnc: {}, voiceprint })))
+      if (!find('[role="menu"]')) await key(byName("Computer actions"), "Enter")
+      return [...find('[role="menu"]').querySelectorAll('[role="menuitem"],[role="separator"]')].map(el => el.textContent.trim())
+    }
+    assert.deepEqual(await menu(), ["Reset computer"])
+    assert.deepEqual(await menu({ available: false }), ["Reset computer"])
+    assert.deepEqual(await menu({ available: true }), ["设置「只听我说话」", "", "Reset computer"])
+    const state = { available: true, enrolled: true, enabled: true }
+    assert.deepEqual(await menu(state), ["只听我说话：已开启", "重新录制声纹", "清除声纹", "", "Reset computer"])
+    await menu({ ...state, enabled: false, enrolling: true })
+    for (const label of ["只听我说话：已关闭", "重新录制声纹", "清除声纹"]) {
+      assert.equal(item(label).getAttribute("aria-disabled"), "true")
+    }
+    assert.equal(item("Reset computer").hasAttribute("aria-disabled"), false)
+  })
+
   await t.test("reset confirms, restores menu focus, and drops VNC before resetting", async t => {
     const { client } = await mount(t)
     client.canvas.toDataURL = () => jpeg

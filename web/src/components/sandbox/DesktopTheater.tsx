@@ -61,7 +61,8 @@ export function DesktopTheater({ stage, setCopilotHost, chatPhase = "ready", sni
           <IridescentViewport phase={visual.phase} />
         </>}
         <div hidden={snipping}>
-          <DesktopDock {...actions} reset={reset} vnc={vnc} busy={!!stage.busy} snip={() => setSnipping(true)} />
+          <DesktopDock {...actions} reset={reset} vnc={vnc} busy={!!stage.busy} snip={() => setSnipping(true)}
+            voiceprint={{ state: live.voiceprint, enroll: live.enrollVoiceprint, toggle: live.toggleVoiceprint, clear: live.clearVoiceprint }} />
         </div>
         <div ref={capsule} hidden={snipping}
           className="pointer-events-none absolute inset-x-3 bottom-[calc(env(safe-area-inset-bottom,0px)+clamp(4.25rem,8dvh,5rem))] z-10 mx-auto max-w-md">

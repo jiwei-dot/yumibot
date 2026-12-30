@@ -3,7 +3,8 @@ import { Lock, LockOpen, MoreHorizontal, PictureInPicture2, RefreshCw, RotateCcw
 import type { Sandbox } from "@/api/types"
 import { Button } from "@/components/ui/button"
 import { Confirm } from "@/components/ui/confirm"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import type { LiveDrive } from "./useLiveDrive"
 import type { Vnc } from "./useVnc"
 
 export interface DockActions {
@@ -13,9 +14,19 @@ export interface DockActions {
   exit: () => void
 }
 
-type Props = DockActions & { vnc: Vnc; busy: boolean; snip: () => void }
+type Props = DockActions & {
+  vnc: Vnc
+  busy: boolean
+  snip: () => void
+  voiceprint?: {
+    state: LiveDrive["voiceprint"]
+    enroll: () => void
+    toggle: () => void
+    clear: () => void
+  }
+}
 
-export function DesktopDock({ state, vnc, busy, snip, reset, minimize, exit }: Props) {
+export function DesktopDock({ state, vnc, busy, snip, reset, minimize, exit, voiceprint }: Props) {
   const [confirm, setConfirm] = useState(false)
   const menu = useRef<HTMLButtonElement>(null)
   const connected = vnc.connection === "connected"
@@ -43,6 +54,18 @@ export function DesktopDock({ state, vnc, busy, snip, reset, minimize, exit }: P
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" onCloseAutoFocus={event => { if (confirm) event.preventDefault() }}>
+          {voiceprint?.state.available && <>
+            {voiceprint.state.enrolled ? <>
+              <DropdownMenuItem disabled={voiceprint.state.enrolling} onSelect={voiceprint.toggle}>
+                {voiceprint.state.enabled ? "只听我说话：已开启" : "只听我说话：已关闭"}
+              </DropdownMenuItem>
+              <DropdownMenuItem disabled={voiceprint.state.enrolling} onSelect={voiceprint.enroll}>重新录制声纹</DropdownMenuItem>
+              <DropdownMenuItem disabled={voiceprint.state.enrolling} onSelect={voiceprint.clear} variant="destructive">清除声纹</DropdownMenuItem>
+            </> : (
+              <DropdownMenuItem disabled={voiceprint.state.enrolling} onSelect={voiceprint.enroll}>设置「只听我说话」</DropdownMenuItem>
+            )}
+            <DropdownMenuSeparator />
+          </>}
           <DropdownMenuItem variant="destructive" onSelect={() => setConfirm(true)}>
             <RotateCcw /> Reset computer
           </DropdownMenuItem>

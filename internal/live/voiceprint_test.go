@@ -51,19 +51,20 @@ func serveSpeaker(t *testing.T, available bool) (string, <-chan speakerPeer) {
 	return addr, peers
 }
 
-func (p speakerPeer) expect(t *testing.T, kind string, vector []float32) {
+func (p speakerPeer) expect(t *testing.T, kind string, vector []float32) speakerCommand {
 	t.Helper()
 	cmd := receive(t, p.commands)
 	if cmd.Type != kind || !slices.Equal(cmd.Embedding, vector) ||
 		kind == "set_speaker" && (cmd.Enabled == nil || *cmd.Enabled != (vector != nil)) {
 		t.Fatalf("expected %s, received %s with %d dimensions", kind, cmd.Type, len(cmd.Embedding))
 	}
+	return cmd
 }
 
-func (p speakerPeer) enrolled(t *testing.T, vector []float32) {
+func (p speakerPeer) enrolled(t *testing.T, attempt speakerCommand, vector []float32) {
 	t.Helper()
 	if err := p.WriteJSON(map[string]any{"type": "speaker_enrolled", "ok": vector != nil,
-		"embedding": vector, "text": "private-calibration"}); err != nil {
+		"enrollment_id": attempt.EnrollmentID, "embedding": vector, "text": "private-calibration"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -77,7 +78,7 @@ func readVoiceEvent(t *testing.T, c *websocket.Conn, kind string) contract.LiveS
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, forbidden := range []string{"embedding", "0.1234567", "private-calibration", "speaker_enrolled"} {
+		for _, forbidden := range []string{"embedding", "0.1234567", "private-calibration", "speaker_enrolled", "enrollment_id"} {
 			if bytes.Contains(raw, []byte(forbidden)) {
 				t.Fatal("private speaker data reached the browser")
 			}
@@ -170,29 +171,47 @@ func TestVoiceprintAccountLockAndActiveVision(t *testing.T) {
 		p := receive(t, peers)
 		checkVoiceState(t, c, true, false, false, false)
 		send(t, c, "voiceprint_enroll", "")
-		p.expect(t, "enroll_speaker", nil)
+		first := p.expect(t, "enroll_speaker", nil)
 		checkVoiceState(t, c, true, false, false, true)
-		writeEvent(t, c, contract.LiveClientEvent{Type: "audio_start", UtteranceID: "calibration"})
+		writeEvent(t, c, contract.LiveClientEvent{Type: "audio_start", Mode: "continuous", UtteranceID: "stream"})
 		p.expect(t, "start", nil)
-		send(t, c, "audio_commit", "")
-		p.expect(t, "commit", nil)
-		p.enrolled(t, nil)
-		p.expect(t, "set_speaker", nil)
-		checkVoiceState(t, c, true, false, false, false)
-		if ev := readVoiceEvent(t, c, "notice"); ev.Text != "说话太短，请自然说一句 3 秒左右的话" {
+		p.enrolled(t, first, nil)
+		retry := p.expect(t, "enroll_speaker", nil)
+		checkVoiceState(t, c, true, false, false, true)
+		if ev := readVoiceEvent(t, c, "notice"); ev.Text != "没听清，请完整朗读「你好小鱼，帮我打开今天的浏览器」" {
 			t.Fatal(ev.Text)
 		}
+		if ev := readVoiceEvent(t, c, "state"); ev.ListenState != "listening" {
+			t.Fatal(ev.ListenState)
+		}
 		checkStored(false, false)
-		writeEvent(t, c, contract.LiveClientEvent{Type: "audio_start", Mode: "continuous", UtteranceID: "stream"})
-		p.expect(t, "reset", nil)
-		p.expect(t, "start", nil)
-		send(t, c, "voiceprint_enroll", "")
-		p.expect(t, "enroll_speaker", nil)
-		checkVoiceState(t, c, true, false, false, true)
-		p.enrolled(t, vector)
+		speechPeer{p.Conn, "stream"}.result(t, "往下滚", true)
+		p.enrolled(t, retry, vector)
 		p.expect(t, "set_speaker", vector)
 		checkVoiceState(t, c, true, true, true, false)
-		if ev := readVoiceEvent(t, c, "notice"); ev.Text != "已锁定你的声纹" {
+		if ev := readVoiceEvent(t, c, "notice"); ev.Text != "已记住你的声音，以后只听你的指令" {
+			t.Fatal(ev.Text)
+		}
+		checkStored(true, true)
+
+		// Canceling a re-recording restores the existing lock without changing SQLite.
+		send(t, c, "voiceprint_enroll", "")
+		canceled := p.expect(t, "enroll_speaker", nil)
+		checkVoiceState(t, c, true, true, true, true)
+		writeEvent(t, c, contract.LiveClientEvent{Type: "voiceprint_toggle", Enabled: new(false)})
+		p.expect(t, "cancel_enroll", nil)
+		p.expect(t, "set_speaker", vector)
+		checkVoiceState(t, c, true, true, true, false)
+		checkStored(true, true)
+
+		send(t, c, "voiceprint_enroll", "")
+		current := p.expect(t, "enroll_speaker", nil)
+		checkVoiceState(t, c, true, true, true, true)
+		p.enrolled(t, canceled, vector)      // Delayed result from the canceled attempt.
+		p.enrolled(t, current, []float32{1}) // Invalid dimension fails storage.
+		p.expect(t, "set_speaker", vector)
+		checkVoiceState(t, c, true, true, true, false)
+		if ev := readVoiceEvent(t, c, "notice"); ev.Text != "声纹未保存，请重试" {
 			t.Fatal(ev.Text)
 		}
 		checkStored(true, true)
@@ -240,6 +259,33 @@ func TestVoiceprintAccountLockAndActiveVision(t *testing.T) {
 		t.Fatal("vision did not finish on its original epoch")
 	}
 	readUntil(t, c, "idle")
+}
+
+func TestVoiceprintCancelBeforeFirstEnrollment(t *testing.T) {
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	asr, peers := serveSpeaker(t, true)
+	f := newFixture(t, Config{ASRURL: asr, Voiceprints: db}, "")
+	c := f.dial(t)
+	p := receive(t, peers)
+	checkVoiceState(t, c, true, false, false, false)
+	writeEvent(t, c, contract.LiveClientEvent{Type: "audio_start", Mode: "continuous", UtteranceID: "mic"})
+	p.expect(t, "start", nil)
+	send(t, c, "voiceprint_enroll", "")
+	attempt := p.expect(t, "enroll_speaker", nil)
+	checkVoiceState(t, c, true, false, false, true)
+	writeEvent(t, c, contract.LiveClientEvent{Type: "voiceprint_toggle", Enabled: new(false)})
+	p.expect(t, "cancel_enroll", nil)
+	p.expect(t, "set_speaker", nil)
+	checkVoiceState(t, c, true, false, false, false)
+	p.enrolled(t, attempt, nil)
+	speechPeer{p.Conn, "mic"}.result(t, "往下滚", true)
+	if action := receive(t, f.actions); action.DeltaY != 5 {
+		t.Fatal(action)
+	}
 }
 
 func TestVoiceprintUnavailable(t *testing.T) {

@@ -147,13 +147,13 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   function enrollVoiceprint() {
     if (view.muted) toggleMute()
     send({ type: "voiceprint_enroll" })
-    update({ voiceprint: { ...view.voiceprint, enrolling: true } })
+    update({ notice: null, error: "", voiceprint: { ...view.voiceprint, enrolling: true } })
   }
   function toggleVoiceprint() {
     const { enrolled, enabled, enrolling } = view.voiceprint
     if (!enrolled && !enrolling) return enrollVoiceprint()
     send({ type: "voiceprint_toggle", enabled: !enrolling && !enabled })
-    if (enrolling) update({ voiceprint: { ...view.voiceprint, enrolling: false } })
+    if (enrolling) update({ notice: null, voiceprint: { ...view.voiceprint, enrolling: false } })
   }
   function toggleVoiceOut() {
     if (view.voiceOut && view.speaking) {

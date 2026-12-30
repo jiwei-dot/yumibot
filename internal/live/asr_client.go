@@ -19,15 +19,17 @@ import (
 // Only explicitly reconstructed transcripts cross the browser boundary.
 type asrResult struct {
 	contract.LiveServerEvent
+	EnrollmentID     uint64    `json:"enrollment_id,omitempty"`
 	SpeakerAvailable bool      `json:"speaker_available"`
 	OK               bool      `json:"ok"`
 	Embedding        []float32 `json:"embedding"`
 }
 
 type speakerCommand struct {
-	Type      string    `json:"type"`
-	Enabled   *bool     `json:"enabled,omitempty"`
-	Embedding []float32 `json:"embedding,omitempty"`
+	EnrollmentID uint64    `json:"enrollment_id,omitempty"`
+	Type         string    `json:"type"`
+	Enabled      *bool     `json:"enabled,omitempty"`
+	Embedding    []float32 `json:"embedding,omitempty"`
 }
 
 type asrClient struct {
@@ -206,6 +208,7 @@ type listener struct {
 	speakerAvailable bool
 	capabilityWait   <-chan time.Time
 	enrolling        bool
+	enrollmentID     uint64
 	loadFailed       bool
 	retry, finalWait <-chan time.Time
 	backoff          time.Duration
@@ -345,6 +348,13 @@ func (l *listener) setSpeaker() {
 	l.client.send(input{speaker: cmd})
 }
 
+func (l *listener) armEnrollment() {
+	// A canceled final may still be running when a new attempt starts.
+	l.enrollmentID++
+	l.enrolling = true
+	l.client.send(input{speaker: &speakerCommand{Type: "enroll_speaker", EnrollmentID: l.enrollmentID}})
+}
+
 func (l *listener) voiceprintControl(ctx context.Context, ev contract.LiveClientEvent) {
 	db := l.cfg.Voiceprints
 	if db == nil {
@@ -358,11 +368,19 @@ func (l *listener) voiceprintControl(ctx context.Context, ev contract.LiveClient
 		if !l.speakerAvailable || l.enrolling || l.loadFailed || l.finalWait != nil {
 			return
 		}
-		l.enrolling = true
-		l.client.send(input{speaker: &speakerCommand{Type: "enroll_speaker"}})
+		l.armEnrollment()
 		l.voiceprintState()
 		return
 	case "voiceprint_toggle":
+		if ev.Enabled != nil && !*ev.Enabled && l.enrolling {
+			l.enrolling, l.finalWait = false, nil
+			if l.client != nil {
+				l.client.send(input{speaker: &speakerCommand{Type: "cancel_enroll"}})
+			}
+			l.setSpeaker()
+			l.voiceprintState()
+			return
+		}
 		if ev.Enabled == nil || len(l.voiceprint.Embedding) == 0 || *ev.Enabled && !l.speakerAvailable {
 			return
 		}
@@ -394,23 +412,25 @@ func (l *listener) speakerResult(ctx context.Context, result asrResult) {
 		l.voiceprintState()
 		return
 	}
-	if !l.enrolling {
+	if !l.enrolling || result.EnrollmentID != 0 && result.EnrollmentID != l.enrollmentID {
 		return // unsolicited or canceled enrollment
 	}
-	l.enrolling = false
-	message := "说话太短，请自然说一句 3 秒左右的话"
-	if result.OK {
+	message := "没听清，请完整朗读「你好小鱼，帮我打开今天的浏览器」"
+	if !result.OK {
+		// The ASR worker gates PCM until we explicitly re-arm or restore the lock.
+		l.armEnrollment()
+	} else {
+		l.enrolling = false
 		ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
 		if err := l.cfg.Voiceprints.SaveVoiceprint(ctx, l.user.ID, result.Embedding, true); err != nil {
 			message = "声纹未保存，请重试"
 		} else {
 			l.voiceprint = store.Voiceprint{Embedding: result.Embedding, Enabled: true}
-			message = "已锁定你的声纹"
+			message = "已记住你的声音，以后只听你的指令"
 		}
+		l.setSpeaker()
 	}
-	// Resume continuous audio with the previous setting on failure.
-	l.setSpeaker()
 	l.voiceprintState()
 	l.notice(l.epoch.Load(), message, 0, 0, false)
 	l.finalWait = nil

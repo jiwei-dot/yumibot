@@ -1,7 +1,6 @@
-import { useRef, useState } from "react"
-import { Check, MessageSquare, Mic, MicOff, ShieldCheck, Square, Volume2, VolumeX } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
+import { Check, MessageSquare, Mic, MicOff, Square, Volume2, VolumeX } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { IridescentFrame } from "@/components/ui/iridescent-frame"
 import { cn } from "@/lib/utils"
 import { working } from "./liveEvents"
@@ -26,29 +25,18 @@ function Waveform({ level, speaking }: { level: number; speaking: boolean }) {
   )
 }
 
-function VoiceprintLock({ live }: { live: LiveDrive }) {
-  const { enrolled, enabled, enrolling } = live.voiceprint
-  const locked = enrolled && enabled
-  const title = enrolling ? "正在录入声纹" : !enrolled ? "只听我说话（首次 3 秒锁定声纹）" :
-    locked ? "声纹锁已开启 · 只听我说话（点击暂停）" : "声纹锁已暂停（点击开启）"
-  const button = (
-    <Button size="icon-sm" variant={locked ? "secondary" : "ghost"} disabled={enrolling}
-      className={cn("rounded-full", locked ? "text-brand" : "text-muted-foreground")}
-      aria-label="Voiceprint lock" title={title} aria-pressed={locked} onClick={enrolled ? undefined : live.toggleVoiceprint}>
-      <ShieldCheck />
-    </Button>
-  )
-  if (!enrolled || enrolling) return button
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>{button}</DropdownMenuTrigger>
-      <DropdownMenuContent side="top" align="center">
-        <DropdownMenuItem onSelect={live.toggleVoiceprint}>{enabled ? "暂停声纹锁" : "开启声纹锁"}</DropdownMenuItem>
-        <DropdownMenuItem onSelect={live.enrollVoiceprint}>重新校准 3 秒</DropdownMenuItem>
-        <DropdownMenuItem variant="destructive" onSelect={live.clearVoiceprint}>清除声纹</DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
+const promptKey = "yumibot.live.voiceprintPromptDismissed"
+
+function useVoiceprintPrompt(enrolled: boolean) {
+  const [dismissed, setDismissed] = useState(() => {
+    try { return localStorage.getItem(promptKey) === "true" } catch { return false }
+  })
+  function dismiss() {
+    setDismissed(true)
+    try { localStorage.setItem(promptKey, "true") } catch { /* Storage may be disabled. */ }
+  }
+  useEffect(() => { if (enrolled) dismiss() }, [enrolled])
+  return { dismissed, dismiss }
 }
 
 export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }: Props) {
@@ -59,6 +47,8 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
   const acting = working(live.state)
   const { ask, notice, listenState, voiceprint } = live
   const enrolling = voiceprint.available && voiceprint.enrolling
+  const prompt = useVoiceprintPrompt(voiceprint.enrolled)
+  const discover = live.active && voiceprint.available && !voiceprint.enrolled && !enrolling && listening && !ask && !prompt.dismissed
   const clarify = ask?.ask_kind === "clarify"
   const status = {
     off: "Talk or type", listening: live.pushing ? "按住说话" : live.browserASR ? "浏览器听写中" : "Talk or type",
@@ -66,18 +56,29 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
   }[listenState]
   const placeholder = !live.active ? "正在重连云电脑…" : speaking ? "正在播报…" : status
   const output = live.voiceOut ? "Disable voice output" : "Enable voice output"
-  const label = notice?.text?.replace(/^\s*\[?\d+\s*\/\s*\d+\]?\s+/, "")
+  const label = !enrolling && notice?.text?.replace(/^\s*\[?\d+\s*\/\s*\d+\]?\s+/, "")
   const step = label || live.hud?.label || notice?.goal || live.goal || "正在执行…"
   const caption = live.error || live.transcript || (speaking && live.spoken) ||
     (done && (label || "已完成")) || (!acting && !notice?.done && label)
 
   return (
     <div ref={bar} data-slot="command-capsule" tabIndex={-1} className="group/capsule relative mx-auto max-w-xs outline-none">
-      <IridescentFrame phase={phase} className={cn("pointer-events-auto w-full", !ask && !enrolling && "rounded-full")} innerClassName="p-1">
+      <IridescentFrame phase={phase} className={cn("pointer-events-auto w-full", !ask && !enrolling && !discover && "rounded-full")} innerClassName="p-1">
+        {discover && (
+          <div className="flex items-center gap-1 border-b py-1 pr-1 pl-3 text-xs">
+            <span className="flex-1 truncate text-muted-foreground">屏蔽周围人声 · 读一句话永久生效</span>
+            <Button size="xs" variant="secondary" onClick={live.enrollVoiceprint}>设置</Button>
+            <Button size="icon-xs" variant="ghost" aria-label="关闭声纹设置提示" onClick={prompt.dismiss}>×</Button>
+          </div>
+        )}
         {enrolling && (
-          <div className="flex items-center justify-between gap-1 border-b py-1 pr-1 pl-3">
-            <span role="status" className="text-xs">请自然说一句 3 秒左右的话，锁定你的声音…</span>
-            <Button size="xs" variant="ghost" aria-label="取消声纹录入" onClick={live.toggleVoiceprint}>取消</Button>
+          <div className="space-y-1 border-b px-3 py-2">
+            <div className="flex items-center justify-between text-xs">
+              <span>只需设置一次，请朗读：</span>
+              <Button size="xs" variant="ghost" aria-label="取消声纹录入" onClick={live.toggleVoiceprint}>取消</Button>
+            </div>
+            <p className="text-sm font-medium">「你好小鱼，帮我打开今天的浏览器」</p>
+            <p role="status" className="text-xs text-muted-foreground">{notice?.text || "正在聆听，读完自动完成…"}</p>
           </div>
         )}
         {ask && (
@@ -131,7 +132,6 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
               }}>
               {listening ? <Mic /> : <MicOff />}
             </Button>
-            {voiceprint.available && <VoiceprintLock live={live} />}
             <Button size="icon-sm" variant="ghost" className="rounded-full text-muted-foreground" disabled={!live.active}
               aria-label={output} title={output} aria-pressed={live.voiceOut} onClick={live.toggleVoiceOut}>
               {live.voiceOut ? <Volume2 /> : <VolumeX />}

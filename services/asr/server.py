@@ -18,7 +18,7 @@ import wave
 from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from pathlib import Path
 
@@ -324,6 +324,7 @@ class Final:
     enrolling: bool
     speaker_embedding: np.ndarray | None
     speaker_threshold: float
+    enrollment_id: int = 0
 
     def enroll(self, speaker, min_rms_dbfs, min_peak):
         # Silero includes its trailing silence in the active duration. Count
@@ -344,7 +345,10 @@ class Final:
     def resolve(self, recognizer=None, debug=None, min_rms_dbfs=Config.min_rms_dbfs,
                 min_peak=Config.min_peak, speaker=None):
         if self.enrolling:
-            return self.enroll(speaker, min_rms_dbfs, min_peak)
+            result = self.enroll(speaker, min_rms_dbfs, min_peak)
+            if self.enrollment_id:
+                result["enrollment_id"] = self.enrollment_id
+            return result
         text = zipformer_text = self.event["text"]
         engine = "zipformer" if self.zipformer_used else "none"
         final_ms = 0
@@ -411,14 +415,21 @@ class Session:
     """One connection's live state, owned by the streaming worker."""
 
     def __init__(self, recognizer, vad=None, max_speech_seconds=12.0, capture=False,
-                 speaker_dim=None, speaker_threshold=Config.speaker_threshold):
+                 speaker_dim=None, speaker_threshold=Config.speaker_threshold,
+                 enrollment_vad_factory=None, silence_ms=Config.min_silence_duration * 1000,
+                 min_rms_dbfs=Config.min_rms_dbfs, min_peak=Config.min_peak):
         self.speaker_dim = speaker_dim
         self.default_threshold = self.speaker_threshold = speaker_threshold
         self.speaker_embedding = None
         self.enrolling = False
         self.capture = capture
         self.recognizer = recognizer
-        self.vad = vad
+        self.vad = self.normal_vad = vad
+        self.enrollment_vad_factory = enrollment_vad_factory
+        self.enrollment_vad = None
+        self.enrollment_id = 0
+        self.silence_ms = silence_ms
+        self.min_rms_dbfs, self.min_peak = min_rms_dbfs, min_peak
         self.max_speech_seconds = max_speech_seconds
         self.session_id = uuid.uuid4().hex
         self.preroll = deque(maxlen=12)
@@ -430,6 +441,7 @@ class Session:
         self.awaiting_speaker = False
         self.utterance_id = utterance_id
         self.mode = "continuous" if not utterance_id or mode == "continuous" else "single"
+        self.vad = self.enrollment_vad if self.enrolling and self.enrollment_vad is not None else self.normal_vad
         self.gated = self.vad is not None and self.rate == SAMPLE_RATE
         self.limit = max(1, round(self.max_speech_seconds * self.rate))
         self.pending = np.zeros(0, dtype=np.float32)
@@ -441,7 +453,7 @@ class Session:
             self.vad.reset()
         self.preroll.clear()
         self.start_sample = cursor
-        self.active_start = None
+        self.active_start = self.last_voice = None
         self.speech_samples = self.vad_windows = self.decode_ns = 0
         self.stream = None
         self.partial = ""
@@ -459,6 +471,10 @@ class Session:
             events = []
             while cursor < self.received and self.utterance_id is not None and not self.awaiting_speaker:
                 end = min(self.received, self.start_sample + self.limit)
+                if self.enrolling:
+                    # Without Silero, check the same 10 ms frames used by Final.enroll.
+                    width = self.rate // 100
+                    end = min(end, cursor + width - (cursor - self.start_sample) % width)
                 self.speech_samples += end - cursor
                 chunk = samples[cursor - base:end - base]
                 events.extend(self.decode(chunk, end))
@@ -497,14 +513,24 @@ class Session:
                     raise WebSocketError(1008) from None
             # Discard a canceled calibration or a partially decoded utterance
             # from the old policy. A missing extractor fails closed on resolve.
-            self.restart(self.utterance_id, self.mode)
             self.speaker_embedding, self.speaker_threshold = vector, threshold
             self.enrolling = False
+            self.restart(self.utterance_id, self.mode)
+            return []
+        if kind == "cancel_enroll":
+            if self.enrolling:
+                self.enrolling = False
+                self.restart(self.utterance_id, self.mode)
             return []
         if kind == "enroll_speaker":
             if self.speaker_dim is None:
                 return [{"type": "speaker_enrolled", "ok": False, "reason": "unavailable"}]
-            self.enrolling = True
+            attempt = command.get("enrollment_id", 0)
+            if type(attempt) is not int or not 0 <= attempt < 2**64:
+                raise WebSocketError(1008)
+            if self.normal_vad is not None and self.enrollment_vad is None and self.enrollment_vad_factory:
+                self.enrollment_vad = self.enrollment_vad_factory(max(self.silence_ms, 1000) / 1000)
+            self.enrolling, self.enrollment_id = True, attempt
             self.restart(self.utterance_id, self.mode)
             return []
         if kind in ("start", "audio_start"):
@@ -565,7 +591,7 @@ class Session:
         if self.vad.is_speech_detected():
             if self.active_start is None:
                 self.active_start = cursor - size
-                if self.recognizer is None:
+                if self.recognizer is None and not self.enrolling:
                     event = {"type": "vad", "speech": True}
                     if self.utterance_id:
                         event["utterance_id"] = self.utterance_id
@@ -604,7 +630,7 @@ class Session:
             speech_ms=self.speech_samples * 1000 // self.rate,
             vad_windows=self.vad_windows, decode_ms=self.decode_ns // 1_000_000,
             zipformer_used=self.stream is not None,
-            enrolling=self.enrolling and reason != "vad_rejected",
+            enrolling=self.enrolling and reason != "vad_rejected", enrollment_id=self.enrollment_id,
             speaker_embedding=self.speaker_embedding, speaker_threshold=self.speaker_threshold,
             # With no VAD, Zipformer may endpoint repeatedly on pure silence.
             notify=bool(self.gated or self.mode == "single" or reason == "commit" or text or self.partial),
@@ -614,8 +640,8 @@ class Session:
         event = self.snapshot(text, reason, cursor)
         # The final worker and gateway are asynchronous. Never decode trailing
         # calibration audio under the old policy while the reference is saved.
+        # Stay in enrollment across starts until the Hub retries, cancels or sets the lock.
         self.awaiting_speaker = self.enrolling
-        self.enrolling = False
         if self.mode == "single":
             self.utterance_id = None
         self.new_segment(cursor)
@@ -632,7 +658,14 @@ class Session:
             reason = "commit"
         elif cursor - start >= self.limit:
             reason = "max_len"
-        if self.recognizer is None:
+        # Enrollment needs only the waveform. Zipformer's shorter endpoint must
+        # never cut across Silero's longer enrollment pause.
+        if self.enrolling and not self.gated and not reason:
+            if not near_silence(samples, self.min_rms_dbfs, self.min_peak):
+                self.last_voice = cursor
+            elif self.last_voice is not None and cursor - self.last_voice >= self.rate * max(self.silence_ms, 1000) / 1000:
+                reason = "silence"
+        if self.enrolling or self.recognizer is None:
             return [self.finish("", reason, cursor)] if reason else []
         started = time.perf_counter_ns()
         if self.stream is None:
@@ -653,7 +686,7 @@ class Session:
                 reason = "endpoint"
                 break
             text = rec.get_result(stream).strip()
-            if text and text != self.partial and not self.enrolling and self.speaker_embedding is None:
+            if text and text != self.partial and self.speaker_embedding is None:
                 events.append(self.transcript(text, False))
             self.partial = text
         self.decode_ns += time.perf_counter_ns() - started
@@ -880,7 +913,11 @@ class ASRServer:
         return Session(self.recognizer, self.vad_factory(self.config), self.config.max_speech_seconds,
                        capture=self.sense_voice is not None or self.debug is not None,
                        speaker_dim=self.speaker.dim if self.speaker is not None else None,
-                       speaker_threshold=self.config.speaker_threshold)
+                       speaker_threshold=self.config.speaker_threshold,
+                       enrollment_vad_factory=lambda seconds: self.vad_factory(
+                           replace(self.config, min_silence_duration=seconds)),
+                       silence_ms=self.config.min_silence_duration * 1000,
+                       min_rms_dbfs=self.config.min_rms_dbfs, min_peak=self.config.min_peak)
 
     async def send_results(self, writer, outbox):
         run = asyncio.get_running_loop().run_in_executor

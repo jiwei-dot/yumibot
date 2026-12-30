@@ -926,6 +926,73 @@ class SpeakerTests(ListenerTests):
         for private in ("hello", "verified", "embedding", "[1.0"):
             self.assertNotIn(private, data)
 
+    async def test_enrollment_pause_uses_longer_silero_endpoint_and_bypasses_zipformer(self):
+        class TimedVad(FakeVad):
+            def __init__(self, config):
+                self.limit = config.min_silence_duration * server.SAMPLE_RATE
+
+            def reset(self):
+                super().reset()
+                self.quiet = 0
+
+            def accept_waveform(self, samples):
+                if samples.any():
+                    self.detected, self.quiet = True, 0
+                else:
+                    self.quiet += len(samples)
+                    if self.quiet >= self.limit:
+                        self.detected = False
+
+        config = server.Config(Path("/mock"), port=0)
+        rec = FakeRecognizer()
+        await self.launch(server.ASRServer(config, lambda _: rec, TimedVad,
+                                           lambda _: FakeSenseVoice("normal"), lambda _: FakeSpeaker(1)))
+        reader, writer = await self.connect()
+        # A Zipformer endpoint marker and 704 ms of silence must not end the first half.
+        half = b"\xff\x7f" * server.VAD_WINDOW * 22
+        silence = bytes(2 * server.VAD_WINDOW)
+        writer.write(command("enroll_speaker") + frame(2, half + silence * 22)
+                     + frame(2, half + silence * 31) + frame(9))
+        self.assertEqual(await receive(reader), (10, b""))  # Still listening at 992 ms.
+        self.assertFalse(rec.decoded)
+        writer.write(frame(2, silence))
+        result = json.loads((await receive(reader))[1])
+        self.assertEqual((result["type"], result["ok"]), ("speaker_enrolled", True))
+        writer.write(command("set_speaker", enabled=False)
+                     + frame(2, TwoPassTests.speech * 22 + silence * 22))
+        await self.transcript(reader, "normal", True)  # Restore the normal 600 ms endpoint.
+
+    async def test_enrollment_retry_ignores_inflight_pcm_and_never_transcribes(self):
+        reader, writer = await self.start_speaker([None, 1])
+        speech = b"\x00\x40" * 11200
+        pause = bytes(22400)  # 700 ms, no Silero installed.
+        end = bytes(32000)
+        phrase = speech + pause + speech + end
+        for attempt, audio, reason in [(1, speech + end, "too_short"), (2, phrase, "extraction_failed")]:
+            writer.write(command("enroll_speaker", enrollment_id=attempt)
+                         + frame(2, audio) + frame(2, phrase) + command("commit") + frame(9))
+            result = json.loads((await receive(reader))[1])
+            self.assertEqual(result, {"type": "speaker_enrolled", "ok": False,
+                                      "enrollment_id": attempt, "reason": reason})
+            self.assertEqual(await receive(reader), (10, b""))
+        writer.write(command("enroll_speaker", enrollment_id=3) + frame(2, phrase))
+        result = json.loads((await receive(reader))[1])
+        self.assertEqual((result["type"], result["ok"], result["speech_ms"], result["enrollment_id"]),
+                         ("speaker_enrolled", True, 1400, 3))
+        self.assertFalse(self.offline.inputs)
+
+    async def test_cancel_enroll_discards_partial_audio_and_resumes_same_stream(self):
+        reader, writer = await self.start_speaker([], "normal")
+        speech = b"\x00\x40" * 8000
+        writer.write(command("start", mode="continuous", utterance_id="mic")
+                     + command("enroll_speaker") + frame(2, speech) + command("cancel_enroll") + frame(9))
+        self.assertEqual(await receive(reader), (10, b""))
+        writer.write(frame(2, speech) + command("commit"))
+        await self.transcript(reader, "hello", False, utterance_id="mic")
+        await self.transcript(reader, "normal", True, utterance_id="mic")
+        self.assertEqual(len(self.offline.inputs[0][1]), 8000)
+        self.assertEqual(self.speaker.calls, 0)
+
     async def test_enrollment_short_silent_and_exact_minimum(self):
         reader, writer = await self.start_speaker([1])
         speech = b"\x00\x40" * 19200
