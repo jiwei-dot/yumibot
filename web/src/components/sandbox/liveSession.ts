@@ -17,9 +17,8 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   const resume = handsFree()
   let view = { ...initial, active: true, muted: !resume, micActivated: resume }
   let closed = false, suspended = false
-  let fade: number | undefined
+  let fade: number | undefined, retry: number | undefined
   let epoch = 0, interrupted = -1
-  let retry: number | undefined
   let asr: boolean | undefined
   let mic: ReturnType<typeof microphone> | undefined
   let single = "", lastFinal = ""
@@ -62,6 +61,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     update(typed ? command(text) : liveEvent(view, { type: "transcript", final: true, text }))
   }
   function onError(error: string) {
+    if (view.voiceprint.enrolling) toggleVoiceprint()
     handsFree(false)
     update({ muted: true, micActivated: false, pushing: false, error, level: 0, browserASR: false, listenState: "unavailable" })
     window.clearInterval(retry)
@@ -84,9 +84,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
       update({ error, browserASR: false, listenState: "unavailable", level: 0 })
       if (asr) listen()
     },
-    onSpeechStart() {
-      if (!suppress()) update({ listenState: "speech" })
-    },
+    onSpeechStart() { if (!suppress()) update({ listenState: "speech" }) },
     onSpeechEnd() {
       update({ transcript: "", listenState: view.muted && !view.pushing ? "off" : "listening" })
       if (asr) listen()
@@ -134,18 +132,28 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   }
   function suspend(value: boolean) {
     suspended = value
-    if (value) {
-      update({ pushing: false })
-      listen()
-      interrupt("snip")
-    } else listen()
+    if (value) update({ pushing: false })
+    listen()
+    if (value) interrupt("snip")
   }
   function toggleMute() {
     if (view.pushing) push(false)
+    if (!view.muted && view.voiceprint.enrolling) toggleVoiceprint()
     update({ muted: !view.muted, micActivated: true, pushing: false, transcript: "", error: "" })
     if (view.muted) handsFree(false)
     listen()
     setMode()
+  }
+  function enrollVoiceprint() {
+    if (view.muted) toggleMute()
+    send({ type: "voiceprint_enroll" })
+    update({ voiceprint: { ...view.voiceprint, enrolling: true } })
+  }
+  function toggleVoiceprint() {
+    const { enrolled, enabled, enrolling } = view.voiceprint
+    if (!enrolled && !enrolling) return enrollVoiceprint()
+    send({ type: "voiceprint_toggle", enabled: !enrolling && !enabled })
+    if (enrolling) update({ voiceprint: { ...view.voiceprint, enrolling: false } })
   }
   function toggleVoiceOut() {
     if (view.voiceOut && view.speaking) {
@@ -163,6 +171,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     update({ ask: null, state: "idle", notice: null, error: "" })
   }
   function receive(event: LiveServerEvent) {
+    if (event.type === "voiceprint") return update(liveEvent(view, event))
     const available = event.asr_available ?? (asr === undefined && event.type === "state" ? true : undefined)
     if (available !== undefined && available !== asr) {
       asr = available
@@ -203,9 +212,6 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
       if (!speak(event.text, ended)) { ended(); update({ error: "Voice output unavailable" }) }
     }
   }
-  function dismiss(layer: "annotations" | "reply") {
-    update(layer === "reply" ? { reply: null } : { annotations: [] })
-  }
   function close(reason: "disconnect" | "reset") {
     if (closed) return
     interrupt(reason)
@@ -238,5 +244,7 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
     disconnected()
   }
   render(view)
-  return { close, dismiss, interrupt, toggleMute, toggleVoiceOut, sendUtterance, push, busy, confirm, suspend }
+  return { close, interrupt, toggleMute, toggleVoiceOut, sendUtterance, push, busy, confirm, suspend,
+    dismiss: (layer: "annotations" | "reply") => update(layer === "reply" ? { reply: null } : { annotations: [] }),
+    enrollVoiceprint, toggleVoiceprint, clearVoiceprint: () => send({ type: "voiceprint_clear" }) }
 }

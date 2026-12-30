@@ -42,7 +42,7 @@ export function useLiveDrive(connected: boolean, snipping: boolean) {
     const space = (e: KeyboardEvent) => e.code === "Space" || e.key === " "
     function down(e: KeyboardEvent) {
       if (!space(e) || e.altKey || e.ctrlKey || e.metaKey || e.isComposing ||
-        (e.target instanceof Element && e.target.closest('button,input,textarea,[contenteditable],canvas,[data-slot="vnc-canvas"]'))) return
+        (e.target instanceof Element && e.target.closest('button,input,textarea,[contenteditable],[role="menu"],canvas,[data-slot="vnc-canvas"]'))) return
       e.preventDefault()
       e.stopPropagation()
       if (!e.repeat) session.current?.push(true)
@@ -64,6 +64,9 @@ export function useLiveDrive(connected: boolean, snipping: boolean) {
     dismiss: (layer: "annotations" | "reply") => session.current?.dismiss(layer),
     interrupt: (reason: LiveInterruptReason) => session.current?.interrupt(reason),
     toggleMute: () => session.current?.toggleMute(),
+    enrollVoiceprint: () => session.current?.enrollVoiceprint(),
+    toggleVoiceprint: () => session.current?.toggleVoiceprint(),
+    clearVoiceprint: () => session.current?.clearVoiceprint(),
     toggleVoiceOut: () => session.current?.toggleVoiceOut(),
     sendUtterance: (text: string) => session.current?.sendUtterance(text),
     confirm: (approved: boolean) => session.current?.confirm(approved),

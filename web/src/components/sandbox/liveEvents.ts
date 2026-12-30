@@ -6,6 +6,7 @@ export const initial = {
   active: false, state: "idle" as LiveState, transcript: "", goal: "", spoken: "", speaking: false,
   hud: null as LiveServerEvent | null, notice: null as LiveServerEvent | null, ask: null as LiveServerEvent | null,
   listenState: "off" as LiveListenState, browserASR: false, voiceOut: false,
+  voiceprint: { available: false, enrolled: false, enabled: false, enrolling: false },
   muted: true, micActivated: false, pushing: false, level: 0, error: "", completion: 0,
   annotations: [] as LiveAnnotation[], reply: null as LiveServerEvent | null, delivery: null as Delivery,
 }
@@ -29,6 +30,13 @@ export function liveEvent(view: Snapshot, event: LiveServerEvent): Partial<Snaps
   const { state, text = "", listen_state } = event
   const listening = listen_state && !view.browserASR ? { listenState: listen_state } : {}
   switch (event.type) {
+    case "voiceprint":
+      return { voiceprint: {
+        available: event.voiceprint_available ?? view.voiceprint.available,
+        enrolled: event.voiceprint_enrolled ?? view.voiceprint.enrolled,
+        enabled: event.voiceprint_enabled ?? view.voiceprint.enabled,
+        enrolling: event.voiceprint_enrolling ?? view.voiceprint.enrolling,
+      } }
     case "state":
       if (!state) return listening
       if (state === "idle" && (view.delivery === "canvas" || view.delivery === "reply") && !view.error) {

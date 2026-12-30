@@ -333,6 +333,125 @@ test("Live Voice in Desktop Theater", async t => {
   const annotations = () => slot("desktop-annotations")
   const reply = () => byName("Desktop reply")
 
+  const lock = () => byName("Voiceprint lock")
+  const available = { type: "voiceprint", voiceprint_available: true }
+  const locked = { type: "voiceprint", voiceprint_enrolled: true, voiceprint_enabled: true, voiceprint_enrolling: false }
+  const guidance = /请自然说一句 3 秒左右的话，锁定你的声音…/
+
+  await t.test("voiceprint is hidden without a model and one click starts capture and enrollment", async t => {
+    const { start, requests, feed } = await mount(t)
+    const socket = await start(true, false)
+    assert.equal(lock(), null)
+    await socket.receive({ type: "voiceprint", voiceprint_available: false })
+    assert.equal(lock(), null)
+    await socket.receive(available)
+    assert.equal(byName("Live Voice").nextElementSibling, lock())
+    assert.equal(lock().title, "只听我说话（首次 3 秒锁定声纹）")
+    assert.equal(lock().dataset.variant, "ghost")
+    assert.equal(requests.length, 0)
+    await socket.receive({ type: "state", state: "acting" })
+    await socket.receive(drawing)
+    await socket.receive(answer)
+    await press(lock())
+    assert.deepEqual(requests, [{ audio: controls }])
+    assert.equal(byName("Live Voice").getAttribute("aria-pressed"), "true")
+    assert.deepEqual(socket.sent.slice(1), [
+      { type: "set_mode", hands_free: true, voice_out: false }, { type: "voiceprint_enroll" }, continuous,
+    ])
+    assert.match(bar().textContent, guidance)
+    assert.ok(lock().disabled)
+    await feed(160, 0.25)
+    assert.ok(parseFloat(slot("waveform").firstElementChild.style.height) > 3)
+    await socket.receive(locked)
+    assert.doesNotMatch(bar().textContent, guidance)
+    assert.equal(lock().getAttribute("aria-pressed"), "true")
+    assert.equal(lock().dataset.variant, "secondary")
+    assert.equal(lock().title, "声纹锁已开启 · 只听我说话（点击暂停）")
+    assert.ok(byName("Stop action"))
+    assert.match(annotations().textContent, /两个重点/)
+    assert.equal(reply().textContent, answer.text)
+    await socket.receive({ type: "voiceprint", voiceprint_available: false })
+    assert.equal(lock(), null)
+  })
+
+  await t.test("voiceprint menu pauses, resumes, recalibrates and clears without interrupting work", async t => {
+    const { start, requests } = await mount(t)
+    const socket = await start()
+    await socket.receive({ type: "state", state: "acting" })
+    await socket.receive({ ...locked, voiceprint_available: true })
+    const before = socket.sent.length
+    async function choose(label) {
+      await key(lock(), "Enter")
+      const item = [...document.querySelectorAll('[role="menuitem"]')].find(node => node.textContent === label)
+      assert.ok(item, label)
+      await press(item)
+      assert.ok(byName("Stop action"))
+    }
+    await choose("暂停声纹锁")
+    await socket.receive({ type: "voiceprint", voiceprint_enabled: false })
+    assert.equal(lock().title, "声纹锁已暂停（点击开启）")
+    assert.equal(lock().getAttribute("aria-pressed"), "false")
+    await choose("开启声纹锁")
+    await socket.receive(locked)
+    await choose("重新校准 3 秒")
+    assert.match(bar().textContent, guidance)
+    await socket.receive(locked)
+    await choose("清除声纹")
+    await socket.receive({ type: "voiceprint", voiceprint_enrolled: false, voiceprint_enabled: false })
+    assert.equal(lock().title, "只听我说话（首次 3 秒锁定声纹）")
+    assert.equal(requests.length, 1)
+    assert.deepEqual(socket.sent.slice(before), [
+      { type: "voiceprint_toggle", enabled: false }, { type: "voiceprint_toggle", enabled: true },
+      { type: "voiceprint_enroll" }, { type: "voiceprint_clear" },
+    ])
+  })
+
+  await t.test("canceling voiceprint enrollment leaves a pending desktop confirmation intact", async t => {
+    const { start } = await mount(t)
+    const socket = await start()
+    await socket.receive({ type: "ask", ask_kind: "confirm", action_id: "send", text: "确认发送吗？" })
+    await socket.receive(available)
+    const before = socket.sent.length
+    await press(lock())
+    await socket.receive({ type: "voiceprint", voiceprint_enrolling: true })
+    await press(byName("取消声纹录入"))
+    assert.doesNotMatch(bar().textContent, guidance)
+    assert.deepEqual(socket.sent.slice(before), [{ type: "voiceprint_enroll" }, { type: "voiceprint_toggle", enabled: false }])
+    phase("waiting")
+    assert.match(byName("Confirm action").textContent, /确认发送吗？/)
+    await press(action("确认"))
+    assert.deepEqual(socket.sent.at(-1), { type: "confirm", action_id: "send", approved: true })
+  })
+
+  await t.test("denied microphone permission cancels enrollment and allows a retry", async t => {
+    const { start, media } = await mount(t)
+    const socket = await start(true, false)
+    await socket.receive(available)
+    const getUserMedia = media.getUserMedia
+    media.getUserMedia = async () => { throw new DOMException("Denied", "NotAllowedError") }
+    await press(lock())
+    assert.match(bar().textContent, /Microphone access denied/)
+    assert.doesNotMatch(bar().textContent, guidance)
+    assert.equal(byName("Live Voice").getAttribute("aria-pressed"), "false")
+    assert.deepEqual(socket.sent.at(-2), { type: "voiceprint_toggle", enabled: false })
+    media.getUserMedia = getUserMedia
+    await press(lock())
+    assert.match(bar().textContent, guidance)
+    assert.doesNotMatch(bar().textContent, /Microphone access denied/)
+  })
+
+  await t.test("Space selects a voiceprint menu item without activating push-to-talk", async t => {
+    const { start } = await mount(t)
+    const socket = await start()
+    await toggle()
+    await socket.receive({ ...locked, voiceprint_available: true })
+    const before = socket.sent.length
+    await key(lock(), "Enter")
+    await space(find('[role="menuitem"]'))
+    await release()
+    assert.deepEqual(socket.sent.slice(before), [{ type: "voiceprint_toggle", enabled: false }])
+  })
+
   await t.test("ignored ambient speech preserves overlays and restores usable confirmation buttons", async t => {
     const { start } = await mount(t)
     const socket = await start()

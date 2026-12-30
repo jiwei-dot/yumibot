@@ -1,6 +1,7 @@
 import { useRef, useState } from "react"
-import { Check, MessageSquare, Mic, MicOff, Square, Volume2, VolumeX } from "lucide-react"
+import { Check, MessageSquare, Mic, MicOff, ShieldCheck, Square, Volume2, VolumeX } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { IridescentFrame } from "@/components/ui/iridescent-frame"
 import { cn } from "@/lib/utils"
 import { working } from "./liveEvents"
@@ -25,13 +26,39 @@ function Waveform({ level, speaking }: { level: number; speaking: boolean }) {
   )
 }
 
+function VoiceprintLock({ live }: { live: LiveDrive }) {
+  const { enrolled, enabled, enrolling } = live.voiceprint
+  const locked = enrolled && enabled
+  const title = enrolling ? "正在录入声纹" : !enrolled ? "只听我说话（首次 3 秒锁定声纹）" :
+    locked ? "声纹锁已开启 · 只听我说话（点击暂停）" : "声纹锁已暂停（点击开启）"
+  const button = (
+    <Button size="icon-sm" variant={locked ? "secondary" : "ghost"} disabled={enrolling}
+      className={cn("rounded-full", locked ? "text-brand" : "text-muted-foreground")}
+      aria-label="Voiceprint lock" title={title} aria-pressed={locked} onClick={enrolled ? undefined : live.toggleVoiceprint}>
+      <ShieldCheck />
+    </Button>
+  )
+  if (!enrolled || enrolling) return button
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>{button}</DropdownMenuTrigger>
+      <DropdownMenuContent side="top" align="center">
+        <DropdownMenuItem onSelect={live.toggleVoiceprint}>{enabled ? "暂停声纹锁" : "开启声纹锁"}</DropdownMenuItem>
+        <DropdownMenuItem onSelect={live.enrollVoiceprint}>重新校准 3 秒</DropdownMenuItem>
+        <DropdownMenuItem variant="destructive" onSelect={live.clearVoiceprint}>清除声纹</DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
 export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }: Props) {
   const [draft, setDraft] = useState("")
   const bar = useRef<HTMLDivElement>(null)
   const listening = !live.muted || live.pushing
   const speaking = live.speaking || live.state === "speaking"
   const acting = working(live.state)
-  const { ask, notice, listenState } = live
+  const { ask, notice, listenState, voiceprint } = live
+  const enrolling = voiceprint.available && voiceprint.enrolling
   const clarify = ask?.ask_kind === "clarify"
   const status = {
     off: "Talk or type", listening: live.pushing ? "按住说话" : live.browserASR ? "浏览器听写中" : "Talk or type",
@@ -46,7 +73,13 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
 
   return (
     <div ref={bar} data-slot="command-capsule" tabIndex={-1} className="group/capsule relative mx-auto max-w-xs outline-none">
-      <IridescentFrame phase={phase} className={cn("pointer-events-auto w-full", !ask && "rounded-full")} innerClassName="p-1">
+      <IridescentFrame phase={phase} className={cn("pointer-events-auto w-full", !ask && !enrolling && "rounded-full")} innerClassName="p-1">
+        {enrolling && (
+          <div className="flex items-center justify-between gap-1 border-b py-1 pr-1 pl-3">
+            <span role="status" className="text-xs">请自然说一句 3 秒左右的话，锁定你的声音…</span>
+            <Button size="xs" variant="ghost" aria-label="取消声纹录入" onClick={live.toggleVoiceprint}>取消</Button>
+          </div>
+        )}
         {ask && (
           <div role="group" aria-label={clarify ? "Clarification" : "Confirm action"}
             className="flex min-w-0 basis-full flex-wrap items-center gap-2 border-b p-2">
@@ -98,6 +131,7 @@ export function CommandCapsule({ live, phase, interact, done, chat, toggleChat }
               }}>
               {listening ? <Mic /> : <MicOff />}
             </Button>
+            {voiceprint.available && <VoiceprintLock live={live} />}
             <Button size="icon-sm" variant="ghost" className="rounded-full text-muted-foreground" disabled={!live.active}
               aria-label={output} title={output} aria-pressed={live.voiceOut} onClick={live.toggleVoiceOut}>
               {live.voiceOut ? <Volume2 /> : <VolumeX />}
