@@ -33,10 +33,12 @@ type Config struct {
 }
 
 type User struct {
-	ID, Role     string
-	Gateway      contract.GatewayControlClient
-	PrepareLease func(context.Context, string) (contract.UserQuota, error)
-	Allowed      func(context.Context, contract.EngineKind, string) bool
+	ID, Role        string
+	RealtimeEnabled bool
+	BackgroundJobs  BackgroundJobs
+	Gateway         contract.GatewayControlClient
+	PrepareLease    func(context.Context, string) (contract.UserQuota, error)
+	Allowed         func(context.Context, contract.EngineKind, string) bool
 }
 
 type Hub struct {
@@ -52,6 +54,9 @@ type session struct {
 	threadID string
 	desktop  contract.DesktopClient
 	epoch    atomic.Int64
+	playback atomic.Uint64
+	source   atomic.Pointer[screenshotSize]
+	finished chan desktopCompletion
 	muted    atomic.Bool
 	resetMu  sync.Mutex
 	workers  sync.WaitGroup
@@ -123,6 +128,15 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 		}
 	})
 	s.workers.Go(func() { s.write(ctx, conn, ping) })
+	defer func() {
+		cancel()
+		_ = conn.Close()
+		s.reset(context.Background(), s.epoch.Add(1))
+		s.workers.Wait()
+	}()
+	if user.RealtimeEnabled && s.serveRealtime(ctx, in) {
+		return
+	}
 	mic := listener{session: s}
 	mic.connect(ctx)
 	stop := func() {}
@@ -130,9 +144,6 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 		select {
 		case <-ctx.Done():
 			stop()
-			_ = conn.Close()
-			s.reset(context.Background(), s.epoch.Add(1))
-			s.workers.Wait()
 			return
 		case <-mic.retry:
 			mic.connect(ctx)
@@ -141,7 +152,7 @@ func (h *Hub) Serve(parent context.Context, conn *websocket.Conn, desktop contra
 		case decision := <-s.checked:
 			s.cancelSpeechCheck()
 			if decision.turn != nil {
-				stop = s.beginTurn(ctx, stop, decision.event, &decision)
+				stop = s.beginTurn(ctx, stop, decision.event, &decision, nil)
 			} else {
 				// End the partial transcript without changing the current goal.
 				s.emit(s.epoch.Load(), contract.LiveServerEvent{Type: "transcript", UtteranceID: decision.event.UtteranceID, Final: true, Empty: true})
@@ -264,6 +275,7 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 	defer ticker.Stop()
 	state := contract.LiveIdle
 	listenState := "off"
+	speaking := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -273,10 +285,28 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 				return
 			}
 		case ev := <-s.out:
+			// Voice and durable jobs outlive a desktop epoch. Rebase them
+			// here, after queueing, and suppress already queued stale audio.
+			independent := ev.ControlEpoch == 0
+			if independent {
+				ev.ControlEpoch = s.epoch.Load()
+			}
+			if ev.Type == "audio" && ev.Generation < s.playback.Load() {
+				continue
+			}
 			// Transcripts are queued in input order. A final transcript may
 			// advance the epoch before its partial transcript is written.
-			if ev.ControlEpoch != s.epoch.Load() && ev.Type != "transcript" && ev.Type != "voiceprint" && ev.ListenState == "" {
+			if !independent && ev.ControlEpoch != s.epoch.Load() && ev.Type != "transcript" && ev.Type != "voiceprint" && ev.ListenState == "" {
 				continue
+			}
+			if s.playback.Load() != 0 && !independent {
+				// L2 presentation fields are also model-generated.
+				ev.Text = publicText(ev.Text, 2048)
+				ev.Title = publicText(ev.Title, 40)
+				ev.Label = publicText(ev.Label, 40)
+				for i := range ev.Items {
+					ev.Items[i].Text = publicText(ev.Items[i].Text, 80)
+				}
 			}
 			if ev.Type == "voiceprint" {
 				ev.ControlEpoch = s.epoch.Load()
@@ -291,10 +321,18 @@ func (s *session) write(ctx context.Context, conn *websocket.Conn, ping func() b
 					listenState = ev.ListenState
 					ev.ControlEpoch = s.epoch.Load()
 				}
-				if ev.State != "" {
+				if independent && ev.State != "" {
+					speaking = ev.State == contract.LiveSpeaking
+					if !speaking && state == contract.LivePaused {
+						state = contract.LiveIdle
+					}
+				} else if ev.State != "" {
 					state = ev.State
 				}
 				ev.State, ev.ListenState = state, listenState
+				if speaking {
+					ev.State = contract.LiveSpeaking
+				}
 			}
 			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			// Keep false explicit on the wire for non-terminal notices and
@@ -450,7 +488,7 @@ func (s *session) checkSpeech(parent context.Context, ev contract.LiveClientEven
 			d.frame, err = turn.capture(ctx)
 		}
 		if err == nil {
-			d.plan, err = turn.next(ctx, turn.prompt(ev.Text), d.frame.ImageJPEG, frameSize(d.frame))
+			d.plan, err = turn.next(ctx, turn.prompt(ev.Text), d.frame)
 			if err == nil && d.plan.Actions[0].Action == "ignore" {
 				err = errIgnored
 			}
@@ -477,10 +515,10 @@ func (s *session) checkSpeech(parent context.Context, ev contract.LiveClientEven
 // Only the input loop advances the epoch. No model request, desktop RPC or
 // socket write runs on that loop.
 func (s *session) begin(parent context.Context, stop context.CancelFunc, ev contract.LiveClientEvent) context.CancelFunc {
-	return s.beginTurn(parent, stop, ev, nil)
+	return s.beginTurn(parent, stop, ev, nil, nil)
 }
 
-func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev contract.LiveClientEvent, checked *speechDecision) context.CancelFunc {
+func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev contract.LiveClientEvent, checked *speechDecision, launch []contract.DesktopAction) context.CancelFunc {
 	start := time.Now()
 	u := UtteranceMetrics{Source: "text"}
 	text := strings.TrimSpace(ev.Text)
@@ -495,7 +533,7 @@ func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev 
 		u.Source, text = "confirm", ""
 	case "reset", "interrupt":
 		text = ""
-	case "utterance":
+	case "utterance", "desktop_act", "open_app":
 	default:
 		return stop
 	}
@@ -514,7 +552,7 @@ func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev 
 			s.mu.Unlock()
 			return stop
 		}
-	} else if text != "" && confirm && checked == nil {
+	} else if text != "" && confirm && checked == nil && ev.Type != "desktop_act" && ev.Type != "open_app" {
 		if approved, ok := ParseConfirmation(text); ok {
 			ev.Type, ev.Approved = "confirm", &approved
 		}
@@ -543,7 +581,9 @@ func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev 
 	var action contract.DesktopAction
 	var label, hud string
 	var local bool
-	if checked == nil && ev.Type != "confirm" && !(valid && q.kind == "clarify") {
+	if len(launch) > 0 {
+		action, label, hud, local = launch[0], text, "cursor", true
+	} else if checked == nil && ev.Type != "confirm" && ev.Type != "desktop_act" && !(valid && q.kind == "clarify") {
 		action, label, hud, local = ParseCommand(text)
 	}
 	paused := text == "" || local && action.Kind == ""
@@ -633,12 +673,30 @@ func (s *session) beginTurn(parent context.Context, stop context.CancelFunc, ev 
 		if vision != nil {
 			err = vision.run(ctx, text, frame, plan)
 		} else if !paused && err == nil {
-			_, err = s.perform(ctx, epoch, action, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label}, metrics)
+			if len(launch) == 0 {
+				launch = []contract.DesktopAction{action}
+			}
+			var screen int64
+			for _, a := range launch {
+				a.ScreenEpoch = screen
+				var result contract.DesktopActionResult
+				result, err = s.perform(ctx, epoch, a, contract.LiveServerEvent{Type: "hud", Kind: hud, Label: label}, metrics)
+				if err != nil {
+					break
+				}
+				screen = result.ScreenEpoch
+			}
 			if err == nil && ctx.Err() == nil && s.epoch.Load() == epoch {
 				s.notice(epoch, label, 1, 1, true)
 			}
 		}
 		s.endTurn(parent, ctx, turn, metrics, u, err, paused)
+		if s.finished != nil && !paused && epoch == s.epoch.Load() {
+			select {
+			case s.finished <- desktopCompletion{epoch, metrics.DoneReason}:
+			case <-parent.Done():
+			}
+		}
 	})
 	return cancel
 }
@@ -716,6 +774,9 @@ func (s *session) perform(ctx context.Context, epoch int64, action contract.Desk
 	}
 	if !result.Applied {
 		return result, errors.New("desktop action rejected")
+	}
+	if result.Width > 0 && result.Height > 0 {
+		s.source.Store(&screenshotSize{result.Width, result.Height})
 	}
 	metrics.applied()
 	s.remember(epoch, action, hud)

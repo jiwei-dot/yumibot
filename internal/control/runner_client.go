@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jiwei-dot/yumibot/internal/contract"
 )
@@ -44,6 +45,17 @@ func (c *RunnerClient) CaptureDesktop(ctx context.Context, maxWidth int) (contra
 		return contract.DesktopFrame{}, err
 	}
 	return frame, nil
+}
+
+// Older runners and desktops without AT-SPI2 still support pixel vision.
+func (c *RunnerClient) InspectA11y(ctx context.Context) (contract.DesktopA11yTree, error) {
+	ctx, cancel := context.WithTimeout(ctx, 650*time.Millisecond)
+	defer cancel()
+	var tree contract.DesktopA11yTree
+	if err := c.call(ctx, http.MethodGet, "/desktop/a11y", nil, &tree); err != nil {
+		return contract.DesktopA11yTree{}, nil
+	}
+	return tree, nil
 }
 
 func (c *RunnerClient) PerformDesktopAction(ctx context.Context, action contract.DesktopAction) (out contract.DesktopActionResult, err error) {

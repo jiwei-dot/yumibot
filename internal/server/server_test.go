@@ -1500,3 +1500,118 @@ func TestGatewayDenialHTTPWebSocketAndReplay(t *testing.T) {
 		t.Fatal("denied lease left a run or reservation")
 	}
 }
+
+func TestLiveJobsSurviveDisconnectAndReconcile(t *testing.T) {
+	f := setup(t)
+	owner := f.register(t, "live-owner")
+	other := f.register(t, "other")
+	_, err := f.db.CreateThread(t.Context(), other.ID, "Live Tasks")
+	check(t, err)
+	bridge := &liveJobs{server: f.Server, userID: owner.ID}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer f.turns.Shutdown(t.Context())
+	job, err := bridge.Start(ctx, "write a report")
+	check(t, err)
+	spec := <-f.rt.runs
+	rows, err := f.db.Threads(ctx, owner.ID)
+	check(t, err)
+	if len(rows) != 1 || rows[0].Title != "Live Tasks" || job.ID != spec.TurnID || job.Status != "started" {
+		t.Fatal("missing durable thread or wrong job")
+	}
+	thread := rows[0].ID
+	row, err := f.db.Turn(ctx, owner.ID, thread, job.ID)
+	check(t, err)
+	if row.RequestedMode != "auto" || row.SandboxID != "box-"+owner.ID || row.Prompt != "write a report" || row.ID != row.RootTurnID {
+		t.Fatal("unexpected root identity")
+	}
+	watch, err := bridge.Watch(ctx, job.ID)
+	check(t, err)
+	cancel()
+	select {
+	case _, ok := <-watch:
+		if ok {
+			t.Fatal("disconnect reported a terminal result")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("watch did not exit")
+	}
+	if f.turns.ActiveRootCount(owner.ID) != 1 {
+		t.Fatal("disconnect canceled durable job")
+	}
+	check(t, f.turns.CancelUserTurns(t.Context(), owner.ID))
+	// Terminal status was committed before the subscription.
+	watch, err = bridge.Watch(t.Context(), job.ID)
+	check(t, err)
+	select {
+	case ev := <-watch:
+		if ev.JobID != job.ID || ev.Status != "canceled" || ev.Summary != "" {
+			t.Fatal("missed committed cancellation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing reconciliation")
+	}
+	next := &liveJobs{server: f.Server, userID: owner.ID}
+	second, err := next.Start(t.Context(), "second task")
+	check(t, err)
+	_, err = f.db.Turn(t.Context(), owner.ID, thread, second.ID)
+	check(t, err)
+	if _, err = next.Watch(t.Context(), job.ID); err == nil {
+		t.Fatal("unrelated job accepted")
+	}
+	watch, err = next.Watch(t.Context(), second.ID)
+	check(t, err)
+	check(t, f.turns.CancelUserTurns(t.Context(), owner.ID))
+	select {
+	case ev := <-watch:
+		if ev.Status != "canceled" || ev.JobID != second.ID {
+			t.Fatal("wrong active watch result")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing event")
+	}
+}
+
+func TestLiveJobResultProjection(t *testing.T) {
+	row := store.TurnRecord{Turn: contract.Turn{ID: "root", RootTurnID: "root", Status: contract.TurnSucceeded}, Events: []contract.TurnEvent{
+		{TurnID: "root", Kind: contract.EventDetail, Text: "internal"},
+		{TurnID: "root", Kind: contract.EventAnswer, Text: "Bea"},
+		{TurnID: "root", Kind: contract.EventAnswer, Text: "rer private\n" + strings.Repeat("字", 260)},
+	}}
+	event, done := jobResult(contract.ProductPolicy{ShowExecutionDetails: true}, row)
+	if !done || event.Status != "done" || !strings.HasPrefix(event.Summary, "[redacted]\n字") || len([]rune(event.Summary)) != 240 {
+		t.Fatal("unsafe or unbounded job result")
+	}
+	row.Status = contract.TurnFailed
+	if ev, _ := jobResult(contract.ProductPolicy{}, row); ev.Status != "failed" || ev.Summary != "" {
+		t.Fatal("failure exposed answer")
+	}
+}
+
+func TestLiveRealtimeEnabled(t *testing.T) {
+	f := setup(t)
+	var enabled, configured, invited atomic.Bool
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/control/realtime" || r.Header.Get("Authorization") != "Bearer control" {
+			t.Error("wrong control request")
+		}
+		json.NewEncoder(w).Encode(contract.RealtimePublicSettings{APIKeyConfigured: configured.Load(), RealtimeConfig: contract.RealtimeConfig{Enabled: enabled.Load(), AllowInvited: invited.Load()}})
+	}))
+	defer gateway.Close()
+	f.admin = newAdminClient(gateway.URL, "control")
+	if f.realtimeEnabled(t.Context(), "admin") {
+		t.Fatal("default on")
+	}
+	enabled.Store(true)
+	if f.realtimeEnabled(t.Context(), "admin") {
+		t.Fatal("unconfigured key")
+	}
+	configured.Store(true)
+	if !f.realtimeEnabled(t.Context(), "admin") || f.realtimeEnabled(t.Context(), "user") {
+		t.Fatal("wrong role gating")
+	}
+	invited.Store(true)
+	if !f.realtimeEnabled(t.Context(), "user") {
+		t.Fatal("invited user denied")
+	}
+}
