@@ -32,6 +32,9 @@ export type LiveClientEvent =
   | { type: "interrupt"; reason: LiveInterruptReason }
   | { type: "set_mode"; hands_free?: boolean; voice_out?: boolean }
   | { type: "confirm"; action_id: string; approved: boolean }
+  | { type: "voiceprint_enroll" }
+  | { type: "voiceprint_toggle"; enabled: boolean }
+  | { type: "voiceprint_clear" }
 
 export type LiveAnnotationKind = "box" | "circle" | "arrow" | "line" | "callout"
 
@@ -49,11 +52,15 @@ export interface LiveAnnotation {
 }
 
 export interface LiveServerEvent {
-  type: "state" | "transcript" | "hud" | "canvas" | "reply" | "notice" | "ask" | "say" | "error"
+  type: "state" | "transcript" | "hud" | "canvas" | "reply" | "notice" | "ask" | "say" | "voiceprint" | "error"
   state?: LiveState
   listen_state?: LiveListenState
   control_epoch?: number
   asr_available?: boolean
+  voiceprint_available?: boolean
+  voiceprint_enrolled?: boolean
+  voiceprint_enabled?: boolean
+  voiceprint_enrolling?: boolean
   vision_engine?: string
   utterance_id?: string
   text?: string

@@ -79,7 +79,7 @@ const (
 // LiveClientEvent is a JSON control message sent from the browser over /api/sandbox/live.
 // Binary WebSocket frames on the same socket carry raw 16 kHz mono PCM16 audio chunks.
 type LiveClientEvent struct {
-	Type        string `json:"type"` // audio_start | audio_commit | audio_stop | utterance | interrupt | set_mode | confirm
+	Type        string `json:"type"` // audio_start | audio_commit | audio_stop | utterance | interrupt | set_mode | confirm | voiceprint_enroll | voiceprint_toggle | voiceprint_clear
 	UtteranceID string `json:"utterance_id,omitempty"`
 	Mode        string `json:"mode,omitempty"` // continuous | single
 	SampleRate  int    `json:"sample_rate,omitempty"`
@@ -87,6 +87,7 @@ type LiveClientEvent struct {
 	Reason      string `json:"reason,omitempty"` // barge_in | esc | take_control | human_input | stop | disconnect | snip | reset
 	HandsFree   *bool  `json:"hands_free,omitempty"`
 	VoiceOut    *bool  `json:"voice_out,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
 	ActionID    string `json:"action_id,omitempty"`
 	Approved    *bool  `json:"approved,omitempty"`
 }
@@ -106,11 +107,15 @@ type LiveAnnotation struct {
 
 // LiveServerEvent is a sanitized C5 JSON event pushed to the browser over /api/sandbox/live.
 type LiveServerEvent struct {
-	Type         string           `json:"type"` // state | transcript | hud | canvas | reply | notice | ask | say | error
-	State        LiveState        `json:"state,omitempty"`
-	ListenState  string           `json:"listen_state,omitempty"` // off | listening | speech | decoding | unavailable
-	ControlEpoch int64            `json:"control_epoch,omitempty"`
-	ASRAvailable *bool            `json:"asr_available,omitempty"`
+	Type                string           `json:"type"` // state | transcript | hud | canvas | reply | notice | ask | say | voiceprint | error
+	State               LiveState        `json:"state,omitempty"`
+	ListenState         string           `json:"listen_state,omitempty"` // off | listening | speech | decoding | unavailable
+	ControlEpoch        int64            `json:"control_epoch,omitempty"`
+	ASRAvailable        *bool            `json:"asr_available,omitempty"`
+	VoiceprintAvailable *bool            `json:"voiceprint_available,omitempty"`
+	VoiceprintEnrolled  *bool            `json:"voiceprint_enrolled,omitempty"`
+	VoiceprintEnabled   *bool            `json:"voiceprint_enabled,omitempty"`
+	VoiceprintEnrolling *bool            `json:"voiceprint_enrolling,omitempty"`
 	VisionEngine string           `json:"vision_engine,omitempty"`
 	UtteranceID  string           `json:"utterance_id,omitempty"`
 	Text         string           `json:"text,omitempty"`
