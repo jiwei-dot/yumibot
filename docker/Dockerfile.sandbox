@@ -27,10 +27,11 @@ RUN if [ -n "$APT_MIRROR" ]; then \
         rm -f /etc/apt/sources.list.d/google-chrome.list; \
     fi \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        python3-pil scrot xclip xdotool \
+        at-spi2-core gir1.2-atspi-2.0 python3-gi python3-pil scrot xclip xdotool \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=cli /usr/local/ /usr/local/
 COPY --from=builder /turn-runner /usr/local/bin/
+COPY --chmod=0755 docker/a11y-tree.py /usr/local/bin/yumi-a11y
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/
 RUN mv /opt/google/chrome/google-chrome /opt/google/chrome/google-chrome.real
 COPY --chmod=0755 docker/chrome-wrapper.sh /opt/google/chrome/google-chrome

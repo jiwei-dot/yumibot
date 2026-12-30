@@ -27,7 +27,25 @@ xdpyinfo -display "$DISPLAY" >/dev/null
 rm -f "$HOME/.config/google-chrome/SingletonLock" \
       "$HOME/.config/google-chrome/SingletonSocket" \
       "$HOME/.config/google-chrome/SingletonCookie"
-dbus-run-session -- startxfce4 &
+export ACCESSIBILITY_ENABLED=1 GTK_MODULES=gail:atk-bridge QT_ACCESSIBILITY=1 NO_AT_BRIDGE=0
+dbus-run-session -- sh -c '
+    # The private runtime directory and inherited umask keep this file 0600.
+    printf "%s\n" "$DBUS_SESSION_BUS_ADDRESS" > "$XDG_RUNTIME_DIR/dbus.addr"
+    if [ -x /usr/libexec/at-spi-bus-launcher ]; then
+        /usr/libexec/at-spi-bus-launcher --launch-immediately --a11y=1 &
+    fi
+    exec startxfce4
+' &
+
+# Apps opened by the runner need the same bus as apps opened from XFCE.
+for ((i=0; i<50; i++)); do
+    if [[ -s "$XDG_RUNTIME_DIR/dbus.addr" ]]; then
+        IFS= read -r DBUS_SESSION_BUS_ADDRESS < "$XDG_RUNTIME_DIR/dbus.addr" || true
+        export DBUS_SESSION_BUS_ADDRESS
+        break
+    fi
+    sleep 0.02
+done
 RUNNER_TOKEN="$RUNNER_TOKEN" turn-runner &
 unset RUNNER_TOKEN
 

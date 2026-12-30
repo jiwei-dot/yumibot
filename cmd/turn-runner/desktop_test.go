@@ -118,12 +118,129 @@ func desktopRequest(t *testing.T, h http.Handler, path string, body any, status 
 
 func TestDesktopAuth(t *testing.T) {
 	h := newHandler(t.TempDir(), "test-secret")
-	for path, method := range map[string]string{"/desktop/frame": "GET", "/desktop/act": "POST", "/desktop/control": "POST"} {
+	for path, method := range map[string]string{"/desktop/a11y": "GET", "/desktop/frame": "GET", "/desktop/act": "POST", "/desktop/control": "POST"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(method, path, nil))
 		if w.Code != 401 {
 			t.Fatalf("%s returned %d", path, w.Code)
 		}
+	}
+}
+
+func a11yTestHandler(t *testing.T, script string) http.Handler {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "yumi-a11y")
+	if script != "" {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nset -e\n"+script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return newRunnerHandler("", "test-secret", &desktop{
+		ops: &fakeDesktop{width: 1600, height: 900}, a11yHelper: path,
+	})
+}
+
+func TestDesktopA11ySnapshot(t *testing.T) {
+	t.Setenv("RUNNER_TOKEN", "private")
+	t.Setenv("VNC_PASSWORD", "private")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/desktop")
+	t.Setenv("XDG_RUNTIME_DIR", "/runtime")
+	t.Setenv("ACCESSIBILITY_ENABLED", "1")
+	t.Setenv("GTK_MODULES", "gail:atk-bridge")
+	t.Setenv("QT_ACCESSIBILITY", "1")
+	t.Setenv("NO_AT_BRIDGE", "0")
+	h := a11yTestHandler(t, `
+test -z "$RUNNER_TOKEN$VNC_PASSWORD"
+test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/desktop
+test "$XDG_RUNTIME_DIR" = /runtime
+test "$ACCESSIBILITY_ENABLED:$GTK_MODULES:$QT_ACCESSIBILITY:$NO_AT_BRIDGE" = 1:gail:atk-bridge:1:0
+cat <<'JSON'
+{"available":true,"elapsed_ms":28,"screen_epoch":999,"truncated":true,
+ "window":{"app":"xfce4-terminal","title":"Terminal","bounds":[0,26,800,500]},
+ "elements":[
+   {"id":"e1","role":"push button","name":"File","focused":true,"bounds":[12,54,40,24],"cx":32,"cy":66},
+   {"id":"e2","role":"entry","name":"User","value":"Alice"},
+   {"id":"e3","role":"password text","name":"Password","value":"must-be-redacted"},
+   {"id":"e4","role":"text","sensitive":true,"value":"must-be-redacted"}]}
+JSON`)
+	var frame contract.DesktopFrame
+	desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/desktop/a11y", nil)
+	r.Header.Set("Authorization", auth)
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("status %d, headers %v", w.Code, w.Header())
+	}
+	if strings.Contains(w.Body.String(), "must-be-redacted") {
+		t.Fatal("sensitive value leaked")
+	}
+	var got contract.DesktopA11yTree
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Available || !got.Truncated || got.ElapsedMS != 28 || got.ScreenEpoch != frame.ScreenEpoch ||
+		got.Window == nil || *got.Window != (contract.DesktopA11yWindow{App: "xfce4-terminal", Title: "Terminal", Bounds: [4]int{0, 26, 800, 500}}) {
+		t.Fatalf("unexpected tree %+v", got)
+	}
+	button := contract.DesktopA11yElement{ID: "e1", Role: "push button", Name: "File", Focused: true, Bounds: [4]int{12, 54, 40, 24}, CX: 32, CY: 66}
+	if len(got.Elements) != 4 || got.Elements[0] != button || got.Elements[1].Value != "Alice" ||
+		!got.Elements[2].Sensitive || !got.Elements[3].Sensitive || got.Elements[2].Value != "" || got.Elements[3].Value != "" {
+		t.Fatalf("unexpected elements %+v", got.Elements)
+	}
+	var action contract.DesktopActionResult
+	desktopRequest(t, h, "/desktop/act", contract.DesktopAction{Kind: contract.DesktopClick, ScreenEpoch: frame.ScreenEpoch}, 200, &action)
+	if !action.Applied || action.ScreenEpoch != frame.ScreenEpoch+1 {
+		t.Fatalf("snapshot changed the epoch: %+v", action)
+	}
+	desktopRequest(t, h, "/desktop/a11y", nil, 200, &got)
+	if got.ScreenEpoch != action.ScreenEpoch {
+		t.Fatalf("stale snapshot epoch %d", got.ScreenEpoch)
+	}
+}
+
+func TestDesktopA11yFallback(t *testing.T) {
+	for _, tc := range []struct{ name, script, reason string }{
+		{"missing", "", "unavailable"},
+		{"crash", "echo private-error >&2; exit 1", "unavailable"},
+		{"invalid", "echo invalid", "invalid"},
+		{"empty", "echo '{}'", "invalid"},
+		{"no bus", `echo '{"available":false,"reason":"no session bus"}'`, "no session bus"},
+		{"timeout", "sleep 5; echo '{}'", "timed out"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := a11yTestHandler(t, tc.script)
+			var frame contract.DesktopFrame
+			desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
+			start := time.Now()
+			var got contract.DesktopA11yTree
+			desktopRequest(t, h, "/desktop/a11y", nil, 200, &got)
+			if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+				t.Fatalf("helper took %s", elapsed)
+			}
+			if got.Available || got.ScreenEpoch != frame.ScreenEpoch || !strings.Contains(got.Reason, tc.reason) ||
+				strings.Contains(got.Reason, "private-error") || len(got.Elements) != 0 {
+				t.Fatalf("unexpected fallback %+v", got)
+			}
+			desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
+		})
+	}
+}
+
+func TestDesktopA11yBusy(t *testing.T) {
+	d := &desktop{}
+	d.observe(1600, 900, "")
+	if err := d.lock(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer d.unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	w := httptest.NewRecorder()
+	d.a11y(w, httptest.NewRequestWithContext(ctx, "GET", "/desktop/a11y", nil))
+	var got contract.DesktopA11yTree
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Available || got.ScreenEpoch != 1 || got.Reason != "desktop busy" {
+		t.Fatalf("unexpected response %d %s", w.Code, w.Body)
 	}
 }
 

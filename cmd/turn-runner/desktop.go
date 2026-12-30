@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,7 +45,8 @@ type capturedFrame struct {
 const geometryTTL = 2 * time.Second
 
 type desktop struct {
-	ops desktopOps
+	ops        desktopOps
+	a11yHelper string
 
 	// Serialize snapshots and actions through completion, including the
 	// geometry check. The screen size is independent of the JPEG size.
@@ -54,7 +56,7 @@ type desktop struct {
 	frameHash     string
 	width, height int
 	geometryAt    time.Time
-	screenEpoch   int64
+	screenEpoch   atomic.Int64 // Also read when an accessibility request times out waiting for the gate.
 
 	// Reset must be able to interrupt an action while it holds the gate.
 	controlMu     sync.Mutex
@@ -86,7 +88,7 @@ func (d *desktop) observe(width, height int, hash string) {
 	// checks before actions must preserve the last observed hash.
 	changed := hash != "" && d.frameHash != "" && hash != d.frameHash
 	if d.width != width || d.height != height || changed {
-		d.screenEpoch++
+		d.screenEpoch.Add(1)
 	}
 	d.width, d.height = width, height
 	d.geometryAt = time.Now()
@@ -122,8 +124,51 @@ func (d *desktop) snapshot(ctx context.Context, maxWidth int) (contract.DesktopF
 		return contract.DesktopFrame{}, err
 	}
 	d.observe(frame.sourceWidth, frame.sourceHeight, frame.FrameHash)
-	frame.ScreenEpoch = d.screenEpoch
+	frame.ScreenEpoch = d.screenEpoch.Load()
 	return frame.DesktopFrame, nil
+}
+
+func (d *desktop) a11y(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 600*time.Millisecond)
+	defer cancel()
+	tree := contract.DesktopA11yTree{Reason: "desktop busy"}
+	if d.lock(ctx) == nil {
+		tree = readA11y(ctx, d.a11yHelper)
+		tree.ScreenEpoch = d.screenEpoch.Load()
+		d.unlock()
+	} else {
+		tree.ScreenEpoch = d.screenEpoch.Load()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(tree)
+}
+
+func readA11y(ctx context.Context, helper string) contract.DesktopA11yTree {
+	cmd := desktopCommand(ctx, helper)
+	// Stop the inspector and its descendants together, including any process
+	// still holding the output pipe after a timeout.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 10 * time.Millisecond
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return contract.DesktopA11yTree{Reason: "accessibility helper timed out"}
+	}
+	if err != nil {
+		return contract.DesktopA11yTree{Reason: "accessibility helper unavailable"}
+	}
+	var tree contract.DesktopA11yTree
+	if json.Unmarshal(out, &tree) != nil || (!tree.Available && tree.Reason == "") {
+		return contract.DesktopA11yTree{Reason: "invalid accessibility response"}
+	}
+	for i := range tree.Elements {
+		e := &tree.Elements[i]
+		if e.Sensitive || strings.EqualFold(e.Role, "password text") {
+			e.Value, e.Sensitive = "", true
+		}
+	}
+	return tree
 }
 
 func decodeDesktop(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -162,7 +207,7 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (result
 	}
 	defer d.unlock()
 	stale := func(reason string) contract.DesktopActionResult {
-		return contract.DesktopActionResult{Stale: true, Reason: reason, ScreenEpoch: d.screenEpoch}
+		return contract.DesktopActionResult{Stale: true, Reason: reason, ScreenEpoch: d.screenEpoch.Load()}
 	}
 	d.controlMu.Lock()
 	if a.ControlEpoch < d.controlEpoch {
@@ -196,7 +241,8 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (result
 
 	// Reject known stale input without even querying X11.
 	mismatch := func() bool {
-		return a.ScreenEpoch > 0 && d.screenEpoch > 0 && a.ScreenEpoch != d.screenEpoch
+		epoch := d.screenEpoch.Load()
+		return a.ScreenEpoch > 0 && epoch > 0 && a.ScreenEpoch != epoch
 	}
 	if mismatch() {
 		return stale("stale screen_epoch"), nil
@@ -218,12 +264,12 @@ func (d *desktop) perform(ctx context.Context, a contract.DesktopAction) (result
 		return contract.DesktopActionResult{}, err
 	}
 	if a.Kind != contract.DesktopWait {
-		d.screenEpoch++
+		d.screenEpoch.Add(1)
 	}
 	if a.Kind == contract.DesktopOpenApp {
 		d.geometryAt = time.Time{}
 	}
-	return contract.DesktopActionResult{Applied: true, ScreenEpoch: d.screenEpoch, Width: d.width, Height: d.height}, nil
+	return contract.DesktopActionResult{Applied: true, ScreenEpoch: d.screenEpoch.Load(), Width: d.width, Height: d.height}, nil
 }
 
 func (d *desktop) control(w http.ResponseWriter, r *http.Request) {

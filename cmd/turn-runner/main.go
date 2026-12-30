@@ -53,10 +53,14 @@ func newHandler(workspace, token string) http.Handler {
 }
 
 func newHandlerWithDesktop(workspace, token string, ops desktopOps) http.Handler {
+	return newRunnerHandler(workspace, token, &desktop{ops: ops, a11yHelper: "/usr/local/bin/yumi-a11y"})
+}
+
+func newRunnerHandler(workspace, token string, d *desktop) http.Handler {
 	s := &runner{workspace: workspace, runs: make(map[string]*run)}
-	d := &desktop{ops: ops}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /desktop/frame", d.frame)
+	mux.HandleFunc("GET /desktop/a11y", d.a11y)
 	mux.HandleFunc("POST /desktop/act", d.act)
 	mux.HandleFunc("POST /desktop/control", d.control)
 	mux.HandleFunc("POST /runs", s.start)
@@ -189,7 +193,10 @@ func prepareDSH(cmd *exec.Cmd, spec contract.RunSpec) (func(), error) {
 // Keep the runner token out of child processes, including the clipboard owner.
 func childEnv() []string {
 	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}
-	for _, key := range []string{"HOME", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"} {
+	for _, key := range []string{
+		"HOME", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+		"ACCESSIBILITY_ENABLED", "GTK_MODULES", "QT_ACCESSIBILITY", "NO_AT_BRIDGE",
+	} {
 		if value, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+value)
 		}
