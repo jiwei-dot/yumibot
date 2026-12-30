@@ -1,6 +1,7 @@
 package live
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -185,6 +186,104 @@ func TestVisionProxyTimeouts(t *testing.T) {
 	}
 	if transport.ResponseHeaderTimeout != 6*time.Second || proxyClient.Timeout != 12*time.Second {
 		t.Fatalf("vision timeouts: headers %v, total %v", transport.ResponseHeaderTimeout, proxyClient.Timeout)
+	}
+}
+
+func TestVisionRateLimitError(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   time.Duration
+	}{
+		{"", 0}, {"invalid", 0}, {"-1", 0}, {"0", 0}, {"5", 5 * time.Second}, {"120", time.Minute},
+	} {
+		addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+			if tc.header != "" {
+				w.Header().Set("Retry-After", tc.header)
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		_, err := providers[0].request(t.Context(), addr, "token", "prompt", nil, screenshotSize{960, 540}, &modelTiming{})
+		limit, ok := errors.AsType[*rateLimitError](err)
+		if !errors.Is(err, errRateLimit) || !ok || limit.retryAfter != tc.want {
+			t.Errorf("Retry-After %q: got %#v, want rate limit with delay %v", tc.header, err, tc.want)
+		}
+	}
+}
+
+func TestVisionGatewayRateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, retryAfter string
+		recover          bool
+		wantCalls        int
+	}{
+		{"short wait succeeds", "1", true, 2},
+		{"persistent limit", "1", false, 2},
+		{"long wait", "30", false, 1},
+		{"no wait", "0", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Model string
+					Tier  string `json:"service_tier"`
+				}
+				p := providers[0]
+				if json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != p.model || body.Tier != p.tier ||
+					r.Header.Get("Authorization") != "Bearer ticket-"+p.model {
+					t.Errorf("unexpected provider, tier or lease: %+v", body)
+				}
+				if calls.Add(1) == 2 && tc.recover {
+					tool(w, `{"action":"done"}`)
+					return
+				}
+				w.Header().Set("Retry-After", tc.retryAfter)
+				w.WriteHeader(http.StatusTooManyRequests)
+			})
+			f := newFixture(t, Config{ProxyURL: addr}, "")
+			c := f.dial(t)
+			readUntil(t, c, "idle")
+			start := time.Now()
+			send(t, c, "utterance", "选择目标")
+			if !tc.recover {
+				if ev := readUntil(t, c, "error"); ev.Code != contract.ErrCodeRateLimited {
+					t.Fatalf("expected rate_limited, got %+v", ev)
+				}
+			}
+			readUntil(t, c, "idle")
+			if tc.wantCalls == 2 && time.Since(start) < time.Second {
+				t.Fatal("retried before Retry-After elapsed")
+			}
+			m := lastTurn(t)
+			if int(calls.Load()) != tc.wantCalls || m.VisionCalls != tc.wantCalls || m.FallbackCount != 0 ||
+				len(f.issued) != 1 || tc.recover && m.DoneReason != "done" {
+				t.Fatalf("calls=%d leases=%d metrics=%+v", calls.Load(), len(f.issued), m)
+			}
+		})
+	}
+}
+
+func TestVisionInterruptDuringRetryAfter(t *testing.T) {
+	limited := make(chan struct{})
+	var calls atomic.Int64
+	addr := proxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.(http.Flusher).Flush()
+		if calls.Add(1) == 1 {
+			close(limited)
+		}
+	})
+	f := newFixture(t, Config{ProxyURL: addr}, "")
+	c := f.dial(t)
+	readUntil(t, c, "idle")
+	send(t, c, "utterance", "选择目标")
+	receive(t, limited)
+	send(t, c, "interrupt", "barge_in")
+	readUntil(t, c, "paused")
+	// The lease must be released before the five-second retry timer expires.
+	if receive(t, f.revoked) != receive(t, f.issued).TurnID || calls.Load() != 1 {
+		t.Fatal("interrupted retry made another request or leaked its lease")
 	}
 }
 

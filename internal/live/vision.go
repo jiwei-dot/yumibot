@@ -33,6 +33,13 @@ var (
 	errTierRejected = errors.New("priority request rejected")
 )
 
+type rateLimitError struct {
+	retryAfter time.Duration
+}
+
+func (*rateLimitError) Error() string { return errRateLimit.Error() }
+func (*rateLimitError) Unwrap() error { return errRateLimit }
+
 type provider struct {
 	engine                    contract.EngineKind
 	model, path, effort, tier string
@@ -561,7 +568,7 @@ func (s *session) allowCall(now time.Time) bool {
 	for len(s.calls) > 0 && !now.Before(s.calls[0].Add(time.Minute)) {
 		s.calls = s.calls[1:]
 	}
-	if len(s.calls) >= 40 {
+	if len(s.calls) >= 90 {
 		return false
 	}
 	s.calls = append(s.calls, now)
@@ -611,6 +618,7 @@ func (t *visionTurn) lease(ctx context.Context, p provider) (string, error) {
 
 func (t *visionTurn) next(ctx context.Context, prompt string, imageJPEG []byte, size screenshotSize) (step, error) {
 	attempted := false
+	retried429 := false
 	for _, p := range providers {
 		if ctx.Err() != nil || t.epoch.Load() != t.controlEpoch {
 			return step{}, context.Canceled
@@ -639,7 +647,24 @@ func (t *visionTurn) next(ctx context.Context, prompt string, imageJPEG []byte, 
 			if err == nil {
 				return v, nil
 			}
-			if !errors.Is(err, errTierRejected) {
+			if errors.Is(err, errRateLimit) {
+				// All providers share the gateway's per-user rate limit.
+				limit, ok := errors.AsType[*rateLimitError](err)
+				if retried429 || !ok || limit.retryAfter <= 0 || limit.retryAfter > 5*time.Second {
+					return step{}, errRateLimit
+				}
+				if t.epoch.Load() != t.controlEpoch {
+					return step{}, context.Canceled
+				}
+				retried429 = true
+				select {
+				case <-ctx.Done():
+					return step{}, ctx.Err()
+				case <-time.After(limit.retryAfter):
+				}
+			} else if errors.Is(err, errTierRejected) {
+				p.tier = "" // Retry once on the same model and lease.
+			} else {
 				break
 			}
 			if ctx.Err() != nil || t.epoch.Load() != t.controlEpoch {
@@ -648,7 +673,6 @@ func (t *visionTurn) next(ctx context.Context, prompt string, imageJPEG []byte, 
 			if !t.allowCall(time.Now()) {
 				return step{}, errRateLimit
 			}
-			p.tier = "" // Retry once on the same model and lease.
 		}
 	}
 	return step{}, errVision
@@ -1008,6 +1032,11 @@ func (p provider) request(ctx context.Context, base, token, prompt string, jpeg 
 		return step{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// Missing, negative or malformed delays must not trigger a retry.
+		seconds, _ := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("Retry-After")), 10, 64)
+		return step{}, &rateLimitError{retryAfter: time.Duration(min(seconds, 60)) * time.Second}
+	}
 	if resp.StatusCode == http.StatusBadRequest && p.tier != "" {
 		return step{}, errTierRejected
 	}

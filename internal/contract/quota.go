@@ -59,7 +59,7 @@ func PresetQuota(preset QuotaPreset) (UserQuota, bool) {
 			RootBudgetMicros:    Int64Ptr(5_000_000),
 			DailyAPIMicros:      20_000_000,
 			RootTurnAPIMicros:   5_000_000,
-			RequestsPerMinute:   30,
+			RequestsPerMinute:   90,
 			MaxActiveRoots:      IntPtr(1),
 			MaxParallelRequests: IntPtr(4),
 			AllowAPIFallback:    false,

@@ -115,7 +115,7 @@ class ConfigTests(unittest.TestCase):
             model.parent.mkdir()
             model.touch()
             config = server.Config.from_env()
-            self.assertEqual((config.speaker_model, config.speaker_threshold), (model, 0.32))
+            self.assertEqual((config.speaker_model, config.speaker_threshold), (model, 0.26))
             fake = Mock()
             with patch.dict("sys.modules", sherpa_onnx=fake):
                 server.load_speaker(config)
@@ -1009,7 +1009,7 @@ class SpeakerTests(ListenerTests):
         self.assertFalse(self.offline.inputs)
 
     async def test_threshold_boundaries_silence_and_fail_closed(self):
-        reader, writer = await self.start_speaker([0.237, 0.24, 0.31, 0.32, 0.19, 0.21],
+        reader, writer = await self.start_speaker([0.199, 0.20, 0.259, 0.26, 0.19, 0.21],
                                                   "short", "long", "floor", "disabled", "empty")
         writer.write(command("set_speaker", enabled=True, embedding=[1, 0]))
         writer.write(frame(2, bytes(64000)) + command("commit"))
@@ -1028,6 +1028,13 @@ class SpeakerTests(ListenerTests):
                          + frame(2, b"\x00\x40" * 16000) + command("commit"))
             await self.transcript(reader, "hello", False)
             await self.transcript(reader, text, True)
+
+    async def test_short_speech_reduces_custom_threshold_by_six_points(self):
+        reader, writer = await self.start_speaker([0.33, 0.34], "accepted")
+        writer.write(command("set_speaker", embedding=[1, 0], threshold=0.40))
+        for text in ("", "accepted"):
+            writer.write(frame(2, b"\x00\x40" * 16000) + command("commit"))
+            await self.transcript(reader, text, True, **({} if text else {"empty": True}))
 
     async def test_bad_references_close_without_decoding(self):
         await self.start_speaker([])

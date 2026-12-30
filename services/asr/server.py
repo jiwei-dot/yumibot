@@ -57,7 +57,7 @@ class Config:
     min_peak: float = 0.002
     streaming_partials: bool = True
     speaker_model: Path | None = None
-    speaker_threshold: float = 0.32
+    speaker_threshold: float = 0.26
 
     def __post_init__(self):
         if not ipaddress.ip_address(self.host).is_loopback:
@@ -361,7 +361,7 @@ class Final:
             elif locked:
                 threshold = self.speaker_threshold
                 if self.speech_ms < 1500:
-                    threshold = max(0.20, threshold - 0.08)
+                    threshold = max(0.20, threshold - 0.06)
                 try:
                     vector = extract_speaker(speaker, self.audio, self.rate)
                     cosine = np.dot(vector, self.speaker_embedding)

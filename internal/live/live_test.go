@@ -506,15 +506,17 @@ func TestRateGuardIncludesFallback(t *testing.T) {
 	f := newFixture(t, Config{ProxyURL: addr}, "")
 	c := f.dial(t)
 	readUntil(t, c, "idle")
-	for i := 0; i <= 8; i++ { // Two attempts per Codex model, then DeepSeek.
+	const limit = 90
+	const turns = limit / 5 // Two attempts per Codex model, then DeepSeek.
+	for i := 0; i <= turns; i++ {
 		send(t, c, "utterance", "找到设置")
 		ev := readUntil(t, c, "error")
-		if (i == 8) != (ev.Code == contract.ErrCodeRateLimited) || strings.Contains(ev.Message, "private") {
+		if (i == turns) != (ev.Code == contract.ErrCodeRateLimited) || strings.Contains(ev.Message, "private") {
 			t.Fatal(i, ev)
 		}
 		readUntil(t, c, "idle")
 	}
-	if calls.Load() != 40 {
+	if calls.Load() != limit {
 		t.Fatal(calls.Load())
 	}
 	send(t, c, "utterance", "refresh")
@@ -524,7 +526,7 @@ func TestRateGuardIncludesFallback(t *testing.T) {
 
 	s := new(session)
 	now := time.Now()
-	for range 40 {
+	for range limit {
 		if !s.allowCall(now) {
 			t.Fatal("premature limit")
 		}
