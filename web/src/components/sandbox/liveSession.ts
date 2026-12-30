@@ -29,11 +29,12 @@ export function connect(render: (value: Snapshot) => void, disconnected: () => v
   const busy = () => working(view.state) || view.state === "speaking" || view.speaking
   function interrupt(reason: LiveInterruptReason) {
     if (closed) return
+    // Even an idle desktop can have an outstanding MCP snapshot to invalidate.
+    send({ type: "interrupt", reason })
     if (reason === "human_input" && !busy()) {
       if (view.annotations.length) update({ annotations: [] })
       return
     }
-    send({ type: "interrupt", reason })
     pending.length = 0
     interrupted = epoch
     input.interrupt()

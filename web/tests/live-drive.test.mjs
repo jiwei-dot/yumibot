@@ -776,6 +776,19 @@ test("Live Voice in Desktop Theater", async t => {
     assert.equal(hud(), null)
   })
 
+  await t.test("idle VNC input invalidates desktop snapshots whenever the Live socket is open", async t => {
+    const { start, canvas, sockets } = await mount(t)
+    const dispatch = type => act(async () => canvas.dispatchEvent(new Event(type, { bubbles: true })))
+    await dispatch("keydown")
+    assert.deepEqual(sockets[0].sent, [])
+    const socket = await start(true, false)
+    for (const type of ["pointerdown", "keydown"]) {
+      const before = socket.sent.length
+      await dispatch(type)
+      assert.deepEqual(socket.sent.slice(before), [{ type: "interrupt", reason: "human_input" }])
+    }
+  })
+
   await t.test("VNC input interrupts synchronously. Lock suppresses takeover, Escape yields before exiting", async t => {
     const { start, canvas, exit } = await mount(t)
     const socket = await start(true, false)
@@ -864,6 +877,21 @@ test("Live Voice in Desktop Theater", async t => {
     await socket.receive(chunk)
     assert.equal(sources.length, 2)
     assert.deepEqual(socket.sent.filter(e => e.type === "audio_start"), [continuous])
+  })
+
+  await t.test("parked listen states keep realtime playback and skip browser speech synthesis and recognition", async t => {
+    const { start, spoken, recognizers, sources } = await mount(t)
+    const socket = await start()
+    await socket.receive({ type: "state", realtime_active: true, asr_available: false })
+    for (const listen_state of ["listening", "off"]) {
+      await socket.receive({ type: "state", state: "idle", listen_state, asr_available: false })
+      await socket.receive({ type: "say", text: "收到" })
+      assert.ok(byName("Disable voice output"))
+      assert.deepEqual(spoken, [])
+      assert.equal(recognizers.length, 0)
+    }
+    await socket.receive(chunk)
+    assert.equal(sources.length, 1)
   })
 
   await t.test("PCM16-LE uses one jitter lead, drains on done and clears stale generations immediately", async t => {
@@ -1088,12 +1116,14 @@ test("Live Voice in Desktop Theater", async t => {
     await space(byName("Live Voice"))
     const text = document.createElement("textarea")
     bar().append(text)
-    await space(canvas)
     await space(byName("Live command"))
     await space(text)
+    assert.equal(socket.sent.length, count)
+    const takeover = { type: "interrupt", reason: "human_input" }
+    await space(canvas)
     await feed(120, 0.5)
     assert.equal(tracks[0].enabled, false)
-    assert.equal(socket.sent.length, count)
+    assert.deepEqual(socket.sent.slice(count), [takeover])
     await socket.receive({ type: "state", state: "acting" })
     await space(document.activeElement)
     assert.equal(tracks[0].enabled, true)
@@ -1113,7 +1143,7 @@ test("Live Voice in Desktop Theater", async t => {
     await toggle()
     assert.deepEqual(socket.sent.filter(e => e.type === "audio_start" && e.mode === "continuous"), [continuous, continuous])
     assert.ok(byName("Stop action"))
-    assert.equal(socket.sent.some(e => e.type === "interrupt"), false)
+    assert.deepEqual(socket.sent.filter(e => e.type === "interrupt"), [takeover])
   })
 
   await t.test("offline ASR uses browser interim and final results, never sends PCM, cleans up on unmount", async t => {

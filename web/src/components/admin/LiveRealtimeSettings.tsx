@@ -115,7 +115,7 @@ export function LiveRealtimeSettings() {
           <SettingsGroup variant="flat">
             {limits.map(([field, title, unit, range]) =>
               <SettingsRow key={field} title={title} htmlFor={field}
-                description={field === "daily_budget_micros" ? "Use 0 to pause sessions or -1 for unlimited. Positive limits are saved but not yet enforced." : undefined}
+                description={field === "daily_budget_micros" ? "Global UTC daily cap in USD. Use 0 to pause sessions or -1 for unlimited." : undefined}
                 control={<UnitInput id={field} unit={unit} {...range} value={numbers[field] ?? values[field]}
                   onChange={e => setNumbers({ ...numbers, [field]: e.target.value })} />} />)}
           </SettingsGroup>
