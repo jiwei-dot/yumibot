@@ -19,6 +19,11 @@ import (
 // Only explicitly reconstructed transcripts cross the browser boundary.
 type asrResult struct {
 	contract.LiveServerEvent
+	GateV1           bool      `json:"gate_v1"`
+	SegmentID        uint64    `json:"segment_id"`
+	StartSample      uint64    `json:"start_sample"`
+	ThroughSample    uint64    `json:"through_sample"`
+	EndSample        uint64    `json:"end_sample"`
 	EnrollmentID     uint64    `json:"enrollment_id,omitempty"`
 	SpeakerAvailable bool      `json:"speaker_available"`
 	OK               bool      `json:"ok"`
@@ -33,6 +38,7 @@ type speakerCommand struct {
 }
 
 type asrClient struct {
+	gate    bool
 	audio   chan input
 	results chan asrResult
 	cancel  context.CancelFunc
@@ -42,7 +48,7 @@ const asrPingInterval = 5 * time.Second
 
 // Queue the first recording while dialing. A slow handshake must never
 // delay an interrupt on the browser socket.
-func connectASR(parent context.Context, addr string, workers *sync.WaitGroup) *asrClient {
+func connectASR(parent context.Context, addr string, workers *sync.WaitGroup, gate bool) *asrClient {
 	switch strings.ToLower(addr) {
 	case "", "off", "disabled", "false", "0":
 		return nil
@@ -64,7 +70,7 @@ func connectASR(parent context.Context, addr string, workers *sync.WaitGroup) *a
 		u.Path = "/ws/asr"
 	}
 	ctx, cancel := context.WithCancel(parent)
-	a := &asrClient{audio: make(chan input, 256), results: make(chan asrResult), cancel: cancel}
+	a := &asrClient{gate: gate, audio: make(chan input, 256), results: make(chan asrResult), cancel: cancel}
 	workers.Go(func() {
 		defer close(a.results)
 		defer cancel()
@@ -78,6 +84,20 @@ func connectASR(parent context.Context, addr string, workers *sync.WaitGroup) *a
 		}
 		defer conn.Close()
 		conn.SetReadLimit(32 << 10)
+		// Never send gated PCM to a legacy transcriber. Keep the writer
+		// parked until the loopback service has advertised the protocol.
+		if gate {
+			var caps asrResult
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if conn.ReadJSON(&caps) != nil || caps.Type != "capabilities" || !caps.GateV1 {
+				return
+			}
+			select {
+			case a.results <- caps:
+			case <-ctx.Done():
+				return
+			}
+		}
 		// A pong after start associates legacy untagged transcripts with
 		// their stream. A commit pong does not guarantee a final result.
 		starts := make(chan string, cap(a.audio))
@@ -113,11 +133,18 @@ func (a *asrClient) write(ctx context.Context, conn *websocket.Conn, starts chan
 				}
 				continue
 			}
-			if conn.WriteJSON(msg.event) != nil {
+			var payload any = msg.event
+			if a.gate && msg.event.Type == "start" {
+				payload = struct {
+					contract.LiveClientEvent
+					Gate bool `json:"gate"`
+				}{msg.event, true}
+			}
+			if conn.WriteJSON(payload) != nil {
 				return
 			}
 			kind := msg.event.Type
-			if kind == "start" {
+			if kind == "start" && !a.gate {
 				select {
 				case starts <- msg.event.UtteranceID:
 				default:
@@ -167,13 +194,13 @@ func (a *asrClient) read(ctx context.Context, conn *websocket.Conn, starts <-cha
 			}
 			return
 		}
-		if ev.Type == "capabilities" || ev.Type == "speaker_enrolled" {
+		if ev.Type == "capabilities" || ev.Type == "speaker_enrolled" || a.gate && ev.Type == "speech_gate" {
 			if deliver(ev) != nil {
 				return
 			}
 			continue
 		}
-		if ev.Type != "transcript" {
+		if a.gate || ev.Type != "transcript" {
 			continue
 		}
 		if ev.UtteranceID == "" {
@@ -202,6 +229,7 @@ func (a *asrClient) send(msg input) {
 // eligible for arbitration with the current desktop turn.
 type listener struct {
 	*session
+	gateMode         bool
 	client           *asrClient
 	results          <-chan asrResult
 	voiceprint       store.Voiceprint
@@ -237,7 +265,7 @@ func (l *listener) connect(ctx context.Context) {
 		}
 		l.voiceprint, l.loadFailed = v, err != nil
 	}
-	l.client = connectASR(ctx, l.cfg.ASRURL, &l.workers)
+	l.client = connectASR(ctx, l.cfg.ASRURL, &l.workers, l.gateMode)
 	if l.client == nil {
 		l.recording = false
 		l.state("unavailable", new(false))
@@ -315,7 +343,9 @@ func (l *listener) disconnected() {
 	l.speakerAvailable, l.enrolling, l.capabilityWait = false, false, nil
 	l.voiceprintState()
 	if l.recording && l.stream.Mode == "single" {
-		l.empty()
+		if !l.gateMode {
+			l.empty()
+		}
 		l.reset()
 	}
 	// Even a failed initial dial closes results. Recording changes must

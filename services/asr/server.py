@@ -28,6 +28,8 @@ import numpy as np
 SAMPLE_RATE = 16000
 SPEAKER_MODEL = "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 VAD_WINDOW = 512  # 32 ms at 16 kHz
+GATE_PREROLL = SAMPLE_RATE // 5
+GATE_VERIFY = SAMPLE_RATE * 8 // 10
 FILLERS = {"嗯", "呃", "啊", "哦", "唉", "um", "uh"}
 MAX_MESSAGE = 1024 * 1024
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -411,6 +413,28 @@ class Final:
         return self.event
 
 
+@dataclass
+class GateCheck:
+    """A bounded snapshot for the same serialized extractor used by enrollment."""
+
+    event: dict
+    audio: np.ndarray
+    reference: np.ndarray
+    threshold: float
+
+    def resolve(self, speaker):
+        try:
+            if not self.audio.size:
+                raise ValueError("no voiced samples")
+            vector = extract_speaker(speaker, self.audio, SAMPLE_RATE)
+            if np.dot(vector, self.reference) >= np.float32(self.threshold):
+                return self.event
+        except Exception:
+            pass  # A missing model or failed extraction must never unlock speech.
+        return {"type": "speech_gate", "state": "rejected",
+                "utterance_id": self.event["utterance_id"], "segment_id": self.event["segment_id"]}
+
+
 class Session:
     """One connection's live state, owned by the streaming worker."""
 
@@ -435,6 +459,9 @@ class Session:
         self.preroll = deque(maxlen=12)
         self.rate = SAMPLE_RATE
         self.received = 0  # Real PCM only, monotonically increasing across endpoints.
+        self.gate_mode = False
+        self.enrollment_unavailable = False
+        self.segment_id = 0
         self.restart()
 
     def restart(self, utterance_id="", mode=""):
@@ -458,10 +485,13 @@ class Session:
         self.stream = None
         self.partial = ""
         self.utterance_audio = array("f")
+        self.gate_through = None
 
     def process(self, opcode, data):
         if opcode == 2:
             if self.utterance_id is None or self.awaiting_speaker:
+                if self.gate_mode:
+                    self.received += len(data) // 2  # Keep offsets aligned while saving enrollment.
                 return []  # PCM already in flight when a single utterance ended.
             samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
             base = cursor = self.received
@@ -490,6 +520,14 @@ class Session:
         if not isinstance(command, dict):
             raise WebSocketError(1008)
         kind = command.get("type")
+        if kind == "speaker_clear":
+            kind, command["enabled"] = "set_speaker", False
+        elif kind == "speaker_set":
+            kind = "set_speaker"
+        elif kind == "enroll_start":
+            kind = "enroll_speaker"
+        elif kind == "enroll_cancel":
+            kind = "cancel_enroll"
         utterance_id = command.get("utterance_id", "")
         if (not isinstance(utterance_id, str) or len(utterance_id) > 128
                 or any("\ud800" <= c <= "\udfff" for c in utterance_id)):
@@ -514,16 +552,21 @@ class Session:
             # Discard a canceled calibration or a partially decoded utterance
             # from the old policy. A missing extractor fails closed on resolve.
             self.speaker_embedding, self.speaker_threshold = vector, threshold
+            self.enrollment_unavailable = False
             self.enrolling = False
             self.restart(self.utterance_id, self.mode)
             return []
         if kind == "cancel_enroll":
-            if self.enrolling:
+            if self.enrolling or (self.enrollment_unavailable and self.gate_mode):
                 self.enrolling = False
                 self.restart(self.utterance_id, self.mode)
+            self.enrollment_unavailable = False
             return []
         if kind == "enroll_speaker":
             if self.speaker_dim is None:
+                self.enrollment_unavailable = True
+                if self.gate_mode:
+                    self.restart(self.utterance_id, self.mode)
                 return [{"type": "speaker_enrolled", "ok": False, "reason": "unavailable"}]
             attempt = command.get("enrollment_id", 0)
             if type(attempt) is not int or not 0 <= attempt < 2**64:
@@ -540,6 +583,14 @@ class Session:
             mode = command.get("mode", "")
             if mode not in ("", "single", "continuous"):
                 raise WebSocketError(1008)
+            self.gate_mode = command.get("gate", False)
+            if type(self.gate_mode) is not bool:
+                raise WebSocketError(1008)
+            if self.gate_mode:
+                if rate != SAMPLE_RATE or not utterance_id or self.normal_vad is None:
+                    raise WebSocketError(1008)
+                self.received = self.segment_id = 0
+                mode = mode or "continuous"
             self.rate = rate
             self.restart(utterance_id, mode)
             return []
@@ -549,6 +600,8 @@ class Session:
             return []  # A stale command must never flush or discard newer audio.
         if kind == "reset":
             self.enrolling = False
+            self.enrollment_unavailable = False
+            self.gate_mode = False
             self.restart()
             return []
         if self.utterance_id is None or self.awaiting_speaker:
@@ -565,6 +618,10 @@ class Session:
             events = self.window(tail, self.received, tail_size)
             if events and isinstance(events[-1], Final):
                 return events
+        if self.gate_mode and not self.enrolling:
+            if self.utterance_id is not None:
+                events.extend(self.close_gate(self.received))
+            return events
         if self.gated and self.active_start is None:
             return [self.finish("", "commit", self.received)]
         return events + self.decode(None, self.received)
@@ -587,10 +644,15 @@ class Session:
         self.vad.accept_waveform(window)
         while not self.vad.empty():
             self.vad.pop()
+        if self.gate_mode and not self.enrolling:
+            return self.gate_window(window[:size], cursor)
         events = []
         if self.vad.is_speech_detected():
             if self.active_start is None:
                 self.active_start = cursor - size
+                if self.gate_mode:  # Calibration still uses the longer enrollment VAD.
+                    events.extend(self.gate_candidate())
+                    events.append(self.gate_event("rejected"))
                 if self.recognizer is None and not self.enrolling:
                     event = {"type": "vad", "speech": True}
                     if self.utterance_id:
@@ -614,6 +676,68 @@ class Session:
             # Silero already waited for min_silence_duration.
             return self.decode(window[:size], cursor, "silence")
         return events + self.decode(window, cursor)
+
+    def gate_event(self, state, **fields):
+        return dict(type="speech_gate", state=state, utterance_id=self.utterance_id,
+                    segment_id=self.segment_id, **fields)
+
+    def gate_unavailable(self):
+        return self.enrollment_unavailable or (self.speaker_embedding is not None and self.speaker_dim is None)
+
+    def gate_candidate(self):
+        self.segment_id += 1
+        self.gate_start = max(self.start_sample, self.active_start - GATE_PREROLL)
+        return [self.gate_event("candidate", start_sample=self.gate_start)]
+
+    def gate_progress(self, cursor, verify=False):
+        if self.gate_through is None:
+            event = self.gate_event("open", start_sample=self.gate_start, through_sample=cursor)
+        else:
+            event = self.gate_event("advance", through_sample=cursor)
+        self.gate_through = cursor
+        if not verify:
+            return event
+        audio = np.frombuffer(self.utterance_audio, dtype=np.float32)
+        self.utterance_audio = array("f")
+        return GateCheck(event, audio, self.speaker_embedding, self.speaker_threshold)
+
+    def gate_window(self, samples, cursor):
+        if not self.vad.is_speech_detected():
+            return self.close_gate(cursor) if self.active_start is not None else []
+        events = []
+        locked = self.speaker_embedding is not None
+        unavailable = self.gate_unavailable()
+        if self.active_start is None:
+            self.active_start = cursor - samples.size
+            events.extend(self.gate_candidate())
+            if unavailable:
+                events.append(self.gate_event("rejected"))
+        if unavailable:
+            return events
+        if locked and not near_silence(samples, self.min_rms_dbfs, self.min_peak):
+            # Silero stays active through trailing silence. Don't count that
+            # silence toward the initial or rolling 800 ms verification.
+            self.utterance_audio.frombytes(samples.view(np.uint8))
+        if len(self.utterance_audio) >= GATE_VERIFY:
+            events.append(self.gate_progress(cursor, verify=True))
+        elif self.gate_through is None:
+            if not locked:
+                events.append(self.gate_progress(cursor))
+        elif cursor - self.gate_through >= 3 * VAD_WINDOW:
+            events.append(self.gate_progress(cursor))
+        return events
+
+    def close_gate(self, cursor):
+        events = []
+        if self.active_start is not None and not self.gate_unavailable():
+            if self.gate_through is None:
+                # Short command. Verify before releasing even the pre-roll.
+                events.append(self.gate_progress(cursor, verify=True))
+            events.append(self.gate_event("closed", end_sample=cursor))
+        if self.mode == "single":
+            self.utterance_id = None
+        self.new_segment(cursor)
+        return events
 
     def transcript(self, text, final):
         event = {"type": "transcript", "text": text, "final": final}
@@ -921,6 +1045,7 @@ class ASRServer:
 
     async def send_results(self, writer, outbox):
         run = asyncio.get_running_loop().run_in_executor
+        rejected = False
         while True:
             opcode, payload = await outbox.get()
             if opcode != 1:
@@ -931,6 +1056,19 @@ class ASRServer:
             if isinstance(payload, Final):
                 payload = await run(self.final_executor, payload.resolve, self.sense_voice, self.debug,
                                     self.config.min_rms_dbfs, self.config.min_peak, self.speaker)
+            elif isinstance(payload, GateCheck):
+                if rejected:
+                    continue
+                payload = await run(self.final_executor, payload.resolve, self.speaker)
+            if payload is not None and payload.get("type") == "speech_gate":
+                # The streaming worker may already have queued progress while
+                # verification ran. A rejection retires this entire segment.
+                if payload["state"] == "candidate":
+                    rejected = False
+                elif rejected:
+                    continue
+                elif payload["state"] == "rejected":
+                    rejected = True
             if payload is not None:
                 await send_frame(writer, 1, json.dumps(payload, ensure_ascii=False).encode())
 
@@ -942,7 +1080,8 @@ class ASRServer:
         outbox = asyncio.Queue(maxsize=16)
         # Legacy loopback clients expect the first data frame to be a transcript.
         if capabilities:
-            await outbox.put((1, {"type": "capabilities", "speaker_available": self.speaker is not None}))
+            await outbox.put((1, {"type": "capabilities", "gate_v1": True,
+                                  "speaker_available": self.speaker is not None}))
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self.send_results(writer, outbox))

@@ -266,7 +266,7 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", headers)
             opcode, payload = await receive(reader)
             self.assertEqual(opcode, 1)
-            self.assertEqual(json.loads(payload), {"type": "capabilities",
+            self.assertEqual(json.loads(payload), {"type": "capabilities", "gate_v1": True,
                                                    "speaker_available": self.service.speaker is not None})
         return reader, writer
 
@@ -890,6 +890,123 @@ class FakeSpeaker:
         self.calls += 1
         score = next(self.scores)
         return [score * 3, np.sqrt(1 - score ** 2) * 3]
+
+
+class SpeechGateTests(ListenerTests):
+    speech = VadTests.speech
+    noise = VadTests.noise
+    stop = TwoPassTests.stop
+    start = command("start", gate=True, mode="continuous", utterance_id="mic", sample_rate=16000)
+    lock = command("set_speaker", enabled=True, embedding=[1, 0], threshold=0.4)
+
+    async def open_gate(self, *scores, speaker=True, vad=True):
+        self.speaker = FakeSpeaker(*scores) if speaker else None
+        self.online = FakeRecognizer()
+        self.offline = FakeSenseVoice()
+        config = server.Config(Path("/mock"), port=0)
+        await self.launch(server.ASRServer(config, lambda _: self.online,
+                                           lambda _: FakeVad() if vad else None,
+                                           lambda _: self.offline, lambda _: self.speaker))
+        self.service.debug = Mock()
+        self.reader, self.writer = await self.connect()
+
+    async def events(self, data):
+        self.writer.write(data + frame(9, b"done"))
+        result = []
+        while True:
+            opcode, raw = await receive(self.reader)
+            if opcode == 10:
+                self.assertEqual(raw, b"done")
+                break
+            self.assertEqual(opcode, 1)
+            event = json.loads(raw)
+            if event["type"] == "speech_gate":
+                self.assertEqual(event.pop("utterance_id"), "mic")
+                self.assertEqual(event.pop("type"), "speech_gate")
+            result.append(event)
+        self.assertFalse(self.online.decoded)
+        self.assertFalse(self.offline.inputs)
+        self.service.debug.save.assert_not_called()
+        return result
+
+    async def test_silence_noise_fragmented_preroll_and_unpadded_commit(self):
+        await self.open_gate()
+        silence = frame(2, bytes(16000 * 2))
+        self.assertEqual(await self.events(self.start + silence * 60 + frame(2, self.noise * 10)), [])
+        onset = 60 * 16000 + 10 * 512
+        audio = self.speech * 4 + self.stop
+        self.assertEqual(await self.events(frame(2, audio[:174]) + frame(2, audio[174:])), [
+            dict(state="candidate", segment_id=1, start_sample=onset - 3200),
+            dict(state="open", segment_id=1, start_sample=onset - 3200, through_sample=onset + 512),
+            dict(state="advance", segment_id=1, through_sample=onset + 2048),
+            dict(state="closed", segment_id=1, end_sample=onset + 2560)])
+        # The previous segment cannot be replayed as the next one's pre-roll.
+        tail = await self.events(frame(2, self.speech[:114]) + command("commit"))
+        self.assertEqual(tail[0], dict(state="candidate", segment_id=2, start_sample=onset + 2560))
+        self.assertEqual(tail[-1], dict(state="closed", segment_id=2, end_sample=onset + 2617))
+        restart = await self.events(self.start + frame(2, self.speech))
+        self.assertEqual(restart[0], dict(state="candidate", segment_id=1, start_sample=0))
+        self.assertEqual(self.speaker.calls, 0)
+
+    async def test_verify_voiced_time_exact_threshold_and_rolling_rejection(self):
+        await self.open_gate(0.4, 0.399)
+        # The detector stays active in trailing silence. Only voiced samples count.
+        self.assertEqual(await self.events(self.lock + self.start + frame(2, self.speech * 24 + bytes(4096))),
+                         [dict(state="candidate", segment_id=1, start_sample=0)])
+        self.assertEqual(self.speaker.calls, 0)
+        self.assertEqual(await self.events(frame(2, self.speech)), [
+            dict(state="open", segment_id=1, start_sample=0, through_sample=29 * 512)])
+        progress = await self.events(frame(2, self.speech * 60 + self.stop))
+        self.assertEqual([e["state"] for e in progress], ["advance"] * 8 + ["rejected"])
+        self.assertEqual(self.speaker.calls, 2)
+
+    async def test_stranger_short_utterance_and_extraction_error(self):
+        await self.open_gate(0.399, 0.4)
+        rejected = await self.events(self.start + self.lock + frame(2, self.speech * 80 + self.stop))
+        self.assertEqual(rejected, [dict(state="candidate", segment_id=1, start_sample=0),
+                                    dict(state="rejected", segment_id=1)])
+        self.assertEqual(self.speaker.calls, 1)
+        short = await self.events(frame(2, self.speech * 5) + command("commit"))
+        self.assertEqual(short, [dict(state="candidate", segment_id=2, start_sample=81 * 512),
+                                 dict(state="open", segment_id=2, start_sample=81 * 512,
+                                      through_sample=86 * 512),
+                                 dict(state="closed", segment_id=2, end_sample=86 * 512)])
+        failed = await self.events(frame(2, self.speech * 10 + self.stop))
+        self.assertEqual([e["state"] for e in failed], ["candidate", "rejected"])
+        unlocked = await self.events(command("speaker_clear") + frame(2, self.speech))
+        self.assertEqual([e["state"] for e in unlocked], ["candidate", "open"])
+
+    async def test_missing_speaker_and_invalid_rate(self):
+        await self.open_gate(speaker=False)
+        events = await self.events(self.lock + self.start + frame(2, self.speech * 30 + self.stop))
+        self.assertEqual([e["state"] for e in events], ["candidate", "rejected"])
+        events = await self.events(command("speaker_clear") + command("enroll_start")
+                                   + frame(2, self.speech * 30 + self.stop))
+        self.assertEqual(events[0]["reason"], "unavailable")
+        self.assertEqual([e["state"] for e in events[1:]], ["candidate", "rejected"])
+        events = await self.events(command("enroll_cancel") + frame(2, self.speech))
+        self.assertEqual([e["state"] for e in events], ["candidate", "open"])
+        self.writer.write(command("start", gate=True, sample_rate=8000, utterance_id="mic"))
+        self.assertEqual(await receive(self.reader), (8, struct.pack("!H", 1008)))
+
+    async def test_missing_vad_cannot_fall_back_to_transcription(self):
+        await self.open_gate(vad=False)
+        self.writer.write(self.start + frame(2, self.speech))
+        self.assertEqual(await receive(self.reader), (8, struct.pack("!H", 1008)))
+        self.assertFalse(self.online.decoded)
+
+    async def test_enrollment_rejects_and_keeps_inflight_sample_offsets(self):
+        await self.open_gate(1, 1)
+        audio = self.speech * 50 + self.stop + self.speech * 20
+        events = await self.events(self.start + command("enroll_speaker", enrollment_id=3) + frame(2, audio))
+        self.assertEqual(events[:2], [dict(state="candidate", segment_id=1, start_sample=0),
+                                      dict(state="rejected", segment_id=1)])
+        self.assertEqual(events[2], dict(type="speaker_enrolled", ok=True, embedding=[1.0, 0.0],
+                                         enrollment_id=3, speech_ms=1600))
+        self.assertEqual(len(events), 3)
+        following = await self.events(self.lock + frame(2, self.speech * 25))
+        self.assertEqual(following[0], dict(state="candidate", segment_id=2, start_sample=len(audio)//2))
+        self.assertEqual(following[1]["through_sample"], len(audio)//2 + 12800)
 
 
 class SpeakerTests(ListenerTests):
