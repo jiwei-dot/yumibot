@@ -51,7 +51,9 @@ func (q localQwen) DialWSS(ctx context.Context, _ string, h http.Header) (*webso
 type voiceDesktop struct {
 	contract.LiveCodexRunner
 	clicks, resets atomic.Int32
-	blocked        atomic.Bool
+	openedFiles    atomic.Bool
+	blocked, slow  atomic.Bool
+	resetEpoch     atomic.Int64
 }
 
 func (d *voiceDesktop) KillTree(ctx context.Context, id string) error {
@@ -62,6 +64,9 @@ func (d *voiceDesktop) KillTree(ctx context.Context, id string) error {
 }
 
 func (d *voiceDesktop) CaptureDesktop(context.Context, int) (contract.DesktopFrame, error) {
+	if d.slow.Load() {
+		time.Sleep(400 * time.Millisecond)
+	}
 	img := image.NewRGBA(image.Rect(0, 0, 100, 100))
 	draw.Draw(img, img.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
 	var buf bytes.Buffer
@@ -71,11 +76,18 @@ func (d *voiceDesktop) CaptureDesktop(context.Context, int) (contract.DesktopFra
 func (d *voiceDesktop) InspectA11y(context.Context) (contract.DesktopA11yTree, error) {
 	return contract.DesktopA11yTree{Available: true, Elements: []contract.DesktopA11yElement{{Sensitive: true, Focused: d.blocked.Load(), Bounds: [4]int{10, 10, 30, 30}}}}, nil
 }
-func (d *voiceDesktop) PerformDesktopAction(context.Context, contract.DesktopAction) (contract.DesktopActionResult, error) {
+func (d *voiceDesktop) PerformDesktopAction(_ context.Context, action contract.DesktopAction) (contract.DesktopActionResult, error) {
 	d.clicks.Add(1)
+	if action.Kind == contract.DesktopOpenApp && action.App == "file_manager" {
+		d.openedFiles.Store(true)
+	}
 	return contract.DesktopActionResult{Applied: true}, nil
 }
-func (d *voiceDesktop) ResetDesktopControl(context.Context, int64) error { d.resets.Add(1); return nil }
+func (d *voiceDesktop) ResetDesktopControl(_ context.Context, epoch int64) error {
+	d.resetEpoch.Store(epoch)
+	d.resets.Add(1)
+	return nil
+}
 
 type voiceRig struct {
 	browser, asr *websocket.Conn
@@ -100,6 +112,11 @@ func take[T any](t *testing.T, c <-chan T) T {
 }
 
 func newVoiceRig(t *testing.T, runner contract.LiveCodexRunner, responses string) *voiceRig {
+	t.Helper()
+	return newVoiceRigModel(t, runner, responses, "gpt-5.4")
+}
+
+func newVoiceRigModel(t *testing.T, runner contract.LiveCodexRunner, responses, model string) *voiceRig {
 	t.Helper()
 	v := &voiceRig{tokens: make(chan string, 8), qwen: make(chan *websocket.Conn, 8), desktop: &voiceDesktop{LiveCodexRunner: runner}, done: make(chan struct{})}
 	up := websocket.Upgrader{}
@@ -153,7 +170,7 @@ func newVoiceRig(t *testing.T, runner contract.LiveCodexRunner, responses string
 			return
 		}
 		defer close(v.done)
-		h.Serve(r.Context(), c, v.desktop, live.User{ID: u.ID, Role: "admin", RealtimeEnabled: true, CodexModel: "gpt-5.4", Gateway: v.gateway}, nil)
+		h.Serve(r.Context(), c, v.desktop, live.User{ID: u.ID, Role: "admin", RealtimeEnabled: true, CodexModel: model, Gateway: v.gateway}, nil)
 	}))
 	v.browser, _, err = new(websocket.Dialer).Dial("ws"+strings.TrimPrefix(addr, "http"), nil)
 	check(t, err)
@@ -262,28 +279,66 @@ func TestCodexQwenRealtimeRealCLI(t *testing.T) {
 	if os.Getenv("W36_REAL_CODEX") != "1" {
 		t.Skip("set W36_REAL_CODEX=1 for installed Codex 0.180.0")
 	}
+	// Enable the strict execution gate with W36_REAL_MCP=1 once the
+	// runner grants per-tool approval and open_app supports direct calls.
+	strict := os.Getenv("W36_REAL_MCP") == "1"
+	model := "gpt-5.4"
+	if strict {
+		model = "gpt-6.3-astra"
+	}
+	var rounds atomic.Int32
 	calls := make(chan string, 4)
 	responses := listen(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.Header.Get("Authorization") == "" {
 			t.Error("missing authenticated Responses POST")
 		}
 		var in wire
-		if json.NewDecoder(r.Body).Decode(&in) != nil || in["model"] != "gpt-5.4" || !strings.Contains(fmt.Sprint(in["input"]), "say finished") {
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in["model"] != model || !strings.Contains(fmt.Sprint(in["input"]), "say finished") {
 			t.Error("invalid backing request")
 		}
 		calls <- r.URL.Path
 		w.Header().Set("Content-Type", "text/event-stream")
+		if strict {
+			switch rounds.Add(1) {
+			case 1:
+				// Astra exposes desktop tools through the functions.exec namespace.
+				item := wire{"type": "custom_tool_call", "id": "ctc_1", "call_id": "open_files", "namespace": "functions", "name": "exec", "input": `text(await tools.mcp__yumibot_desktop__desktop_act({action:{kind:"open_app",app:"files"}}))`}
+				for _, ev := range []wire{
+					{"type": "response.created", "response": wire{"id": "resp_tool"}},
+					{"type": "response.output_item.done", "item": item},
+					{"type": "response.completed", "response": wire{"id": "resp_tool", "status": "completed"}},
+				} {
+					raw, _ := json.Marshal(ev)
+					fmt.Fprintf(w, "data: %s\n\n", raw)
+				}
+				return
+			case 2:
+				input, _ := in["input"].([]any)
+				found := false
+				for _, raw := range input {
+					item, _ := raw.(wire)
+					if item["type"] == "custom_tool_call_output" && item["call_id"] == "open_files" && strings.Contains(fmt.Sprint(item["output"]), "applied") {
+						found = true
+					}
+				}
+				if !found {
+					t.Error("Codex did not return the desktop tool result")
+				}
+			default:
+				t.Error("unexpected extra backing round")
+			}
+		}
 		fmt.Fprint(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"finished\"}]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n")
 	}))
 	runner, home := realVoiceRunner(t)
-	v := newVoiceRig(t, runner, responses)
+	v := newVoiceRigModel(t, runner, responses, model)
 	pcm := bytes.Repeat([]byte{1, 2}, 3200)
 	v.start(t, pcm)
 	v.gate(t, "candidate", 1, 0, 0)
 	v.gate(t, "open", 1, 0, 1600)
 	v.gate(t, "closed", 1, 0, 3200)
 	q := v.session(t)
-	verifySegment(t, q, pcm)
+	verifySegment(t, q, pcm, true)
 	homes, err := filepath.Glob(filepath.Join(home, ".cache", "yumibot-codex-live", "session-*"))
 	check(t, err)
 	if len(homes) != 1 {
@@ -302,8 +357,20 @@ func TestCodexQwenRealtimeRealCLI(t *testing.T) {
 		t.Fatal("missing call result")
 	}
 	readVoice(t, q, "response.create")
-	speak(t, q)
-	v.spoken(t)
+	if strict && (take(t, calls) != "/openai/v1/responses" || v.desktop.clicks.Load() != 1 || !v.desktop.openedFiles.Load()) {
+		t.Fatal("expected exactly one desktop action through the real Codex MCP client")
+	}
+	speak(t, q, "r2")
+	first := v.spoken(t)
+	v.pcm(t, pcm)
+	v.gate(t, "candidate", 2, 3200, 0)
+	v.gate(t, "open", 2, 3200, 6400)
+	v.gate(t, "closed", 2, 3200, 6400)
+	verifySegment(t, q, pcm, false)
+	speak(t, q, "second")
+	if v.spoken(t) <= first {
+		t.Fatal("second spoken command reused playback generation")
+	}
 	v.typeText(t, "quiet")
 	readVoice(t, q, "conversation.item.create")
 	readVoice(t, q, "response.create")
@@ -335,21 +402,38 @@ func TestCodexQwenRealtimeRealCLI(t *testing.T) {
 
 func toolCall(t *testing.T, q *websocket.Conn, id, name string) {
 	t.Helper()
+	startToolCall(t, q, id, name)
+	finishResponse(t, q, id)
+}
+
+func startToolCall(t *testing.T, q *websocket.Conn, id, name string) {
+	t.Helper()
 	args := "{}"
 	if name == "background_agent" {
 		args = `{"prompt":"say finished"}`
 	}
 	check(t, q.WriteJSON(wire{"type": "response.created", "response": wire{"id": id}}))
 	check(t, q.WriteJSON(wire{"type": "response.function_call_arguments.done", "response_id": id, "call_id": id + "-call", "name": name, "arguments": args}))
+}
+
+func finishResponse(t *testing.T, q *websocket.Conn, id string) {
+	t.Helper()
 	check(t, q.WriteJSON(wire{"type": "response.done", "response": wire{"id": id, "status": "completed"}}))
 }
-func speak(t *testing.T, q *websocket.Conn) {
+func speak(t *testing.T, q *websocket.Conn, id string) {
 	t.Helper()
-	check(t, q.WriteJSON(wire{"type": "response.created", "response": wire{"id": "r2"}}))
-	check(t, q.WriteJSON(wire{"type": "conversation.item.input_audio_transcription.completed", "item_id": "usr", "transcript": "hello"}))
-	check(t, q.WriteJSON(wire{"type": "response.audio_transcript.delta", "item_id": "it", "response_id": "r2", "delta": "finished"}))
-	check(t, q.WriteJSON(wire{"type": "response.audio.delta", "item_id": "it", "response_id": "r2", "delta": "YWE="}))
-	check(t, q.WriteJSON(wire{"type": "response.done", "response": wire{"id": "r2", "status": "completed"}}))
+	for _, ev := range []wire{
+		{"type": "response.created", "response": wire{"id": id}},
+		{"type": "response.audio_transcript.delta", "item_id": id + "-it", "response_id": id, "delta": "fin"},
+		{"type": "response.audio.delta", "item_id": id + "-it", "response_id": id, "delta": "YWE="},
+		{"type": "conversation.item.input_audio_transcription.completed", "item_id": id + "-usr", "transcript": "hello"},
+		{"type": "response.audio.delta", "item_id": id + "-it", "response_id": id, "delta": "YmI="},
+		{"type": "response.audio_transcript.delta", "item_id": id + "-it", "response_id": id, "delta": "ished"},
+		{"type": "response.audio.delta", "item_id": id + "-it", "response_id": id, "delta": "Y2M="},
+		{"type": "response.done", "response": wire{"id": id, "status": "completed"}},
+	} {
+		check(t, q.WriteJSON(ev))
+	}
 }
 
 func (v *voiceRig) until(t *testing.T, kind string) wire {
@@ -364,28 +448,64 @@ func (v *voiceRig) until(t *testing.T, kind string) wire {
 		}
 	}
 }
-func (v *voiceRig) spoken(t *testing.T) {
+func (v *voiceRig) spoken(t *testing.T) float64 {
 	t.Helper()
-	if m := v.until(t, "transcript"); m["text"] != "hello" || m["final"] != true {
-		t.Fatal("lost user transcript")
+	chunks := []string{"YWE=", "YmI=", "Y2M="}
+	var gen float64
+	var user, notice, done, idle bool
+	for !user || !notice || !done || !idle {
+		m := readVoice(t, v.browser, "")
+		g, _ := m["generation"].(float64)
+		switch m["type"] {
+		case "error":
+			t.Fatal("unexpected browser error")
+		case "state":
+			if done && m["state"] == "idle" && g == gen {
+				idle = true
+			}
+			continue
+		case "transcript":
+			if user || m["text"] != "hello" || m["final"] != true || m["utterance_id"] != "mic" {
+				t.Fatal("wrong or duplicate user transcript")
+			}
+			user = true
+		case "audio":
+			if done {
+				t.Fatal("audio after completion")
+			}
+			if m["done"] == true {
+				if len(chunks) != 0 {
+					t.Fatal("audio completion overtook chunks")
+				}
+				done = true
+			} else {
+				if len(chunks) == 0 || m["sample_rate"] != float64(24000) || m["audio_pcm16_b64"] != chunks[0] {
+					t.Fatal("bad or duplicate spoken audio")
+				}
+				chunks = chunks[1:]
+			}
+		case "notice":
+			if notice || m["text"] != "finished" || m["done"] != true {
+				t.Fatal("wrong or duplicate response transcript")
+			}
+			notice = true
+		default:
+			continue
+		}
+		if g == 0 || gen != 0 && gen != g {
+			t.Fatal("mixed playback generations")
+		}
+		gen = g
 	}
-	audio := v.until(t, "audio")
-	if audio["sample_rate"] != float64(24000) || audio["audio_pcm16_b64"] != "YWE=" {
-		t.Fatal("bad spoken audio")
-	}
-	if done := v.until(t, "audio"); done["done"] != true || done["generation"] != audio["generation"] {
-		t.Fatal("duplicate audio or missing completion")
-	}
-	if m := v.until(t, "notice"); m["text"] != "finished" {
-		t.Fatal("missing response transcript")
-	}
+	return gen
 }
+
 func (v *voiceRig) typeText(t *testing.T, text string) {
 	t.Helper()
 	check(t, v.browser.WriteJSON(wire{"type": "utterance", "text": text}))
 }
 
-func verifySegment(t *testing.T, q *websocket.Conn, want []byte) {
+func verifySegment(t *testing.T, q *websocket.Conn, want []byte, requireImage bool) {
 	t.Helper()
 	var pcm []byte
 	imageSeen := false
@@ -403,7 +523,7 @@ func verifySegment(t *testing.T, q *websocket.Conn, want []byte) {
 			imageSeen = true
 			verifyMask(t, m)
 		case "input_audio_buffer.commit":
-			if !imageSeen || !bytes.Equal(pcm, want) {
+			if requireImage && !imageSeen || !bytes.Equal(pcm, want) {
 				t.Fatalf("early commit or clipped audio: %d of %d bytes, image %t", len(pcm), len(want), imageSeen)
 			}
 			readVoice(t, q, "response.create")
@@ -488,7 +608,15 @@ func (f fixtureCodex) attach(t *testing.T, v *voiceRig) (*fixtureStream, *websoc
 	}
 	s.rpc(t, "initialize")
 	s.rpc(t, "initialized")
-	s.rpc(t, "thread/start")
+	thread := s.rpc(t, "thread/start")
+	if thread["cwd"] != "/workspace" || thread["sandbox"] != "read-only" || thread["approvalPolicy"] != "never" || s.spec.Effort != "low" {
+		t.Fatal("incorrect live thread configuration")
+	}
+	for _, want := range []string{"mcp__yumibot_desktop__desktop_inspect", "mcp__yumibot_desktop__desktop_act", "mcp__yumibot_desktop__desktop_annotate", "open_app", "include_screenshot: true"} {
+		if !strings.Contains(fmt.Sprint(thread["developerInstructions"]), want) {
+			t.Fatalf("missing desktop guidance for %s", want)
+		}
+	}
 	if p := s.rpc(t, "thread/realtime/start"); p["includeStartupContext"] != false || p["version"] != "v2" {
 		t.Fatal("unbounded startup")
 	}
@@ -510,6 +638,30 @@ func (f fixtureCodex) attach(t *testing.T, v *voiceRig) (*fixtureStream, *websoc
 	readVoice(t, s.ws, "session.updated")
 	return s, q
 }
+func (s *fixtureStream) reorderSpeech(t *testing.T) {
+	t.Helper()
+	readVoice(t, s.ws, "response.created")
+	d1 := readVoice(t, s.ws, "response.output_audio_transcript.delta")
+	a1 := readVoice(t, s.ws, "response.output_audio.delta")
+	user := readVoice(t, s.ws, "conversation.item.input_audio_transcription.completed")
+	a2 := readVoice(t, s.ws, "response.output_audio.delta")
+	d2 := readVoice(t, s.ws, "response.output_audio_transcript.delta")
+	a3 := readVoice(t, s.ws, "response.output_audio.delta")
+	readVoice(t, s.ws, "response.done")
+	audio := func(m wire) {
+		s.recv <- wire{"method": "thread/realtime/outputAudio/delta", "params": wire{"audio": wire{"sampleRate": 24000, "data": m["delta"]}}}
+	}
+	delta := func(m wire) {
+		s.recv <- wire{"method": "thread/realtime/transcript/delta", "params": wire{"role": "assistant", "delta": m["delta"]}}
+	}
+	audio(a1)
+	delta(d1)
+	audio(a2)
+	audio(a3)
+	s.recv <- wire{"method": "thread/realtime/transcript/done", "params": wire{"role": "user", "text": user["transcript"]}}
+	delta(d2)
+}
+
 func (s *fixtureStream) text(t *testing.T, q *websocket.Conn) {
 	t.Helper()
 	p := s.rpc(t, "thread/realtime/appendText")
@@ -597,6 +749,7 @@ func TestCodexQwenRealtime(t *testing.T) {
 	got := readVoice(t, q, "input_audio_buffer.append")
 	imageFrame := readVoice(t, q, "input_image_buffer.append")
 	verifyMask(t, imageFrame)
+	time.Sleep(700 * time.Millisecond) // An intact tail can arrive beyond the old 600 ms cutoff.
 	check(t, s.ws.WriteJSON(wire{"type": "input_audio_buffer.append", "audio": tail["data"]}))
 	last := readVoice(t, q, "input_audio_buffer.append")
 	if got["audio"] != base64.StdEncoding.EncodeToString(pcm[:3200]) || last["audio"] != base64.StdEncoding.EncodeToString(pcm[3200:]) {
@@ -607,29 +760,27 @@ func TestCodexQwenRealtime(t *testing.T) {
 
 	// The fixture, like Codex, starts exactly one turn for each received
 	// handoff. A duplicate call or response.create fails the next wire read.
-	toolCall(t, q, "r1", "background_agent")
+	startToolCall(t, q, "r1", "background_agent")
 	readVoice(t, s.ws, "response.created")
 	call := readVoice(t, s.ws, "conversation.item.done")["item"].(wire)
 	if call["name"] != "background_agent" {
 		t.Fatal("missing handoff")
 	}
-	readVoice(t, s.ws, "response.done")
 	s.recv <- wire{"method": "turn/started"}
 	check(t, s.ws.WriteJSON(wire{"type": "conversation.item.create", "item": wire{"type": "function_call_output", "call_id": call["call_id"], "output": "finished"}}))
 	check(t, s.ws.WriteJSON(wire{"type": "response.create"}))
 	s.recv <- wire{"method": "turn/completed"}
 	check(t, s.ws.WriteJSON(wire{"type": "response.create"})) // duplicate must not speak twice
 	readVoice(t, q, "conversation.item.create")
-	readVoice(t, q, "response.create")
-	speak(t, q)
-	readVoice(t, s.ws, "response.created")
-	user := readVoice(t, s.ws, "conversation.item.input_audio_transcription.completed")
-	s.recv <- wire{"method": "thread/realtime/transcript/done", "params": wire{"role": "user", "text": user["transcript"]}}
-	reply := readVoice(t, s.ws, "response.output_audio_transcript.delta")
-	s.recv <- wire{"method": "thread/realtime/transcript/delta", "params": wire{"role": "assistant", "delta": reply["delta"]}}
-	delta := readVoice(t, s.ws, "response.output_audio.delta")
+	// A subsequent C4 message is a barrier proving both creates arrived
+	// before response.done and neither reached the provider prematurely.
+	check(t, s.ws.WriteJSON(wire{"type": "conversation.item.create", "item": wire{"type": "message", "role": "system", "content": []wire{{"type": "input_text", "text": "barrier"}}}}))
+	readVoice(t, q, "conversation.item.create")
+	finishResponse(t, q, "r1")
 	readVoice(t, s.ws, "response.done")
-	s.recv <- wire{"method": "thread/realtime/outputAudio/delta", "params": wire{"audio": wire{"sampleRate": 24000, "data": delta["delta"]}}}
+	readVoice(t, q, "response.create")
+	speak(t, q, "r2")
+	s.reorderSpeech(t)
 	v.spoken(t)
 
 	v.typeText(t, "quiet")
@@ -746,7 +897,7 @@ func TestCodexIdleWhileBacking(t *testing.T) {
 	readVoice(t, s.ws, "response.created")
 	readVoice(t, s.ws, "conversation.item.done")
 	readVoice(t, s.ws, "response.done")
-	s.recv <- wire{"method": "turn/started"}
+	s.recv <- wire{"method": "turn/started", "params": wire{"threadId": "fixture", "turn": wire{"id": "retired"}}}
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		if _, err := v.gateway.VerifyLease(t.Context(), s.child, contract.ScopeGatewayRealtime); err != nil {
@@ -763,6 +914,10 @@ func TestCodexIdleWhileBacking(t *testing.T) {
 	case <-s.closed:
 		t.Fatal("idle killed active backing turn")
 	default:
+	}
+	check(t, v.browser.WriteJSON(wire{"type": "interrupt", "reason": "human_input"}))
+	if p := s.rpc(t, "turn/interrupt"); p["threadId"] != "fixture" || p["turnId"] != "retired" {
+		t.Fatal("missed parked turn on takeover")
 	}
 	s.recv <- wire{"method": "turn/completed"}
 	s.revoked(t, v)
@@ -787,5 +942,71 @@ func TestCodexBlockedCaptureAndLostTail(t *testing.T) {
 	q.SetReadDeadline(time.Now().Add(time.Second))
 	if _, _, err := q.ReadMessage(); err == nil {
 		t.Fatal("blocked frame or clipped segment reached provider")
+	}
+}
+
+func TestCodexHumanTakeover(t *testing.T) {
+	runner := make(fixtureCodex, 1)
+	v := newVoiceRig(t, runner, "")
+	v.typeText(t, "do work")
+	s, q := runner.attach(t, v)
+	s.text(t, q)
+	readVoice(t, q, "response.create")
+	s.recv <- wire{"method": "turn/started", "params": wire{"threadId": "fixture", "turn": wire{"id": "work"}}}
+	var before int64
+	for before == 0 {
+		if ev := v.until(t, "state"); ev["state"] == "thinking" {
+			before = int64(ev["control_epoch"].(float64))
+		}
+	}
+	check(t, v.browser.WriteJSON(wire{"type": "human_input"}))
+	if p := s.rpc(t, "turn/interrupt"); p["threadId"] != "fixture" || p["turnId"] != "work" {
+		t.Fatal("wrong backing turn interrupted")
+	}
+	s.recv <- wire{"method": "turn/completed"}
+	deadline := time.Now().Add(2 * time.Second)
+	for v.desktop.resetEpoch.Load() != before+1 {
+		if time.Now().After(deadline) {
+			t.Fatal("takeover did not advance and reset the desktop epoch")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCodexMuteAndSlowCapture(t *testing.T) {
+	runner := make(fixtureCodex, 1)
+	v := newVoiceRig(t, runner, "")
+	v.desktop.slow.Store(true)
+	v.start(t, bytes.Repeat([]byte{1, 2}, 3200))
+	v.gate(t, "candidate", 1, 0, 0)
+	v.gate(t, "open", 1, 0, 1600)
+	s, q := runner.attach(t, v)
+	first := s.rpc(t, "thread/realtime/appendAudio")["audio"].(wire)
+	check(t, s.ws.WriteJSON(wire{"type": "input_audio_buffer.append", "audio": first["data"]}))
+	v.gate(t, "advance", 1, 0, 3200)
+	tail := s.rpc(t, "thread/realtime/appendAudio")["audio"].(wire)
+	check(t, v.browser.WriteJSON(wire{"type": "audio_stop", "utterance_id": "mic"}))
+	readVoice(t, v.asr, "reset")
+	v.until(t, "audio_resume")
+	pcm := bytes.Repeat([]byte{3, 4}, 3200)
+	v.start(t, pcm)
+	v.gate(t, "candidate", 1, 0, 0)
+	v.gate(t, "open", 1, 0, 3200)
+	v.gate(t, "closed", 1, 0, 3200)
+	next := s.rpc(t, "thread/realtime/appendAudio")["audio"].(wire)
+	// A late muted tail must not be committed with the next command.
+	for _, audio := range []wire{tail, next} {
+		check(t, s.ws.WriteJSON(wire{"type": "input_audio_buffer.append", "audio": audio["data"]}))
+	}
+	if readVoice(t, q, "input_audio_buffer.append")["audio"] != base64.StdEncoding.EncodeToString(pcm) {
+		t.Fatal("muted PCM escaped")
+	}
+	readVoice(t, q, "input_audio_buffer.commit")
+	readVoice(t, q, "response.create")
+	speak(t, q, "after-mute")
+	s.reorderSpeech(t)
+	v.spoken(t)
+	if len(runner) != 0 || len(v.qwen) != 0 {
+		t.Fatal("mute restarted a healthy wake")
 	}
 }
