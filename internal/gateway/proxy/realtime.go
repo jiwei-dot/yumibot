@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -77,6 +78,7 @@ type qwenEvent struct {
 	Type                               string                      `json:"type"`
 	Session                            struct{ ID string }         `json:"session"`
 	Response                           struct{ ID, Status string } `json:"response"`
+	Error                              struct{ Type, Code, Message string } `json:"error"`
 	ResponseID                         string                      `json:"response_id"`
 	CallID                             string                      `json:"call_id"`
 	Name, Arguments, Delta, Transcript string
@@ -290,6 +292,10 @@ func (b *realtimeBridge) run(ctx context.Context, timeout time.Duration, key str
 			if !ok {
 				realtimeError(b.client, "disconnected", "Realtime provider disconnected.")
 				return
+			}
+			if e.Type == "error" {
+				msg := strings.ReplaceAll(e.Error.Message, key, "[redacted]")
+				log.Printf("gateway realtime upstream_error type=%q code=%q message=%q", e.Error.Type, e.Error.Code, msg)
 			}
 			out := b.translate(e)
 			if out.Type == "" {

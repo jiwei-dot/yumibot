@@ -97,7 +97,7 @@ export function LiveRealtimeSettings() {
           <SettingsRow title="Voice" htmlFor="voice" target="voice" control={
             <Select value={next.voice} onValueChange={voice => setDraft({ ...draft, voice })}>
               <SelectTrigger id="voice"><SelectValue /></SelectTrigger>
-              <SelectContent>{["Cherry", "Tina", "Serena", "Ethan"].map(voice =>
+              <SelectContent>{["Tina", "Cindy", "Raymond", "Zane", "Katerina"].map(voice =>
                 <SelectItem key={voice} value={voice}>{voice}</SelectItem>)}</SelectContent>
             </Select>} />
           <SettingsRow title="Allow invited users" target="invited" htmlFor="allow_invited" control={toggle("allow_invited")} />

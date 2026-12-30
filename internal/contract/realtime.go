@@ -23,7 +23,7 @@ func DefaultRealtimeConfig() RealtimeConfig {
 	return RealtimeConfig{
 		Provider: QwenOmniRealtime, Model: "qwen3.8-omni-flash-realtime",
 		EndpointURL: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
-		Voice:       "Cherry", AllowInvited: true, IdleTimeoutSeconds: 60, ImageMinIntervalMS: 3000,
+		Voice:       "Tina", AllowInvited: true, IdleTimeoutSeconds: 60, ImageMinIntervalMS: 3000,
 		DailyBudgetMicros: 5000000, VADThreshold: 0.5, SilenceDurationMS: 600,
 	}
 }

@@ -16,7 +16,7 @@ func TestRealtimeSealedSettings(t *testing.T) {
 	defer s.Close()
 	v, err := s.Realtime()
 	if err != nil || v.APIKey != "" || v.RealtimeConfig != (contract.RealtimeConfig{
-		Provider: "qwen-omni-realtime", Model: "qwen3.8-omni-flash-realtime", Voice: "Cherry",
+		Provider: "qwen-omni-realtime", Model: "qwen3.8-omni-flash-realtime", Voice: "Tina",
 		EndpointURL: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime", AllowInvited: true,
 		IdleTimeoutSeconds: 60, ImageMinIntervalMS: 3000, DailyBudgetMicros: 5000000,
 		VADThreshold: 0.5, SilenceDurationMS: 600,

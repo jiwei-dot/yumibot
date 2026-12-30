@@ -43,7 +43,7 @@ export const tabs = [
     ["model", "Realtime model", "qwen3.8-omni-flash-realtime"],
     ["endpoint", "WebSocket endpoint", "Beijing Singapore workspace URL"],
     ["key", "Live API key", "credentials DashScope"],
-    ["voice", "Voice", "Cherry Tina Serena Ethan"],
+    ["voice", "Voice", "Tina Cindy Raymond Zane Katerina"],
     ["invited", "Allow invited users", "live voice access"],
     ["test", "Test connection", "realtime latency"],
     ["guardrails", "Cost & silence guardrails", "daily budget cap idle sleep screenshot interval server VAD threshold"],
