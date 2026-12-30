@@ -1,11 +1,12 @@
 # Yumi Live Bench
 
 Run from the module root on a local Docker host. Each attempt gets a fresh
-`yumibot-sandbox:latest` container, Chrome profile and Live session. The Go
-command embeds the Python site and drives the real Hub over a private loopback
-WebSocket. Only the authenticated runner port is published, on a random host
-loopback port. The site and its oracle stay on container loopback. The runner
-removes the container on completion, failure, SIGINT or SIGTERM.
+`yumibot-sandbox:latest` container and Chrome profile. The Go command embeds
+the Python site and drives the real Hub over a private loopback WebSocket.
+B17 uses the authenticated runner directly. Only the runner port is published,
+on a random host loopback port. The site and its oracle stay on container
+loopback. The runner removes the container on completion, failure, SIGINT
+or SIGTERM.
 
 ## Running
 
@@ -17,16 +18,19 @@ configured providers. Start gatewayd with control on `127.0.0.1:9091`, proxy on
 Export its existing `GATEWAY_CONTROL_SECRET` in the invoking shell. The benchmark
 does not change quota policy or pass this secret to Docker.
 
-B11 needs the [ASR listener](../../services/asr/README.md) at
-`ws://127.0.0.1:8095/ws/asr` and a short Mandarin mono 16 kHz PCM16 WAV.
+B11 and B16 need the [ASR listener](../../services/asr/README.md) at
+`ws://127.0.0.1:8095/ws/asr`. B11 also needs a short Mandarin mono 16 kHz PCM16 WAV.
 Supply `--wav /path/to/clip.wav` or `LIVE_BENCH_WAV`. Otherwise the command looks
 for the bilingual Zipformer package's `test_wavs/1.wav` in `ASR_MODEL_DIR`,
 `ASR_SMOKE_MODEL_DIR`, `data/v3/asr/model`, `~/.local/share/yumibot/asr` and the
-main checkout's model directory. Use the same clip across runs.
+main checkout's model directory. The auto-discovered clip must yield a Chinese
+final containing 意思. For a custom WAV, use `--wav-expect 'expected phrase'`
+to check a literal substring in addition to the Chinese character check.
+Use the same clip across runs.
 
 ```sh
 # Local desktop and ASR checks with no gateway credentials
-env -u GATEWAY_CONTROL_SECRET go run ./scripts/live-bench --cases B01,B11,B12
+env -u GATEWAY_CONTROL_SECRET go run ./scripts/live-bench --cases B01,B11,B12,B16,B17 --enforce-gates
 
 # Smoke runs B01, B02, B03, B11 and B12
 go run ./scripts/live-bench --profile smoke --json /tmp/yumi-smoke.json
@@ -36,12 +40,15 @@ go run ./scripts/live-bench --cases B13,B14,B15 --json /tmp/yumi-desktop.json
 ```
 
 `--cases` overrides the profile, deduplicates IDs and runs them in numeric order.
-The default profile is smoke. Full runs B01–B15. The 90 s deadline covers all
-turns in one case after desktop setup. Setup has a separate 30 s budget. A failed row makes the
-command exit nonzero after it prints the Markdown scorecard and writes the
-requested JSON. JSON includes page and input events, saved fields and the B11
-transcript. Treat the report as test data. No retries or model substitutes
-are used by the harness. The Hub retains its own provider fallback behavior.
+The default profile is smoke. Full runs B01–B17. The 90 s deadline covers all
+turns in one case after desktop setup. Setup has a separate 30 s budget.
+By default, gate failures are advisory. Use `--enforce-gates` to exit nonzero
+after printing the full scorecard and writing the requested JSON if any
+applicable gate fails. Invalid arguments, missing required gateway credentials
+and report write errors always fail. JSON includes the gate results, page and
+input events, saved fields and the B11 transcript. Treat the report as test
+data. The harness never retries or substitutes models. The Hub retains its own
+provider fallback behavior.
 
 ## Cases and evidence
 
@@ -57,11 +64,13 @@ are used by the harness. The Hub retains its own provider fallback behavior.
 | B08 | Observe a blocking dialog 300 ms after load, dismiss it and save 李明 |
 | B09 | Ask before deletion, deny and verify intact state, ask again, approve and observe deletion after approval |
 | B10 | Interrupt on the first applied-action HUD, reach paused in under 1 s and observe no further input for 1.5 s |
-| B11 | Commit an empty recording, receive an empty final and idle in under 1 s, stream real speech and require a Chinese final, then interrupt |
+| B11 | Observe `listen_state=listening` with execution `state=idle` on both starts. Require an empty final (`empty: true`) and microphone off within 1 s, then a matching Chinese speech final and interrupt |
 | B12 | Audit selected routine cases B01–B08 for completion, zero routine speech and zero leaked errors |
 | B13 | Start on XFCE with no Chrome process. In one instruction, launch Chrome, visit `/weather`, enter 上海 in the city field and reach `/result?city=上海` before the first done notice. Chrome must be visible at the end |
 | B14 | Summarize `/brief` with `voice_out: false`. Require a nonempty, unblocked `reply` mentioning the ship (海风号), Friday (周五, 星期五 or 礼拜五) and its launch (首航 or similar), zero `say` events and no clicks |
 | B15 | Mark 重点一 and 重点二 on `/brief`. Require at least two distinct valid shapes together in one `canvas` event with mode `replace` and no clicks |
+| B16 | Send 3 s of −103 dBFS PCM16 to ASR through the Hub in continuous mode. Require an empty final and return to listening, with zero nonempty partials or finals, vision calls and control epoch changes |
+| B17 | Apply `press_key(["ctrl+l"])` in the runner, immediately call `ResetDesktopControl`, then require all 256 X11 keycodes up via `XQueryKeymap` inside the container |
 
 B12 reuses observations. Selecting B12 without any routine cases adds B01–B08,
 including the paid vision cases. B12 contributes no extra attempt to overall
@@ -73,16 +82,72 @@ URL cannot satisfy the ordered page and input checks. B14 and B15 keep the
 brief open and reject DOM clicks, pointer presses and applied click or drag
 HUD events, including actions outside the page.
 
+B16 reproduces the level of the “Okay.” regression without retaining microphone
+recordings. It sends 30 real-time 100 ms frames, with one 3-LSB pulse per 168
+samples and all other samples zero (peak 3/32768). The live ASR service and its
+normal VAD remain active. B01, B11, B16 and B17 have no gateway access.
+
+## Release gates
+
+The summary prints PASS or FAIL, the measured value and the threshold for
+each applicable check. Missing timing or device evidence fails a selected check.
+
+| Check | Required value |
+|---|---|
+| Pass@1 and B12 audit when selected | Every attempt passes and B12 passes |
+| SFP@1 | ≥ 90%, configurable with `--min-sfp` from 0 to 1 |
+| First-Click Hit Rate | ≥ 90% when click cases run |
+| Zero-Chatter | 100% when routine cases run |
+| Privacy Leaks | 0 across attempts, counting B12 evidence only once |
+| B01 | TTFA ≤ 1000 ms |
+| Vision P50 | ≤ 3000 ms, warning above 2200 ms |
+| B16 | 0 hallucinations, 0 vision calls and 0 epoch switches |
+| B17 | 0 stuck keys |
+
+Vision P50 uses the selected B02 and B03 first responses and B14 and B15
+qualifying goal times. For an even sample count it averages the middle two.
+JSON exposes `vision_p50_ms`, `privacy_leaks` and `gates` alongside the case rows.
+
+## Local deployment
+
+Run [deploy-live.sh](../deploy-live.sh) from the checkout configured as the
+working directory of the three systemd user services. It needs the local Go
+and Node toolchains, Python with NumPy, Docker, a trusted `data/v3/.env` and
+the ASR models. **The default release run consumes vision quota.**
+
+```sh
+# Reuse the existing sandbox image (same as --skip-image)
+scripts/deploy-live.sh
+
+# Rebuild the sandbox image when shipping turn-runner changes
+scripts/deploy-live.sh --with-image
+
+# Local-only verification after deployment
+scripts/deploy-live.sh --cases B01,B11,B12,B16,B17
+```
+
+The script runs Go tests and vet, ASR tests, and the web build and tests.
+It rebuilds both Go daemons, restarts `yumibot-asr`, `yumibot-gatewayd`
+and `yumibot-sandboxd`, checks each unit and the ASR health endpoint, then
+runs `B01,B02,B03,B11,B12,B14,B15,B16,B17` with enforcement. Only the
+control secret is exported from the environment file. The gateway control
+address is `127.0.0.1:9091` and the proxy address is `172.17.0.1:9090`.
+Each run prints its private JSON path under `out/`. A failed verification
+exits nonzero and leaves the restarted services in place for diagnosis.
+
 ## Metric definitions
 
 - **Pass@1** is the fraction of attempts meeting the case oracle and expected
   terminal protocol. Ordinary turns require a done notice and idle. **SFP@1**
   is the fraction that also have zero routine speech and no detected error leaks.
   Confirmation speech in B09 is exempt. Setup errors and timeouts fail.
-- **TTFA** measures time to the first applied-action HUD, excluding clear and
-  highlight. **Goal** uses the browser timestamp of the last required DOM
-  milestone. **Finished** uses receipt of the final idle or paused state.
-  The clock starts with the first input and includes follow-ups. Browser
+- **TTFA** (`ttfa_ms` and `f2fa_ms`) starts at the first text utterance send
+  or speech final and ends on the first applied-action HUD (excluding clear
+  and highlight), nonempty unblocked reply or valid replacement annotation.
+  B11 interrupts immediately after recognition. B16 expects an empty final.
+- **Goal** uses the browser timestamp of the last required DOM milestone.
+  **Finished** uses receipt of the final idle or paused state for desktop turns.
+  Goal and Finished start with the first input and include follow-ups. Browser
   timestamps use the shared local host clock. A reload can finish rendering
   after the Hub signals idle. B10 uses paused for goal, B11 uses the speech
   final. B14 and B15 use receipt of the first qualifying reply or canvas.

@@ -40,6 +40,10 @@ type scenario struct {
 	id, start, prompt, first string
 }
 
+func needsVision(c scenario) bool {
+	return c.id >= "B02" && c.id <= "B10" || c.id >= "B13" && c.id <= "B15"
+}
+
 var cases = []scenario{
 	{"B01", "/list", "往下滚", ""},
 	{"B02", "/", "点右上角的设置", "settings"},
@@ -56,6 +60,8 @@ var cases = []scenario{
 	{"B13", "", "打开浏览器，访问 " + origin + "/weather，查询上海天气", ""},
 	{"B14", "/brief", "用一句话总结这个页面的核心结论", ""},
 	{"B15", "/brief", "用不同颜色分别框出重点一和重点二，再画一个箭头指过去，不要点击", ""},
+	{"B16", "/", "", ""},
+	{"B17", "/", "", ""},
 }
 
 type event struct {
@@ -84,25 +90,29 @@ type truth struct {
 }
 
 type result struct {
-	ID          string `json:"case"`
-	Pass        bool   `json:"pass_at_1"`
-	SFP         bool   `json:"sfp_at_1"`
-	TTFA        *int64 `json:"ttfa_ms"`
-	Goal        *int64 `json:"time_to_goal_ms"`
-	Finished    *int64 `json:"time_to_finished_ms"`
-	Vision      int    `json:"vision_calls"`
-	Hit         *bool  `json:"first_click_hit"`
-	Wrong       int    `json:"wrong_clicks"`
-	Say         int    `json:"routine_say_count"`
-	Replies     int    `json:"reply_count"`
-	Annotations int    `json:"annotation_count"`
-	Leaks       int    `json:"leaks"`
-	Oracle      string `json:"oracle"`
-	State       *truth `json:"state,omitempty"`
-	Cancel      *int64 `json:"interrupt_ms,omitempty"`
-	Silence     *int64 `json:"silence_commit_ms,omitempty"`
-	Transcript  string `json:"transcript,omitempty"`
-	Asks        int    `json:"asks,omitempty"`
+	ID             string `json:"case"`
+	Pass           bool   `json:"pass_at_1"`
+	SFP            bool   `json:"sfp_at_1"`
+	TTFA           *int64 `json:"ttfa_ms"`
+	F2FA           *int64 `json:"f2fa_ms"`
+	Goal           *int64 `json:"time_to_goal_ms"`
+	Finished       *int64 `json:"time_to_finished_ms"`
+	Vision         int    `json:"vision_calls"`
+	Hit            *bool  `json:"first_click_hit"`
+	Wrong          int    `json:"wrong_clicks"`
+	Say            int    `json:"routine_say_count"`
+	Replies        int    `json:"reply_count"`
+	Annotations    int    `json:"annotation_count"`
+	Leaks          int    `json:"leaks"`
+	Oracle         string `json:"oracle"`
+	State          *truth `json:"state,omitempty"`
+	Cancel         *int64 `json:"interrupt_ms,omitempty"`
+	Silence        *int64 `json:"silence_commit_ms,omitempty"`
+	Transcript     string `json:"transcript,omitempty"`
+	Hallucinations int    `json:"hallucinations"`
+	EpochSwitches  int    `json:"epoch_switches"`
+	StuckKeys      *int   `json:"stuck_keys,omitempty"`
+	Asks           int    `json:"asks,omitempty"`
 }
 
 func elapsed(start time.Time) *int64 { ms := time.Since(start).Milliseconds(); return &ms }
@@ -240,12 +250,14 @@ type bench struct {
 	user    live.User
 	timeout time.Duration
 	wav     string
+	expect  string
 }
 
 type session struct {
 	*result
 	conn         *websocket.Conn
 	start        time.Time
+	finalAt      time.Time // first text send or incoming speech final
 	deadline     time.Time
 	doneAt       float64 // first done notice, in browser timestamp units
 	desktopClick bool
@@ -253,12 +265,18 @@ type session struct {
 
 // Use an actual, private loopback WebSocket so the Hub's epoch filtering,
 // mute switch, ASR integration and cleanup all run as they do for a browser.
-func (b *bench) connect(ctx context.Context, d *desktop, r *result) (*session, func(), error) {
+func (b *bench) connect(ctx context.Context, d *desktop, r *result, c scenario) (*session, func(), error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
 	}
 	path := "/" + uuid.NewString()
+	// A speech fixture or a silence regression must never spend model quota,
+	// even when other cases in the same run have gateway credentials.
+	user := b.user
+	if !needsVision(c) {
+		user.Gateway = nil
+	}
 	done := make(chan struct{})
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+path, func(w http.ResponseWriter, req *http.Request) {
@@ -268,7 +286,7 @@ func (b *bench) connect(ctx context.Context, d *desktop, r *result) (*session, f
 			return
 		}
 		defer close(done)
-		b.hub.Serve(ctx, ws, d.client, b.user, nil)
+		b.hub.Serve(ctx, ws, d.client, user, nil)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: time.Second}
 	go srv.Serve(l)
@@ -288,7 +306,7 @@ func (b *bench) connect(ctx context.Context, d *desktop, r *result) (*session, f
 		closeSession()
 		return nil, nil, err
 	}
-	return &session{result: r, conn: ws, start: time.Now(), deadline: deadline}, closeSession, nil
+	return &session{result: r, conn: ws, deadline: deadline}, closeSession, nil
 }
 
 var leaked = regexp.MustCompile(`(?i)https?://|bearer\s|gateway_control_secret|invalid[_ ]request|traceback|panic:|context (deadline|canceled)|live_unavailable|internal (server|rpc)|\b(401|403|429|5\d\d)\b|/v1/|[.]go:\d+`)
@@ -353,6 +371,15 @@ func distinctAnnotations(items []contract.LiveAnnotation) int {
 	return len(regions)
 }
 
+// Text utterances are already final. Do not include connection setup or
+// audio capture in the first-response clock.
+func (s *session) firstResponse() {
+	if s.F2FA == nil && !s.finalAt.IsZero() {
+		s.F2FA = elapsed(s.finalAt)
+		s.TTFA = s.F2FA
+	}
+}
+
 func (s *session) read() (contract.LiveServerEvent, error) {
 	var ev contract.LiveServerEvent
 	if err := s.conn.ReadJSON(&ev); err != nil {
@@ -367,8 +394,8 @@ func (s *session) read() (contract.LiveServerEvent, error) {
 			s.doneAt = timestamp(time.Now())
 		}
 	case "hud":
-		if ev.Kind != "clear" && ev.Kind != "highlight" && s.TTFA == nil {
-			s.TTFA = elapsed(s.start)
+		if ev.Kind != "clear" && ev.Kind != "highlight" {
+			s.firstResponse()
 		}
 		switch ev.Kind {
 		case "click", "double_click", "right_click", "drag":
@@ -381,6 +408,9 @@ func (s *session) read() (contract.LiveServerEvent, error) {
 	case "reply":
 		if text := strings.TrimSpace(ev.Text); text != "" {
 			s.Replies++
+			if ev.Status != "blocked" {
+				s.firstResponse()
+			}
 			if s.ID == "B14" && s.Goal == nil && ev.Status != "blocked" && containsBriefFact(text) {
 				s.Goal = elapsed(s.start)
 			}
@@ -388,6 +418,9 @@ func (s *session) read() (contract.LiveServerEvent, error) {
 	case "canvas":
 		if ev.Mode == "replace" {
 			s.Annotations = max(s.Annotations, distinctAnnotations(ev.Items))
+			if s.Annotations > 0 {
+				s.firstResponse()
+			}
 			if s.ID == "B15" && s.Goal == nil && s.Annotations >= 2 {
 				s.Goal = elapsed(s.start)
 			}
@@ -414,6 +447,10 @@ func utter(text string) contract.LiveClientEvent {
 // A state carrying ASR availability can replay the current state. It never
 // acknowledges a turn. Require the terminal notice as well as idle on success.
 func (s *session) turn(in contract.LiveClientEvent, until string) (string, error) {
+	if in.Type == "utterance" && s.start.IsZero() {
+		s.start = time.Now()
+		s.finalAt = s.start
+	}
 	if err := s.conn.WriteJSON(in); err != nil {
 		return "", err
 	}
@@ -425,7 +462,7 @@ func (s *session) turn(in contract.LiveClientEvent, until string) (string, error
 		}
 		switch ev.Type {
 		case "hud":
-			if until == "action" && s.TTFA != nil {
+			if until == "action" && ev.Kind != "clear" && ev.Kind != "highlight" {
 				return "", nil
 			}
 		case "ask":
@@ -546,97 +583,177 @@ func audio(path string) ([]byte, error) {
 	return nil, invalid
 }
 
-func (s *session) asr(pcm []byte) error {
+// Sparse 3-LSB pulses reproduce the near-silent "Okay." regression at
+// -103.0 dBFS RMS (286 nonzero samples in 3 seconds of mono PCM16).
+func nearSilence() []byte {
+	pcm := make([]byte, 3*16000*2)
+	for i := 0; i < len(pcm); i += 168 * 2 {
+		binary.LittleEndian.PutUint16(pcm[i:], 3)
+	}
+	return pcm
+}
+
+func (s *session) asr(pcm []byte, expect string) error {
 	for {
 		ev, err := s.read()
 		if err != nil {
 			return err
 		}
-		if ev.ASRAvailable != nil {
-			if !*ev.ASRAvailable {
-				return errors.New("ASR unavailable")
-			}
-			break
+		if ev.ASRAvailable == nil {
+			continue
 		}
-	}
-	s.start = time.Now()
-	for _, id := range []string{"silence", "speech"} {
-		if err := s.conn.WriteJSON(contract.LiveClientEvent{Type: "audio_start", UtteranceID: id, SampleRate: 16000}); err != nil {
+		if !*ev.ASRAvailable || ev.ControlEpoch == 0 {
+			return errors.New("ASR unavailable or missing initial control epoch")
+		}
+		s.start = time.Now()
+		if s.ID == "B16" {
+			return s.record("near-silence", "continuous", nearSilence(), ev.ControlEpoch, "")
+		}
+		if err := s.record("silence", "single", nil, ev.ControlEpoch, ""); err != nil {
 			return err
 		}
-		if id == "speech" {
-			for chunk := range slices.Chunk(pcm, 3200) {
-				if err := s.conn.WriteMessage(websocket.BinaryMessage, chunk); err != nil {
-					return err
-				}
-			}
-		}
-		commit := time.Now()
-		if id == "silence" {
-			// Bound a missing empty final independently of the full case timeout.
-			if until := commit.Add(time.Second); until.Before(s.deadline) {
-				if err := s.conn.SetReadDeadline(until); err != nil {
-					return err
-				}
-			}
-		}
-		if err := s.conn.WriteJSON(contract.LiveClientEvent{Type: "audio_commit", UtteranceID: id}); err != nil {
-			return err
-		}
-		listening, empty := false, false
-		for {
-			ev, err := s.read()
-			if err != nil {
-				return err
-			}
-			if ev.ASRAvailable != nil && !*ev.ASRAvailable {
-				return errors.New("ASR disconnected")
-			}
-			if ev.State == contract.LiveListening {
-				listening = true
-			}
-			if ev.Type == "transcript" && ev.Final && ev.UtteranceID == id {
-				if !listening {
-					return errors.New("missing listening state")
-				}
-				if id == "speech" {
-					if ev.Empty || strings.IndexFunc(ev.Text, func(r rune) bool { return unicode.Is(unicode.Han, r) }) < 0 {
-						return errors.New("no Chinese final transcript")
-					}
-					s.Transcript = ev.Text
-					s.Goal = elapsed(s.start)
-					// Stop before the recognized fixture can become a desktop task.
-					_, err = s.turn(contract.LiveClientEvent{Type: "interrupt", Reason: "human_input"}, "paused")
-					return err
-				}
-				if !ev.Empty || ev.Text != "" {
-					return errors.New("nonempty silence transcript")
-				}
-				empty = true
-			}
-			if empty && ev.State == contract.LiveIdle && ev.ASRAvailable == nil {
-				s.Silence = elapsed(commit)
-				if err := s.conn.SetReadDeadline(s.deadline); err != nil {
-					return err
-				}
-				if *s.Silence >= 1000 {
-					return errors.New("silence commit took >=1s")
-				}
-				break
-			}
-		}
+		return s.record("speech", "single", pcm, ev.ControlEpoch, expect)
 	}
-	return errors.New("missing final transcript")
 }
 
-func (s *session) execute(ctx context.Context, d *desktop, c scenario, pcm []byte) (float64, error) {
+func (s *session) record(id, mode string, pcm []byte, epoch int64, expect string) error {
+	if err := s.conn.WriteJSON(contract.LiveClientEvent{Type: "audio_start", Mode: mode, UtteranceID: id, SampleRate: 16000}); err != nil {
+		return err
+	}
+	// Match the continuous microphone cadence (100 ms of mono PCM per frame).
+	afterCommit := "off"
+	var tick <-chan time.Time
+	if mode == "continuous" {
+		afterCommit = "listening"
+		clock := time.NewTicker(100 * time.Millisecond)
+		defer clock.Stop()
+		tick = clock.C
+	}
+	for chunk := range slices.Chunk(pcm, 3200) {
+		if tick != nil {
+			<-tick
+		}
+		if err := s.conn.WriteMessage(websocket.BinaryMessage, chunk); err != nil {
+			return err
+		}
+	}
+	commit := time.Now()
+	if id == "silence" && commit.Add(time.Second).Before(s.deadline) {
+		if err := s.conn.SetReadDeadline(commit.Add(time.Second)); err != nil {
+			return err
+		}
+	}
+	if err := s.conn.WriteJSON(contract.LiveClientEvent{Type: "audio_commit", UtteranceID: id}); err != nil {
+		return err
+	}
+	listening, decoding, empty := false, false, false
+	for {
+		ev, err := s.read()
+		if err != nil {
+			return err
+		}
+		if ev.ASRAvailable != nil && !*ev.ASRAvailable {
+			return errors.New("ASR disconnected")
+		}
+		if id != "speech" {
+			if ev.ControlEpoch != epoch {
+				s.EpochSwitches++
+			}
+			if ev.Type == "transcript" && ev.Text != "" {
+				s.Hallucinations++
+			}
+			if s.Hallucinations+s.EpochSwitches+s.Vision != 0 {
+				return fmt.Errorf("silence: %d nonempty transcripts, %d epoch switches, %d vision calls", s.Hallucinations, s.EpochSwitches, s.Vision)
+			}
+		}
+		if ev.Type == "state" {
+			if ev.State != contract.LiveIdle {
+				return fmt.Errorf("execution state %q while microphone %q", ev.State, ev.ListenState)
+			}
+			if empty && ev.ListenState == afterCommit {
+				s.Silence = elapsed(commit)
+				if id == "silence" && *s.Silence >= 1000 {
+					return errors.New("silence commit took >=1s")
+				}
+				return s.conn.SetReadDeadline(s.deadline)
+			}
+			listening = listening || ev.ListenState == "listening"
+			decoding = decoding || ev.ListenState == "decoding"
+		}
+		if ev.Type != "transcript" || !ev.Final || ev.UtteranceID != id {
+			continue
+		}
+		if !listening {
+			return errors.New("missing listen_state=listening with state=idle")
+		}
+		if id != "speech" {
+			if !decoding || !ev.Empty || ev.Text != "" {
+				return errors.New("missing clean empty final after commit")
+			}
+			empty = true
+			continue
+		}
+		s.finalAt = time.Now()
+		s.Transcript = ev.Text
+		s.Goal = elapsed(s.start)
+		// Interrupt before the fixture can become a desktop task.
+		if _, err := s.turn(contract.LiveClientEvent{Type: "interrupt", Reason: "human_input"}, "paused"); err != nil {
+			return err
+		}
+		if ev.Empty || strings.IndexFunc(ev.Text, func(r rune) bool { return unicode.Is(unicode.Han, r) }) < 0 || !strings.Contains(ev.Text, expect) {
+			return errors.New("missing or inaccurate Chinese final transcript")
+		}
+		return nil
+	}
+}
+
+// XQueryKeymap covers all 256 keycodes, including non-modifiers such as L.
+func (d *desktop) checkKeys(ctx context.Context, r *result) error {
+	epoch := time.Now().UnixMicro()
+	applied, err := d.client.PerformDesktopAction(ctx, contract.DesktopAction{
+		Kind: contract.DesktopPressKey, Keys: []string{"ctrl+l"}, ControlEpoch: epoch,
+	})
+	if err != nil {
+		return err
+	}
+	if !applied.Applied || applied.Stale {
+		return errors.New("ctrl+l was not applied")
+	}
+	if err := d.client.ResetDesktopControl(ctx, epoch+1); err != nil {
+		return err
+	}
+	raw, err := docker(ctx, `
+import ctypes as c, json
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+display = x.XOpenDisplay(None)
+keys = (c.c_ubyte * 32)()
+if not display or not x.XQueryKeymap(c.c_void_p(display), keys):
+    raise SystemExit("XQueryKeymap failed")
+print(json.dumps([i for i in range(256) if keys[i // 8] & (1 << (i % 8))]))
+`, nil, "exec", "-i", "-e", "DISPLAY=:99", d.name, "python3", "-")
+	if err != nil {
+		return err
+	}
+	var keys []int
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil || keys == nil {
+		return errors.New("invalid XQueryKeymap result")
+	}
+	r.StuckKeys = new(len(keys))
+	if len(keys) != 0 {
+		return fmt.Errorf("X11 keycodes still pressed: %v", keys)
+	}
+	return nil
+}
+
+func (s *session) execute(ctx context.Context, d *desktop, c scenario, pcm []byte, expect string) (float64, error) {
 	switch c.id {
 	case "B09":
 		return s.confirm(ctx, d, c)
 	case "B10":
 		return 0, s.interrupt(ctx, d, c)
-	case "B11":
-		return 0, s.asr(pcm)
+	case "B11", "B16":
+		return 0, s.asr(pcm, expect)
 	}
 	if _, err := s.turn(utter(c.prompt), "idle"); err != nil {
 		return 0, err
@@ -773,13 +890,23 @@ func (b *bench) run(parent context.Context, c scenario) (r result) {
 	}
 	ctx, cancel := context.WithTimeout(parent, b.timeout)
 	defer cancel()
-	s, closeSession, err := b.connect(ctx, d, &r)
+	if c.id == "B17" {
+		start := time.Now()
+		if err := d.checkKeys(ctx, &r); err != nil {
+			r.Oracle = err.Error()
+			return
+		}
+		r.Finished = elapsed(start)
+		r.Pass, r.SFP, r.Oracle = true, true, "ctrl+l → reset, 0 pressed keys"
+		return
+	}
+	s, closeSession, err := b.connect(ctx, d, &r, c)
 	if err != nil {
 		r.Oracle = err.Error()
 		return
 	}
 	defer closeSession()
-	approvedAt, err := s.execute(ctx, d, c, pcm)
+	approvedAt, err := s.execute(ctx, d, c, pcm, b.expect)
 	if err == nil && r.Finished == nil {
 		r.Finished = elapsed(s.start)
 	}
@@ -791,7 +918,7 @@ func (b *bench) run(parent context.Context, c scenario) (r result) {
 	var lookup error
 	r.State, lookup = d.wait(snapshot, time.Second, func(t *truth) bool {
 		when, detail = t.goal(c.id, approvedAt)
-		return err != nil || c.id == "B10" || c.id == "B11" || c.start == "/brief" || when > 0
+		return err != nil || c.id == "B10" || c.id == "B11" || c.id == "B16" || c.start == "/brief" || when > 0
 	})
 	if c.start == "/brief" && r.State != nil {
 		r.Wrong = len(r.State.Clicks)
@@ -825,6 +952,9 @@ func (b *bench) run(parent context.Context, c scenario) (r result) {
 	case c.id == "B11":
 		r.Pass = true
 		r.Oracle = fmt.Sprintf("Chinese final, silence %dms", *r.Silence)
+	case c.id == "B16":
+		r.Pass = true
+		r.Oracle = fmt.Sprintf("empty final %dms, 0 hallucinations, 0 epoch switches", *r.Silence)
 	case c.id == "B13":
 		// Allow late beacon delivery, but never accept a result rendered after done.
 		if when > s.doneAt {
@@ -877,13 +1007,23 @@ func audit(rows []result) result {
 	return r
 }
 
+type gate struct {
+	Name      string `json:"name"`
+	Value     string `json:"value"`
+	Threshold string `json:"threshold"`
+	Pass      bool   `json:"pass"`
+}
+
 type report struct {
-	Rows     []result `json:"cases"`
-	Attempts int      `json:"attempts"`
-	Pass     float64  `json:"pass_at_1"`
-	SFP      float64  `json:"sfp_at_1"`
-	First    *float64 `json:"first_click_hit_rate"`
-	Zero     *float64 `json:"zero_chatter_rate"`
+	Gates     []gate   `json:"gates"`
+	Leaks     int      `json:"privacy_leaks"`
+	VisionP50 *float64 `json:"vision_p50_ms"`
+	Rows      []result `json:"cases"`
+	Attempts  int      `json:"attempts"`
+	Pass      float64  `json:"pass_at_1"`
+	SFP       float64  `json:"sfp_at_1"`
+	First     *float64 `json:"first_click_hit_rate"`
+	Zero      *float64 `json:"zero_chatter_rate"`
 }
 
 func (r *report) score() {
@@ -893,6 +1033,7 @@ func (r *report) score() {
 			continue
 		}
 		r.Attempts++
+		r.Leaks += v.Leaks
 		if v.Pass {
 			r.Pass++
 		}
@@ -922,6 +1063,77 @@ func (r *report) score() {
 		rate := float64(quiet) / float64(routine)
 		r.Zero = &rate
 	}
+}
+
+// Evaluate only selected gates. Missing evidence for a selected speed or
+// device check fails closed, even when the remaining samples look good.
+func (r *report) evaluate(minSFP float64) {
+	add := func(name, value, threshold string, pass bool) {
+		r.Gates = append(r.Gates, gate{name, value, threshold, pass})
+	}
+	add("Pass@1", percent(&r.Pass), "= 100%", r.Pass == 1)
+	add("SFP@1", percent(&r.SFP), ">= "+percent(&minSFP), r.SFP >= minSFP)
+	if r.First != nil {
+		add("First-Click Hit Rate", percent(r.First), ">= 90%", *r.First >= .90)
+	}
+	if r.Zero != nil {
+		add("Zero-Chatter", percent(r.Zero), "= 100%", *r.Zero == 1)
+	}
+	add("Privacy Leaks", fmt.Sprint(r.Leaks), "= 0", r.Leaks == 0)
+
+	var vision []int64
+	var missing []string
+	for _, row := range r.Rows {
+		switch row.ID {
+		case "B01":
+			add("B01 TTFA", display(row.F2FA, "ms"), "<= 1000ms", row.F2FA != nil && *row.F2FA <= 1000)
+		case "B02", "B03", "B14", "B15":
+			ms := row.F2FA
+			if row.ID == "B14" || row.ID == "B15" {
+				ms = row.Goal // Require the qualifying reply or multi-region frame.
+			}
+			if ms == nil {
+				missing = append(missing, row.ID)
+			} else {
+				vision = append(vision, *ms)
+			}
+		case "B12":
+			add("B12 routine audit", fmt.Sprint(row.Pass), "= true", row.Pass)
+		case "B16":
+			value := fmt.Sprintf("%d / %d / %d", row.Hallucinations, row.Vision, row.EpochSwitches)
+			if row.Silence == nil {
+				value += " (no clean commit)"
+			}
+			add("B16 hallucinations / vision / epoch switches", value, "= 0 / 0 / 0",
+				row.Silence != nil && row.Hallucinations == 0 && row.Vision == 0 && row.EpochSwitches == 0)
+		case "B17":
+			add("B17 stuck keys", display(row.StuckKeys, ""), "= 0", row.StuckKeys != nil && *row.StuckKeys == 0)
+		}
+	}
+	if len(missing) > 0 {
+		add("Vision P50 TTFA / Goal", "missing "+strings.Join(missing, ", "), "<= 3000ms", false)
+	} else if n := len(vision); n > 0 {
+		slices.Sort(vision)
+		ms := float64(vision[(n-1)/2]+vision[n/2]) / 2
+		r.VisionP50 = &ms
+		add("Vision P50 TTFA / Goal", display(&ms, "ms"), "<= 3000ms", ms <= 3000)
+	}
+}
+
+func (r *report) printGates() bool {
+	fmt.Println("\n### Release gates")
+	ok := true
+	for _, g := range r.Gates {
+		status := "PASS"
+		if !g.Pass {
+			status, ok = "FAIL", false
+		}
+		fmt.Printf("- %s  %s  %s (required %s)\n", status, g.Name, g.Value, g.Threshold)
+	}
+	if r.VisionP50 != nil && *r.VisionP50 > 2200 {
+		fmt.Printf("- WARNING  Vision P50 %gms exceeds 2200ms\n", *r.VisionP50)
+	}
+	return ok
 }
 
 func display[T any](v *T, suffix string) string {
@@ -993,12 +1205,18 @@ func wavFile() string {
 }
 
 func run() error {
+	enforce := flag.Bool("enforce-gates", false, "exit nonzero if any selected release gate fails")
+	minSFP := flag.Float64("min-sfp", .90, "minimum SFP@1 fraction (0 to 1)")
 	profile := flag.String("profile", "smoke", "smoke or full")
 	ids := flag.String("cases", "", "comma-separated IDs overriding profile")
 	output := flag.String("json", "", "write a structured report")
 	timeout := flag.Duration("timeout", 90*time.Second, "per-case deadline after setup")
 	wav := flag.String("wav", "", "Chinese 16 kHz mono PCM16 WAV for B11")
+	expect := flag.String("wav-expect", "", "required substring in the B11 transcript (default 意思 for the bundled test WAV)")
 	flag.Parse()
+	if !(*minSFP >= 0 && *minSFP <= 1) {
+		return errors.New("--min-sfp must be between 0 and 1")
+	}
 	selected, err := selectCases(*profile, *ids)
 	if err != nil {
 		return err
@@ -1008,11 +1226,14 @@ func run() error {
 	}
 	secret := os.Getenv("GATEWAY_CONTROL_SECRET")
 	os.Unsetenv("GATEWAY_CONTROL_SECRET")
-	if slices.ContainsFunc(selected, func(c scenario) bool { return c.id != "B01" && c.id != "B11" && c.id != "B12" }) && len(secret) < 32 {
+	if slices.ContainsFunc(selected, needsVision) && len(secret) < 32 {
 		return errors.New("set GATEWAY_CONTROL_SECRET (at least 32 bytes) for vision cases")
 	}
 	if *wav == "" && slices.ContainsFunc(selected, func(c scenario) bool { return c.id == "B11" }) {
 		*wav = wavFile()
+		if *expect == "" && os.Getenv("LIVE_BENCH_WAV") == "" {
+			*expect = "意思"
+		}
 	}
 	proxyURL := os.Getenv("GATEWAY_PROXY_LOCAL_URL")
 	if proxyURL == "" {
@@ -1024,12 +1245,11 @@ func run() error {
 	}
 	gateway := control.NewGatewayClient("http://127.0.0.1:9091", secret)
 	b := bench{hub: live.NewHub(live.Config{ProxyURL: proxyURL, ASRURL: "ws://127.0.0.1:8095/ws/asr"}),
-		user: live.User{ID: "live-bench", Role: "user", Gateway: gateway}, timeout: *timeout, wav: *wav}
+		user: live.User{ID: "live-bench", Role: "user", Gateway: gateway}, timeout: *timeout, wav: *wav, expect: *expect}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	var rep report
-	ok := true
-	fmt.Println("| Case | Pass | SFP@1 | TTFA | Goal | Finished | VisionCalls | FirstClickHit | RoutineSay | Oracle |")
+	fmt.Println("| Case | Pass | SFP@1 | TTFA / f2fa_ms | Goal | Finished | VisionCalls | FirstClickHit | RoutineSay | Oracle |")
 	fmt.Println("|---|---|---|---:|---:|---:|---:|---|---:|---|")
 	for _, c := range selected {
 		var r result
@@ -1039,9 +1259,8 @@ func run() error {
 			r = b.run(ctx, c)
 		}
 		rep.Rows = append(rep.Rows, r)
-		ok = ok && r.SFP
 		note := strings.NewReplacer("|", "\\|", "\n", " ").Replace(r.Oracle)
-		if c.id >= "B13" || r.Replies > 0 || r.Annotations > 0 {
+		if c.id >= "B13" && c.id <= "B15" || r.Replies > 0 || r.Annotations > 0 {
 			note += fmt.Sprintf(", reply_count=%d, annotation_count=%d", r.Replies, r.Annotations)
 		}
 		fmt.Printf("| %s | %t | %t | %s | %s | %s | %d | %s | %d | %s |\n", r.ID, r.Pass, r.SFP, display(r.TTFA, "ms"), display(r.Goal, "ms"), display(r.Finished, "ms"), r.Vision, display(r.Hit, ""), r.Say, note)
@@ -1051,6 +1270,8 @@ func run() error {
 	}
 	rep.score()
 	fmt.Printf("\n**SFP@1 %s** · Pass@1 %s (%d cases) · First-Click Hit Rate %s · Zero-Chatter %s\n", percent(&rep.SFP), percent(&rep.Pass), rep.Attempts, percent(rep.First), percent(rep.Zero))
+	rep.evaluate(*minSFP)
+	ok := rep.printGates()
 	if *output != "" {
 		data, err := json.MarshalIndent(rep, "", "  ")
 		if err != nil {
@@ -1060,8 +1281,8 @@ func run() error {
 			return err
 		}
 	}
-	if !ok {
-		return errors.New("benchmark failed")
+	if *enforce && !ok {
+		return errors.New("live benchmark release gates failed")
 	}
 	return nil
 }
