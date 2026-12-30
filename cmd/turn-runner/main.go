@@ -35,9 +35,10 @@ func main() {
 }
 
 type runner struct {
-	workspace string
-	mu        sync.Mutex
-	runs      map[string]*run
+	codexBinary string
+	workspace   string
+	mu          sync.Mutex
+	runs        map[string]*run
 }
 
 type run struct {
@@ -57,12 +58,17 @@ func newHandlerWithDesktop(workspace, token string, ops desktopOps) http.Handler
 }
 
 func newRunnerHandler(workspace, token string, d *desktop) http.Handler {
-	s := &runner{workspace: workspace, runs: make(map[string]*run)}
+	s := &runner{workspace: workspace, codexBinary: "codex", runs: make(map[string]*run)}
+	return s.handler(token, d)
+}
+
+func (s *runner) handler(token string, d *desktop) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /desktop/frame", d.frame)
 	mux.HandleFunc("GET /desktop/a11y", d.a11y)
 	mux.HandleFunc("POST /desktop/act", d.act)
 	mux.HandleFunc("POST /desktop/control", d.control)
+	mux.HandleFunc("POST /live/codex", s.liveCodex)
 	mux.HandleFunc("POST /runs", s.start)
 	mux.HandleFunc("GET /runs/{id}/stream", s.stream)
 	mux.HandleFunc("POST /runs/kill-tree/{id}", s.killTree)
@@ -311,7 +317,7 @@ func (p *run) append(chunk contract.RunChunk) {
 func (s *runner) stream(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	p := s.runs[r.PathValue("id")]
-	if p == nil {
+	if p == nil || p.changed == nil { // Live streams have no replay history.
 		s.mu.Unlock()
 		http.NotFound(w, r)
 		return
