@@ -846,7 +846,8 @@ func TestSteeringAndMissedClick(t *testing.T) {
 		case 4:
 			tool(w, `{"action":"done","label":"已完成"}`)
 		case 5:
-			if !strings.Contains(prompt, "打开百度搜上海天气") || !strings.Contains(prompt, "杭州天气") || !strings.Contains(prompt, "明天呢") {
+			if !strings.Contains(prompt, "打开百度搜上海天气") || !strings.Contains(prompt, "明天呢") ||
+				!strings.Contains(prompt, `"action":"type_text","label":"改为杭州","target":"[redacted]"`) || strings.Contains(prompt, "杭州天气") {
 				t.Error(prompt)
 			}
 			tool(w, `{"action":"done"}`)

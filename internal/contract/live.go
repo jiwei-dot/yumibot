@@ -6,11 +6,13 @@ import "context"
 // with a monotonically increasing screen_epoch and frame_hash so stale
 // coordinates and real visual transitions can be detected reliably.
 type DesktopFrame struct {
-	Width       int    `json:"width"`
-	Height      int    `json:"height"`
-	ScreenEpoch int64  `json:"screen_epoch"`
-	FrameHash   string `json:"frame_hash,omitempty"`
-	ImageJPEG   []byte `json:"image_jpeg"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	SourceWidth  int    `json:"source_width,omitempty"` // X11 pixels before resizing
+	SourceHeight int    `json:"source_height,omitempty"`
+	ScreenEpoch  int64  `json:"screen_epoch"`
+	FrameHash    string `json:"frame_hash,omitempty"`
+	ImageJPEG    []byte `json:"image_jpeg"`
 }
 
 type DesktopActionKind string

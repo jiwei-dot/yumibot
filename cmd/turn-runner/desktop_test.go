@@ -42,17 +42,15 @@ func (f *fakeDesktop) geometry(context.Context) (int, int, error) {
 	return f.width, f.height, nil
 }
 
-func (f *fakeDesktop) capture(_ context.Context, _ *captureWorker, maxWidth int) (capturedFrame, error) {
+func (f *fakeDesktop) capture(_ context.Context, _ *captureWorker, maxWidth int) (contract.DesktopFrame, error) {
 	f.maxWidth = maxWidth
 	width := min(maxWidth, f.width)
 	if f.hash == "" {
 		f.hash = "0000000000000001"
 	}
-	return capturedFrame{
-		sourceWidth: f.width, sourceHeight: f.height,
-		DesktopFrame: contract.DesktopFrame{
-			Width: width, Height: f.height * width / f.width, FrameHash: f.hash, ImageJPEG: []byte("jpeg"),
-		},
+	return contract.DesktopFrame{
+		SourceWidth: f.width, SourceHeight: f.height,
+		Width: width, Height: f.height * width / f.width, FrameHash: f.hash, ImageJPEG: []byte("jpeg"),
 	}, nil
 }
 
@@ -160,8 +158,8 @@ cat <<'JSON'
  "elements":[
    {"id":"e1","role":"push button","name":"File","focused":true,"bounds":[12,54,40,24],"cx":32,"cy":66},
    {"id":"e2","role":"entry","name":"User","value":"Alice"},
-   {"id":"e3","role":"password text","name":"Password","value":"must-be-redacted"},
-   {"id":"e4","role":"text","sensitive":true,"value":"must-be-redacted"}]}
+   {"id":"e3","role":"password text","name":"must-be-redacted","value":"must-be-redacted","bounds":[5,20,110,20]},
+   {"id":"e4","role":"text","sensitive":true,"focused":true,"name":"must-be-redacted","value":"must-be-redacted","bounds":[60,20,100,40]}]}
 JSON`)
 	var frame contract.DesktopFrame
 	desktopRequest(t, h, "/desktop/frame", nil, 200, &frame)
@@ -185,7 +183,8 @@ JSON`)
 	}
 	button := contract.DesktopA11yElement{ID: "e1", Role: "push button", Name: "File", Focused: true, Bounds: [4]int{12, 54, 40, 24}, CX: 32, CY: 66}
 	if len(got.Elements) != 4 || got.Elements[0] != button || got.Elements[1].Value != "Alice" ||
-		!got.Elements[2].Sensitive || !got.Elements[3].Sensitive || got.Elements[2].Value != "" || got.Elements[3].Value != "" {
+		got.Elements[2] != (contract.DesktopA11yElement{ID: "e3", Role: "password text", Sensitive: true, Bounds: [4]int{5, 20, 110, 20}}) ||
+		got.Elements[3] != (contract.DesktopA11yElement{ID: "e4", Role: "text", Sensitive: true, Focused: true, Bounds: [4]int{60, 20, 100, 40}}) {
 		t.Fatalf("unexpected elements %+v", got.Elements)
 	}
 	var action contract.DesktopActionResult
@@ -324,7 +323,7 @@ func TestDesktopEpochs(t *testing.T) {
 	for query, maxWidth := range map[string]int{"": 1280, "?max_width=1": 320, "?max_width=960": 960, "?max_width=2500": 1920} {
 		var frame contract.DesktopFrame
 		desktopRequest(t, h, "/desktop/frame"+query, nil, 200, &frame)
-		if frame.ScreenEpoch != 1 || frame.FrameHash != "0000000000000001" || f.maxWidth != maxWidth || frame.Width != min(maxWidth, 1600) || frame.Height != frame.Width*9/16 || string(frame.ImageJPEG) != "jpeg" {
+		if frame.SourceWidth != 1600 || frame.SourceHeight != 900 || frame.ScreenEpoch != 1 || frame.FrameHash != "0000000000000001" || f.maxWidth != maxWidth || frame.Width != min(maxWidth, 1600) || frame.Height != frame.Width*9/16 || string(frame.ImageJPEG) != "jpeg" {
 			t.Fatal(query, frame)
 		}
 	}
@@ -1093,10 +1092,10 @@ type blockedCapture struct {
 	started chan struct{}
 }
 
-func (b *blockedCapture) capture(ctx context.Context, _ *captureWorker, _ int) (capturedFrame, error) {
+func (b *blockedCapture) capture(ctx context.Context, _ *captureWorker, _ int) (contract.DesktopFrame, error) {
 	close(b.started)
 	<-ctx.Done()
-	return capturedFrame{}, ctx.Err()
+	return contract.DesktopFrame{}, ctx.Err()
 }
 
 func TestDesktopResetDuringCapture(t *testing.T) {

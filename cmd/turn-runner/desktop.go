@@ -27,19 +27,13 @@ import (
 
 type desktopOps interface {
 	geometry(context.Context) (int, int, error)
-	capture(context.Context, *captureWorker, int) (capturedFrame, error)
+	capture(context.Context, *captureWorker, int) (contract.DesktopFrame, error)
 	xdotool(context.Context, ...string) error
 	clipboard(context.Context, string) error
 	visibleWindows(context.Context, string) ([]string, error)
 	focusedWindow(context.Context) string
 	activeWindowClass(context.Context) string
 	launch(context.Context, string, ...string) error
-}
-
-// The source dimensions, unlike the JPEG dimensions, are used for input.
-type capturedFrame struct {
-	contract.DesktopFrame
-	sourceWidth, sourceHeight int
 }
 
 const geometryTTL = 2 * time.Second
@@ -123,9 +117,9 @@ func (d *desktop) snapshot(ctx context.Context, maxWidth int) (contract.DesktopF
 	if err != nil {
 		return contract.DesktopFrame{}, err
 	}
-	d.observe(frame.sourceWidth, frame.sourceHeight, frame.FrameHash)
+	d.observe(frame.SourceWidth, frame.SourceHeight, frame.FrameHash)
 	frame.ScreenEpoch = d.screenEpoch.Load()
-	return frame.DesktopFrame, nil
+	return frame, nil
 }
 
 func (d *desktop) a11y(w http.ResponseWriter, r *http.Request) {
@@ -164,8 +158,8 @@ func readA11y(ctx context.Context, helper string) contract.DesktopA11yTree {
 	}
 	for i := range tree.Elements {
 		e := &tree.Elements[i]
-		if e.Sensitive || strings.EqualFold(e.Role, "password text") {
-			e.Value, e.Sensitive = "", true
+		if e.Sensitive || strings.Contains(strings.ToLower(e.Role), "password") {
+			e.Name, e.Value, e.Sensitive = "", "", true
 		}
 	}
 	return tree
@@ -563,31 +557,29 @@ else:
         emit(ImageGrab.grab(xdisplay=os.environ["DISPLAY"]), int(line))
 `
 
-func readCapture(r io.Reader) (capturedFrame, error) {
+func readCapture(r io.Reader) (contract.DesktopFrame, error) {
 	var header struct {
 		Width, Height, Length uint32
 		Hash                  [8]byte
 	}
 	if err := binary.Read(r, binary.BigEndian, &header); err != nil {
-		return capturedFrame{}, err
+		return contract.DesktopFrame{}, err
 	}
 	if header.Width == 0 || header.Height == 0 || header.Length > 12<<20 {
-		return capturedFrame{}, errors.New("invalid desktop capture header")
+		return contract.DesktopFrame{}, errors.New("invalid desktop capture header")
 	}
 	data := make([]byte, header.Length)
 	if _, err := io.ReadFull(r, data); err != nil {
-		return capturedFrame{}, err
+		return contract.DesktopFrame{}, err
 	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return capturedFrame{}, err
+		return contract.DesktopFrame{}, err
 	}
-	return capturedFrame{
-		sourceWidth: int(header.Width), sourceHeight: int(header.Height),
-		DesktopFrame: contract.DesktopFrame{
-			Width: cfg.Width, Height: cfg.Height, ImageJPEG: data,
-			FrameHash: hex.EncodeToString(header.Hash[:]),
-		},
+	return contract.DesktopFrame{
+		SourceWidth: int(header.Width), SourceHeight: int(header.Height),
+		Width: cfg.Width, Height: cfg.Height, ImageJPEG: data,
+		FrameHash: hex.EncodeToString(header.Hash[:]),
 	}, nil
 }
 
@@ -624,10 +616,10 @@ func (w *captureWorker) stop() {
 	}
 }
 
-func (w *captureWorker) capture(ctx context.Context, maxWidth int) (capturedFrame, error) {
+func (w *captureWorker) capture(ctx context.Context, maxWidth int) (contract.DesktopFrame, error) {
 	if w.cmd == nil {
 		if err := w.start(); err != nil {
-			return capturedFrame{}, err
+			return contract.DesktopFrame{}, err
 		}
 	}
 	// Killing the worker unblocks either pipe. Never reuse a stream after
@@ -635,7 +627,7 @@ func (w *captureWorker) capture(ctx context.Context, maxWidth int) (capturedFram
 	process := w.cmd.Process
 	stop := context.AfterFunc(ctx, func() { _ = process.Kill() })
 	_, err := io.WriteString(w.in, strconv.Itoa(maxWidth)+"\n")
-	var frame capturedFrame
+	var frame contract.DesktopFrame
 	if err == nil {
 		frame, err = readCapture(w.out)
 	}
@@ -659,7 +651,7 @@ func primaryCaptureTimeout(ctx context.Context) time.Duration {
 	return workerLimit
 }
 
-func (x11Ops) capture(ctx context.Context, worker *captureWorker, maxWidth int) (capturedFrame, error) {
+func (x11Ops) capture(ctx context.Context, worker *captureWorker, maxWidth int) (contract.DesktopFrame, error) {
 	if timeout := primaryCaptureTimeout(ctx); timeout > 0 {
 		primary, cancel := context.WithTimeout(ctx, timeout)
 		frame, err := worker.capture(primary, maxWidth)
@@ -669,24 +661,24 @@ func (x11Ops) capture(ctx context.Context, worker *captureWorker, maxWidth int) 
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return capturedFrame{}, err
+		return contract.DesktopFrame{}, err
 	}
 	// XCB unavailable, worker crashed or timed out. Retry the worker on
 	// the next snapshot, using the remaining deadline for scrot this time.
 	f, err := os.CreateTemp("", "desktop-*.png")
 	if err != nil {
-		return capturedFrame{}, err
+		return contract.DesktopFrame{}, err
 	}
 	defer os.Remove(f.Name())
 	if err := f.Close(); err != nil {
-		return capturedFrame{}, err
+		return contract.DesktopFrame{}, err
 	}
 	if err := desktopCommand(ctx, "scrot", "-o", f.Name()).Run(); err != nil {
-		return capturedFrame{}, err
+		return contract.DesktopFrame{}, err
 	}
 	data, err := desktopCommand(ctx, "python3", "-I", "-c", captureScript, f.Name(), strconv.Itoa(maxWidth)).Output()
 	if err != nil {
-		return capturedFrame{}, err
+		return contract.DesktopFrame{}, err
 	}
 	return readCapture(bytes.NewReader(data))
 }

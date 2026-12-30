@@ -73,6 +73,7 @@ type session struct {
 	warmEpoch   int64
 
 	mu             sync.Mutex
+	snapshots      *desktopSnapshot
 	memory         workingMemory
 	pending        question
 	calls          []time.Time

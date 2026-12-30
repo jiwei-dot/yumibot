@@ -469,7 +469,7 @@ func (s *session) remember(epoch int64, a contract.DesktopAction, hud contract.L
 	var target string
 	switch a.Kind {
 	case contract.DesktopTypeText:
-		target = fmt.Sprintf("%.100s", a.Text)
+		target = "[redacted]"
 	case contract.DesktopPressKey:
 		target = strings.Join(a.Keys, "+")
 	case contract.DesktopOpenApp:

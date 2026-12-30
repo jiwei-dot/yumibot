@@ -70,6 +70,8 @@ def inspect(args, deadline):
 
     def bounds(node):
         rect = node.get_extents(Atspi.CoordType.SCREEN)
+        if rect is None:
+            return
         x, y, w, h = rect.x, rect.y, rect.width, rect.height
         if w >= 4 and h >= 4 and x < width and y < height and x + w > 0 and y + h > 0:
             return [x, y, w, h]
@@ -82,6 +84,53 @@ def inspect(args, deadline):
             return str(node.get_current_value())[:120]
         return ""
 
+    def sensitive(node, role):
+        if role == "password text":
+            return True
+        # AT-SPI's SENSITIVE state means enabled. Only use privacy attributes.
+        attrs = node.get_attributes() or {}
+        return (any(attrs.get(k, "").lower() in ("true", "1", "yes")
+                    for k in ("sensitive", "password", "protected"))
+                or any(attrs.get(k, "").lower() == "password"
+                       for k in ("type", "input-type", "text-input-type")))
+
+    def add_element(node, role, focused, private):
+        # Keep looking for private controls even after the ordinary sample fills.
+        if len(elements) >= args.max_elements:
+            tree["truncated"] = True
+            if not private:
+                return
+            for i in reversed(range(len(elements))):
+                if not elements[i].get("sensitive"):
+                    elements.pop(i)
+                    break
+            else:
+                # No room to report every sensitive box. Block the capture.
+                elements[-1]["bounds"] = [0, 0, 0, 0]
+                elements[-1]["focused"] |= focused
+                return
+        try:
+            box = bounds(node)
+        except (GLib.Error, AttributeError):
+            box = None
+        if not box:
+            if not private:
+                return
+            box = [0, 0, 0, 0]  # Unlocatable controls must reach the guard.
+        x, y, w, h = box
+        item = {
+            "id": f"e{visited}", "role": role,
+            "name": "" if private else (node.get_name() or "")[:120],
+            "value": "", "focused": focused, "bounds": box,
+            "cx": (max(0, x) + min(width, x + w)) // 2,
+            "cy": (max(0, y) + min(height, y + h)) // 2,
+        }
+        elements.append(item)
+        if private:
+            item["sensitive"] = True
+        else:
+            item["value"] = value(node, role)
+
     def visit(node, depth):
         try:
             states = node.get_state_set()
@@ -89,29 +138,19 @@ def inspect(args, deadline):
                 return
             role = Atspi.role_get_name(node.get_role())
             role = ALIASES.get(role, role)
-            if (role in ROLES and states.contains(state.SHOWING)
-                    and states.contains(state.VISIBLE) and (box := bounds(node))):
-                x, y, w, h = box
-                item = {
-                    "id": f"e{len(elements) + 1}", "role": role,
-                    "name": (node.get_name() or "")[:120], "value": "",
-                    "focused": states.contains(state.FOCUSED), "bounds": box,
-                    "cx": (max(0, x) + min(width, x + w)) // 2,
-                    "cy": (max(0, y) + min(height, y + h)) // 2,
-                }
-                elements.append(item)
-                if role == "password text":
-                    item["sensitive"] = True
-                else:
-                    item["value"] = value(node, role)
-            if len(elements) >= args.max_elements or depth >= MAX_DEPTH:
+            focused = states.contains(state.FOCUSED)
+            visible = states.contains(state.SHOWING) and states.contains(state.VISIBLE)
+            if visible or focused:
+                if sensitive(node, role):
+                    add_element(node, role, focused, True)
+                    return  # Never read text descendants of a private widget.
+                if visible and role in ROLES:
+                    add_element(node, role, focused, False)
+            if depth >= MAX_DEPTH:
                 if node.get_child_count():
                     tree["truncated"] = True
                 return
             for child in children(node):
-                if len(elements) >= args.max_elements:
-                    tree["truncated"] = True
-                    return
                 visit(child, depth + 1)
         except GLib.Error:
             tree["truncated"] = True
